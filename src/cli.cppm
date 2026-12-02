@@ -43,7 +43,7 @@ export namespace gitany::cli {
 
 // The one copy of the version beside mcpp.toml's: tests/e2e/cli.cpp holds the
 // two together (the program states what the manifest declares).
-inline constexpr std::string_view version = "2026.12.3.1";
+inline constexpr std::string_view version = "2026.12.3.2";
 
 // --- the invocation ----------------------------------------------------------------------
 
@@ -1091,6 +1091,7 @@ struct EventTransport final : net::Transport {
         event(inv, "request", f);
         return out;
     }
+    std::vector<std::string> extra_header_names() const override { return inner.extra_header_names(); }
 };
 
 // --agent-skill-doc (design §10): the command's skill — the instructions
@@ -2961,7 +2962,9 @@ int run(int argc, char* argv[]) {
     const auto  tls    = env.find("GITANY_TLS_VERIFY");
     const bool  verify = (tls == env.end() || !(tls->second == "0" || tls->second == "false" || tls->second == "no" || tls->second == "off")) &&
                         parsed.settings.tls_verify;
-    net::TinyTransport inner(verify, std::chrono::seconds{parsed.settings.timeout_s}); // [http] timeout: one read's bound
+    // [http] timeout: one read's bound. The transport names itself on every request (User-Agent: gitany/<version>):
+    // GitHub's API refuses a request without one (src/net.cppm, detail::add_user_agent).
+    net::TinyTransport inner(verify, std::chrono::seconds{parsed.settings.timeout_s}, std::format("gitany/{}", version));
     EventTransport     transport(inner, inv);
     auto               settings = parsed.history;
     if (env.contains("GITANY_NO_HISTORY")) settings.enabled = false;

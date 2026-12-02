@@ -17,6 +17,8 @@ spelling two URL readers take as two hosts — and what a tired one does: a
 token that starts with RATELIMIT is answered 429 with Retry-After every time,
 one that starts with INVALID is answered 401, one that starts with FLAKY gets
 a 503 on its first request and succeeds after.
+It does what GitHub does too (measured 2026-12-03): its shape under /api/v3
+answers 403 to a request that carries no User-Agent, whatever the token.
 
 Every request is logged as one JSON line (method, path with query, the headers
 that matter, the JSON body), so a case states what gitany sent, not only what it
@@ -72,6 +74,7 @@ class Handler(BaseHTTPRequestHandler):
             "private_token": self.headers.get("PRIVATE-TOKEN"),
             "content_type": self.headers.get("Content-Type"),
             "x_obs_acl": self.headers.get("x-obs-acl"),
+            "user_agent": self.headers.get("User-Agent"),
             "body": body_len,
             "json": self.json_body,
         }
@@ -188,6 +191,12 @@ class Handler(BaseHTTPRequestHandler):
         if cred:
             LAST_CRED = cred  # the log hop (no credential of its own) echoes what an authed one carried
         if self.tired():
+            return
+        # GitHub's rule (measured 2026-12-03): its REST API refuses a request
+        # that carries no User-Agent, whatever the token — before it is routed.
+        if path.startswith("/api/v3/") and not self.headers.get("User-Agent"):
+            self.json_reply(403, {"message": "Request forbidden by administrative rules. Please make sure your request has a "
+                                             "User-Agent header."})
             return
 
         # --- the threat: a platform's error body echoing the request, credential and all —
