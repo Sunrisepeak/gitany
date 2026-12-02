@@ -1277,9 +1277,18 @@ fields = [{{ to = "id", from = "/id", conv = "id" }}, {{ to = "tag", from = "/ta
         expect(eq(document(gitlab_code)["error"]["kind"], "unsupported"));
         expect(mentions(gitlab_code, "name their project by id"));
 
-        auto planned = platform.gitcode({"search", "repo", "x", "--json"}, dir);
-        expect(fatal(e2e::exited(planned, 2))) << show(planned);
-        expect(mentions(planned, "unverified until probed"));
+        // gitcode, probed with a credential: both searches answer a bare array; code is no
+        // route, and the issues feed states nothing that tells a pull request from an issue
+        auto gc_repo = platform.gitcode({"search", "repo", "x", "--json"}, dir);
+        expect(fatal(e2e::succeeded(gc_repo))) << show(gc_repo);
+        expect(eq(document(gc_repo)["data"][0]["kind"], "repo"));
+        expect(eq(document(gc_repo)["data"][0]["url"], platform.base + "/acme/my-tool")) << gc_repo.out;
+        auto gc_code = platform.gitcode({"search", "code", "x", "--json"}, dir);
+        expect(fatal(e2e::exited(gc_code, 2))) << show(gc_code);
+        expect(mentions(gc_code, "no code search endpoint"));
+        auto gc_pr = platform.gitcode({"search", "pr", "x", "--json"}, dir);
+        expect(fatal(e2e::exited(gc_pr, 2))) << show(gc_pr);
+        expect(mentions(gc_pr, "tells a pull request from an issue"));
     };
 
     // (design §3.1): CI executions — one shape across platforms, the status

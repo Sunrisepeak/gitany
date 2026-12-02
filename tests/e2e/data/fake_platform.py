@@ -358,6 +358,14 @@ class Handler(BaseHTTPRequestHandler):
                                       "html_url": base + "/o/r/releases/" + tag, "assets": assets}, h)
         elif "/releases/" in path and method == "DELETE":
             self.reply(204, b"")
+        # (design §3.1): the search endpoints, probed with a credential: a bare
+        # array both, paged like every v5 list; search/code is no route at all
+        elif path == "/api/v5/search/repositories":
+            self.json_reply(200, [{"id": 5, "full_name": "acme/my-tool", "web_url": base + "/acme/my-tool",
+                                   "pushed_at": "2026-02-03T04:05:06+08:00"}], h)
+        elif path == "/api/v5/search/issues":
+            self.json_reply(200, [{"id": 16, "number": "16", "title": "upload fails", "html_url": base + "/acme/my-tool/issues/16",
+                                   "repository": {"full_name": "acme/my-tool"}, "updated_at": "2026-02-04T05:06:07+08:00"}], h)
         else:
             self.json_reply(404, {"message": "Not Found Project"})
 
@@ -453,18 +461,23 @@ class Handler(BaseHTTPRequestHandler):
         elif "/actions/workflows/release.yml/dispatches" in path and method == "POST":
             self.reply(204, b"")
         # (design §3.1): the search endpoints; the kind comes from q's is:
-        # operator (raw path keeps the '+')
+        # operator (raw path keeps the '+'). Measured (probed 2026-12-03): a
+        # search answers an object and the hits sit in its `items`.
         elif api == "/search/repositories":
-            self.json_reply(200, [{"id": 5, "full_name": "acme/my-tool", "html_url": base + "/acme/my-tool",
-                                   "pushed_at": "2026-02-03T04:05:06Z"}], h)
+            self.json_reply(200, {"total_count": 1, "incomplete_results": False, "items": [
+                {"id": 5, "full_name": "acme/my-tool", "html_url": base + "/acme/my-tool",
+                 "pushed_at": "2026-02-03T04:05:06Z"}]}, h)
         elif api == "/search/issues":
             pr = "+is:pr" in self.path or "%2Bis:pr" in self.path or "%2Bis%3Apr" in self.path
-            self.json_reply(200, [{"id": 17 if pr else 16, "title": "rebase main" if pr else "upload fails",
-                                   "repository": {"full_name": "acme/my-tool"}, "html_url": base + "/acme/my-tool/pull/17" if pr else base + "/acme/my-tool/issues/16",
-                                   "updated_at": "2026-02-04T05:06:07Z"}], h)
+            self.json_reply(200, {"total_count": 1, "incomplete_results": False, "items": [
+                {"id": 17 if pr else 16, "title": "rebase main" if pr else "upload fails",
+                 "repository": {"full_name": "acme/my-tool"},
+                 "html_url": base + "/acme/my-tool/pull/17" if pr else base + "/acme/my-tool/issues/16",
+                 "updated_at": "2026-02-04T05:06:07Z"}]}, h)
         elif api == "/search/code":
-            self.json_reply(200, [{"name": "tool.cpp", "path": "src/tool.cpp",
-                                   "html_url": base + "/acme/my-tool/blob/main/src/tool.cpp"}], h)
+            self.json_reply(200, {"total_count": 1, "incomplete_results": False, "items": [
+                {"name": "tool.cpp", "path": "src/tool.cpp",
+                 "html_url": base + "/acme/my-tool/blob/main/src/tool.cpp"}]}, h)
         elif api.endswith("/pulls") and method == "GET":
             self.json_reply(200, [{"number": 12, "id": 912, "title": "Add x", "state": "open", "merged_at": None,
                                    "user": {"login": "ada"}, "head": {"ref": "dev"}, "base": {"ref": "main"},

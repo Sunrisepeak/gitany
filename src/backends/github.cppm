@@ -402,18 +402,22 @@ private:
             {.op = Op::milestones_list, .method = "GET", .path = "repos/{owner}/{repo}/milestones",
              .query = rows::list_query, .page = link_next, .fields = rows::milestone_fields, .headers = rows::accept},
             // search (design §3.1) — the platform's own search; `stamp`
-            // carries the kind into every item.
+            // carries the kind into every item. Measured (probed 2026-12-03):
+            // every search answers an object, {total_count, incomplete_results,
+            // items}, and the hits sit in `items`. The first release read the
+            // answer itself as the list and refused every search with "the
+            // platform's list is not an array".
             {.op = Op::search_repos, .method = "GET", .path = "search/repositories",
-             .query = "q={query}&per_page={#limit}&page={#page}", .page = link_next,
+             .query = "q={query}&per_page={#limit}&page={#page}", .page = link_next, .items = "/items",
              .fields = rows::search_repo_fields, .headers = rows::accept, .stamp = "repo"},
             {.op = Op::search_issues, .method = "GET", .path = "search/issues",
-             .query = "q={query}+is:issue&per_page={#limit}&page={#page}", .page = link_next,
+             .query = "q={query}+is:issue&per_page={#limit}&page={#page}", .page = link_next, .items = "/items",
              .fields = rows::search_discussion_fields, .headers = rows::accept, .stamp = "issue"},
             {.op = Op::search_prs, .method = "GET", .path = "search/issues",
-             .query = "q={query}+is:pr&per_page={#limit}&page={#page}", .page = link_next,
+             .query = "q={query}+is:pr&per_page={#limit}&page={#page}", .page = link_next, .items = "/items",
              .fields = rows::search_discussion_fields, .headers = rows::accept, .stamp = "pr"},
             {.op = Op::search_code, .method = "GET", .path = "search/code",
-             .query = "q={query}&per_page={#limit}&page={#page}", .page = link_next,
+             .query = "q={query}&per_page={#limit}&page={#page}", .page = link_next, .items = "/items",
              .fields = rows::search_code_fields, .headers = rows::accept, .stamp = "code"},
             // CI executions (design §3.1) — actions runs and workflows. The
             // cancel/retry/start dispatches are POST with an empty body; the

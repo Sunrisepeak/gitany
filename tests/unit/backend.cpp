@@ -119,13 +119,14 @@ UTest backend_suite{"platform", [] {
                 unsupported += state == Support::unsupported;
             }
             // github lacks only the archive; gitee the compare, the archive, pr.close and the
-            // two search kinds it publishes no endpoint for; gitcode those and pr.reopen; gitlab
-            // the code shape. (The assertion found gitcode's pr.reopen undeclared: the code of the time refused
+            // two search kinds it publishes no endpoint for; gitcode the compare, the archive,
+            // pr.close, pr.reopen, release.delete and the code search (probed: 404); gitlab the
+            // code shape. (The assertion found gitcode's pr.reopen undeclared: the code of the time refused
             // it with no fact.)
             const std::size_t expected = std::string_view(r.id) == "github"   ? 1
                                          : std::string_view(r.id) == "gitlab" ? 5
                                          : std::string_view(r.id) == "gitee"  ? 7
-                                                                              : 5; // gitcode: those and release.delete
+                                                                              : 6; // gitcode: compare, archive, pr.close, pr.reopen, release.delete, search.code
             expect(eq(unsupported, expected)) << std::string(r.id);
         }
     };
@@ -229,6 +230,14 @@ UTest backend_suite{"platform", [] {
         auto              item = gitany::backend::map_fields(gitany::backend::parse_json(hit), row->fields);
         expect(eq(item["repo"], "acme/my-tool"));
         expect(eq(item["updated_at"], "2026-02-03T04:05:06Z"));
+        // The answer is an object whose `items` hold the hits (measured 2026-12-03): the row
+        // reads them from there. The first release read the answer itself as the list and
+        // refused every search with "the platform's list is not an array".
+        const std::string answer = R"({"total_count": 1, "incomplete_results": false, "items": [{"id": 5, "full_name": "acme/my-tool", "html_url": "https://github.com/acme/my-tool", "pushed_at": "2026-02-03T04:05:06Z"}]})";
+        auto hits = gitany::core::parse(*gh, Op::search_repos, answer, q);
+        expect(fatal(hits.has_value())) << "the core reads the hits out of the object";
+        expect(eq(hits->size(), std::size_t{1}));
+        expect(eq((*hits)[0]["repo"], "acme/my-tool"));
         // a web url folds to owner/repository
         auto gh2 = make("gitlab");
         expect(fatal(static_cast<bool>(gh2)));
@@ -237,6 +246,24 @@ UTest backend_suite{"platform", [] {
         auto hit2 = gitany::backend::map_fields(gitany::backend::parse_json(R"({"id": 707, "title": "Bug", "web_url": "https://gitlab.com/o/r/-/issues/7", "updated_at": "2026-02-04T05:06:07.000Z"})"), gl->fields);
         expect(eq(hit2["repo"], "o/r")) << hit2.dump();
         expect(eq(hit2["url"], "https://gitlab.com/o/r/-/issues/7"));
+        // gitcode, measured with a credential (2026-12-03): both searches answer a bare array;
+        // a repository hit names its page as web_url, an issue hit its repository and a number
+        // spelled as a string; its times carry an offset. search/code is no route; search/pr
+        // has no verified shape.
+        auto gc = make("gitcode");
+        expect(fatal(static_cast<bool>(gc)));
+        auto gcr = plan(*gc, Op::search_issues, q);
+        expect(fatal(gcr.has_value())) << "gitcode search issue planned";
+        expect(eq(gcr->url, std::string("https://api.gitcode.com/api/v5/search/issues?q=gitany%20language%3Acpp&per_page=100&page=1"))) << gcr->url;
+        const auto gchits = parse(*gc, Op::search_issues, R"([{"id": 3021043, "number": "10104", "title": "Bug", "state": "closed", "html_url": "https://gitcode.com/o/r/issues/10104", "repository": {"full_name": "o/r"}, "updated_at": "2026-02-04T05:06:07+08:00"}])", q);
+        expect(fatal(gchits.is_array())) << "gitcode search answered a list";
+        expect(eq(gchits.size(), std::size_t{1}));
+        expect(eq(gchits[0]["repo"], "o/r")) << gchits.dump();
+        expect(eq(gchits[0]["url"], "https://gitcode.com/o/r/issues/10104"));
+        expect(eq(gchits[0]["updated_at"], "2026-02-03T21:06:07Z")) << gchits.dump();
+        const auto [code_state, code_reason] = gc->support_of(Op::search_code);
+        expect(eq(code_state, Support::unsupported));
+        expect(eq(std::string_view(code_reason).find("404") != std::string_view::npos, true)) << code_reason;
     };
 
     "run rows plan the executions' endpoints and fold the status words both ways"_test = [] {

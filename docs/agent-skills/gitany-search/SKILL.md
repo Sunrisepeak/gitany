@@ -29,8 +29,8 @@ $ gitany search issue "upload fails" -R github.com/acme/my-tool --limit 10
 - Every hit is one shape: `kind, id, title, repo, path, url, updated_at` — `gitany schema
   search.repo`. A code hit carries no id or time; its `path` says where it lives.
 - A kind a platform does not serve refuses with `kind: "unsupported"` and the reason (exit 2):
-  Gitee serves no pull-request or code search; GitLab no code shape; GitCode's search is
-  planned until a credential probes it.
+  Gitee serves no pull-request or code search; GitLab no code shape; GitCode no pull-request or
+  code search (measured with a credential: `search/code` answers 404).
 - Budgets differ from the API's: GitHub's search answers 10/min without an account and 30 with;
   GitLab's global search needs an account; Gitee's answers without one.
 - Then read the hit with the typed verb it names: [issue get](../gitany-issue/SKILL.md),
