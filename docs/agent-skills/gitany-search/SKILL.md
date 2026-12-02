@@ -33,16 +33,16 @@ $ gitany search issue "upload fails" -R github.com/acme/my-tool --limit 10
   code search (measured with a credential: `search/code` answers 404).
 - Budgets differ from the API's: GitHub's search answers 10/min without an account and 30 with;
   GitLab's global search needs an account; Gitee's answers without one.
-- Then read the hit with the typed verb it names: [issue get](../gitany-issue/SKILL.md),
-  [pr get](../gitany-pr/SKILL.md), [repo get](../gitany-repo/SKILL.md).
+- Then read the hit with the typed verb it names: `issue get` → `gitany issue --agent-skill-doc`,
+  `pr get` → `gitany pr --agent-skill-doc`, `repo get` → `gitany repo --agent-skill-doc`.
 
 ## Scenarios
 
 | To | In order | See |
 |---|---|---|
-| find a report | `search issue "<words>"` → `issue get N` | [issue](../gitany-issue/SKILL.md) |
-| find a change | `search pr "<words>"` → `pr get N` → `pr comments N` | [pr](../gitany-pr/SKILL.md) |
-| find where something lives | `search code "<symbol>"` → `commit list --ref <branch>` | [commit](../gitany-commit/SKILL.md) |
+| find a report | `search issue "<words>"` → `issue get N` | `gitany issue --agent-skill-doc` |
+| find a change | `search pr "<words>"` → `pr get N` → `pr comments N` | `gitany pr --agent-skill-doc` |
+| find where something lives | `search code "<symbol>"` → `commit list --ref <branch>` | `gitany commit --agent-skill-doc` |
 
 ## Reference
 
@@ -53,5 +53,5 @@ $ gitany search issue "upload fails" -R github.com/acme/my-tool --limit 10
 
 ## See also
 
-[platforms](../gitany-platforms/SKILL.md) — who serves what; [api](../gitany-api/SKILL.md) —
+`gitany platforms --agent-skill-doc` — who serves what; `gitany api --agent-skill-doc` —
 a search the rows do not shape.

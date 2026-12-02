@@ -39,12 +39,30 @@ e2e::outcome run(std::vector<std::string> args, const std::vector<env_entry>& en
 
 std::string show(const e2e::outcome& r) { return std::format("{}\n{}\n{}", r.line, r.out, r.err); }
 
+// Every rehearsal directory this program made, and their removal when it ends:
+// the first suite left one per call in the system's temporary directory — 68
+// after a run — and named them by the second, which two processes can share.
+std::vector<std::filesystem::path>& rehearsal_dirs() {
+    static std::vector<std::filesystem::path> made;
+    static const bool                         cleanup = [] {
+        std::atexit([] {
+            std::error_code ec;
+            for (const auto& dir : rehearsal_dirs()) std::filesystem::remove_all(dir, ec);
+        });
+        return true;
+    }();
+    (void)cleanup;
+    return made;
+}
+
 // A rehearsal directory: a project checkout the examples can run in — the
 // sheets' examples name no -R where the checkout's remote says the target —
 // holding the small files they name (dist/my-tool.tar.gz, manifest.jsonl).
 std::filesystem::path rehearsal_dir() {
     static unsigned n = 0;
-    auto dir = std::filesystem::temp_directory_path() / std::format("gitany-skills-{}-{}", std::time(nullptr), n++);
+    auto dir = std::filesystem::temp_directory_path() /
+               std::format("gitany-skills-{}-{}", std::chrono::steady_clock::now().time_since_epoch().count(), n++);
+    rehearsal_dirs().push_back(dir);
     std::filesystem::create_directories(dir / "dist");
     { std::ofstream f(dir / "dist" / "my-tool.tar.gz"); f << "bytes"; }
     { std::ofstream f(dir / "manifest.jsonl"); f << R"({"file":"my-tool.tar.gz","sha256":"0000000000000000000000000000000000000000000000000000000000000000"})" << '\n'; }
@@ -125,7 +143,6 @@ UTest skills_suite{"agent skills", [] {
         expect(fatal(root_sheet.out.find("| `gitany pr --agent-skill-doc` | gitany-pr |") != std::string::npos)) << root_sheet.out.substr(root_sheet.out.size() - 400);
         for (const auto& sub : subs) {
             const auto name = sub["name"].get<std::string>();
-            if (name == "completion") continue; // the completion machinery answers that command itself
             const auto r = run(sheet_argv(name, sub), env);
             expect(fatal(e2e::succeeded(r))) << show(r) << name;
             expect(fatal(r.out.starts_with("# "))) << name << " does not answer a sheet: " << r.out.substr(0, 60);
@@ -134,6 +151,27 @@ UTest skills_suite{"agent skills", [] {
         const auto deeper = run({"pr", "create", "--agent-skill-doc"}, env);
         expect(fatal(e2e::succeeded(deeper))) << show(deeper);
         expect(fatal(deeper.out.starts_with("# pr "))) << "pr.create answers the pr sheet";
+        // Every skill a sheet points at, it points at by its command (a relative path would
+        // hold only inside the repository): each of those answers, from the binary alone.
+        std::set<std::string> pointed;
+        const auto collect = [&](const std::string& text) {
+            for (std::size_t at = 0; (at = text.find("--agent-skill-doc", at)) != std::string::npos; ++at) {
+                const auto open = text.rfind('`', at);
+                if (open == std::string::npos || at - open > 24 || at < 2) continue;
+                const auto words = text.substr(open + 1, at - open - 2);
+                if (words.starts_with("gitany")) pointed.insert(words.substr(6));
+            }
+        };
+        collect(root_sheet.out);
+        for (const auto& sub : subs) {
+            const auto name = sub["name"].get<std::string>();
+            collect(run(sheet_argv(name, sub), env).out);
+        }
+        for (const auto& words : pointed) {
+            std::vector<std::string> argv{"--agent-skill-doc"};
+            if (!words.empty()) argv.insert(argv.begin(), words.substr(1));
+            expect(fatal(e2e::succeeded(run(argv, env)))) << "gitany" << words << " --agent-skill-doc";
+        }
     };
 
     "a bare tree still names what is missing, and where an agent reads on"_test = [] {

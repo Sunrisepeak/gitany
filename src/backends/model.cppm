@@ -49,6 +49,10 @@ struct Error {
     // refusal carries the announcement instead of a workaround.
     bool                     planned = false;
     std::chrono::seconds     retry_after{0};
+    // What the platform says the token lacks, as it spells it (the permissions
+    // header of a refused request); "" = it says nothing. The message then
+    // names what to add to the token, not only that the token was refused.
+    std::string              permissions;
 };
 
 template <typename T>
@@ -934,6 +938,10 @@ struct BackendDesc {
     // docs). Empty: the platform's assets go to its API host alone.
     std::string_view upload_host_prefix;
     PagingFacts      paging;
+    // The response header naming the permissions a refused request needed
+    // (github: X-Accepted-GitHub-Permissions, on a 403 and on a 2xx alike);
+    // "" = the platform states none.
+    std::string_view permissions_header;
 };
 
 // The measured table (design §3.1). "measured" means a request was sent and
@@ -960,7 +968,7 @@ inline const std::span<const BackendDesc> builtins() {
         {"github", "https://api.github.com", "/api/v3", "Authorization: Bearer",
          {true, true, true, false, false, true, "Authorization: Bearer", ops_github},
          "github.com", {"X-RateLimit-Remaining", "X-RateLimit-Reset", "X-RateLimit-Limit", 1.0, 10.0},
-         {}, "uploads."},
+         {}, "uploads.", {}, "X-Accepted-GitHub-Permissions"},
         // header form measured against api.gitcode.com (GET /user): Bearer -> 200.
         // No release-delete endpoint in the published API reference (2026-12).
         // The limit is not published: a 429 teaches the bucket (design §7.3).
@@ -1014,6 +1022,11 @@ struct Request {
     // A PEM file of roots to trust beside the system's own (design §8.5):
     // the account's host rule or GITANY_CA_FILE, for a private CA. Empty = none.
     std::string ca_file;
+    // The response header naming the permissions a refusal needed: the
+    // platform's fact (BackendDesc::permissions_header), carried from the
+    // account's token so the transport — which classifies a refusal in one
+    // place — can read it. Empty = none.
+    std::string permissions_header;
     // GET/HEAD/PUT/DELETE are idempotent (RFC 9110 §9.2.2); POST and PATCH
     // are not, and a transport failure after sending them leaves the remote
     // state unknown (design §7.5).

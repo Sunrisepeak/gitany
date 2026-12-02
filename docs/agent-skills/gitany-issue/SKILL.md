@@ -31,17 +31,17 @@ $ gitany issue create --title "upload fails on gitee" --body "steps to reproduce
 - `issue labels N --labels a,b` adds labels; `issue create --labels a,b` starts with them where
   the platform's create takes them (GitHub, GitLab) — elsewhere the refusal names the option.
 - A proposal becomes a pull request: open the issue first when the design is open, then
-  [pr create](../gitany-pr/SKILL.md).
-- Triage vocabulary lives in [label](../gitany-label/SKILL.md); a date or a release groups work in
-  [milestone](../gitany-milestone/SKILL.md) (reading only).
+  `pr create` → `gitany pr --agent-skill-doc`.
+- Triage vocabulary lives in `gitany label --agent-skill-doc`; a date or a release groups work in
+  `gitany milestone --agent-skill-doc` (reading only).
 
 ## Scenarios
 
 | To | In order | See |
 |---|---|---|
-| propose a change | `issue create` → `branch create` → commits and `git push` → `pr create` | [pr](../gitany-pr/SKILL.md), [branch](../gitany-branch/SKILL.md) |
-| triage | `label list` → `issue list --state open --limit 50` | [label](../gitany-label/SKILL.md) |
-| find a report | `search issue "<words>"` → `issue get N` | [search](../gitany-search/SKILL.md) |
+| propose a change | `issue create` → `branch create` → commits and `git push` → `pr create` | `gitany pr --agent-skill-doc`, `gitany branch --agent-skill-doc` |
+| triage | `label list` → `issue list --state open --limit 50` | `gitany label --agent-skill-doc` |
+| find a report | `search issue "<words>"` → `issue get N` | `gitany search --agent-skill-doc` |
 
 ## Reference
 
@@ -52,6 +52,6 @@ $ gitany issue create --title "upload fails on gitee" --body "steps to reproduce
 
 ## See also
 
-[pr](../gitany-pr/SKILL.md) — where a proposal lands; [label](../gitany-label/SKILL.md),
-[milestone](../gitany-milestone/SKILL.md) — triage; [search](../gitany-search/SKILL.md) —
+`gitany pr --agent-skill-doc` — where a proposal lands; `gitany label --agent-skill-doc`,
+`gitany milestone --agent-skill-doc` — triage; `gitany search --agent-skill-doc` —
 finding reports across repositories.

@@ -38,6 +38,7 @@ gitany release list -R intra.example.com/owner/repo
 | `auth_header` | `Name: scheme`(`Authorization: Bearer` → `Authorization: Bearer <token>`),或光秃秃的 `Name`(`PRIVATE-TOKEN` → `PRIVATE-TOKEN: <token>`) |
 | `header_auth` | 这个头的形式是否已对平台实测;`false` 时拒绝 token,除非 `--allow-query-auth` 明确接受这次降级(CI 里不允许) |
 | `web_host` | 拼网页地址用的主机,也就是 `-R host/owner/repo` 里点名的那个 |
+| `permissions_header` | 可选:说出一次拒绝需要哪些权限的响应头名(GitHub 的 `X-Accepted-GitHub-Permissions`);403 时 `error.permissions` 带它的原话,remedy 写缺哪一项 |
 | `hosts` | 允许名单:光主机名,无通配符、无协议;token 只到达这些主机 |
 | `caps` | 可选:`repo.create`、`repo.delete`、`release.delete`、`immutable_release`、`asset_sha256_remote` |
 | `[rate_limit]` | `remaining`、`reset`、`limit` 是响应头名;`rps`、`burst` 是预算 |

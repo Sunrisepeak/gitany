@@ -418,6 +418,7 @@ backend::Result<Resolved> resolve_without_account(Invocation& inv, const target:
     const std::string form(desc->caps.auth_header);
     r.token.header_name = form.substr(0, form.find(':'));
     r.token.backend     = desc->id;
+    r.token.permissions_header = std::string(desc->permissions_header);
     r.tgt               = tgt;
     r.tgt.backend       = desc->id;
     r.tgt.host.clear(); // the platform's own API: no account names another
@@ -1391,18 +1392,33 @@ std::string shown_hint(std::string_view token) {
 // is asked: the prompt goes to stderr (stdout stays the document's), the
 // keystrokes are not echoed (mcpplibs.os.terminal's raw mode, where this
 // program may change the terminal's mode), Enter ends the line, Backspace
-// edits it, and Ctrl-C leaves — nothing, with an error already reported. The
-// paste is the one moment the secret is in a person's hands; the screen and
-// the scrollback keep none of it.
+// edits it, and Ctrl-C leaves — nothing, with an error already reported.
+// The line under the prompt is the token's shadow and nothing else: `***` from
+// the first character, then `***` with the last four from the twelfth — the
+// hint `auth list` already shows — because the first suite showed nothing at
+// all, and a person could not tell whether the paste had landed (2026-12-03).
+// The scrollback keeps those four; the rest of the token never reaches it.
 std::optional<std::string> read_token(Invocation& inv, std::string_view platform, std::string_view name) {
     if (!output::stdin_is_tty()) return read_stdin_line();
-    std::print(std::cerr, "{}", sink_line(inv, std::format("token for {} ({}): paste, then Enter  ", platform, name)));
+    std::print(std::cerr, "{}", sink_line(inv, std::format("token for {} ({}): paste, then Enter\n", platform, name)));
     std::string line;
     if (!os::terminal::foreground()) {
         line = read_stdin_line(); // the mode could not be changed: echoed, still one line
     } else if (auto raw = os::terminal::raw_mode::enter(); !raw) {
         line = read_stdin_line();
     } else {
+        // Redrawn with a carriage return and blanks to the previous width: no
+        // escape sequence, and a line of its own — a prompt that wraps under a
+        // narrow terminal is redrawn wrongly by a carriage return.
+        std::string shown;
+        const auto draw = [&](std::string now) {
+            std::print(std::cerr, "\r{:<{}}", now, shown.size());
+            shown = std::move(now);
+        };
+        const auto show = [&] {
+            const auto hint = config::token_hint_of(line);
+            draw(line.empty() ? std::string() : "***" + hint);
+        };
         for (int c = std::cin.get(); c != std::char_traits<char>::eof(); c = std::cin.get()) {
             if (c == '\n' || c == '\r') break;
             if (c == 0x03) { // Ctrl-C: in raw mode the interrupt is this program's keystroke
@@ -1410,8 +1426,13 @@ std::optional<std::string> read_token(Invocation& inv, std::string_view platform
                 report(inv, backend::Error{backend::ErrCode::Usage, "interrupted", "run the command again"});
                 return std::nullopt;
             }
-            if ((c == '\b' || c == 0x7f) && !line.empty()) line.pop_back();
-            else if (c >= 0x20 && c != 0x7f) line.push_back(static_cast<char>(c));
+            if ((c == '\b' || c == 0x7f) && !line.empty()) {
+                line.pop_back();
+                show();
+            } else if (c >= 0x20 && c != 0x7f) {
+                line.push_back(static_cast<char>(c));
+                show();
+            }
         }
     }
     std::print(std::cerr, "\n");
@@ -1696,7 +1717,8 @@ void flow_auth_migrate(Invocation& inv, Context& ctx) {
 void flow_auth_token(Invocation& inv, Context& ctx, const cl::ParsedArgs& p) {
     if (output::stdout_is_tty() && !p.is_flag_set("show-token"))
         return report(inv, backend::Error{backend::ErrCode::Usage, "stdout is a terminal", "pipe the token into its consumer, or pass --show-token to print it anyway"});
-    auto acc = auth::pick(ctx.accounts, p.value("account").value_or(""), "", "");
+    const auto name = p.positional(0).empty() ? p.value("account").value_or("") : p.positional(0); // `auth token <name>`, as `auth test <name>` takes it
+    auto acc = auth::pick(ctx.accounts, name, "", "");
     if (!acc) return report(inv, acc.error());
     auto tok = auth::resolve_token(**acc, [&, process = auth::process_env()](std::string_view k) -> std::optional<std::string> {
         if (auto it = ctx.env.find(k); it != ctx.env.end() && !it->second.empty()) return it->second;
@@ -2625,7 +2647,8 @@ if (skill_doc(inv, "auth", p)) return;
         Scoped h(ctx.log, inv, "auth.migrate");
         flow_auth_migrate(inv, ctx);
     });
-    auth_cmd.subcommand("token").description("print an account's token for a credential helper (a terminal needs --show-token)")
+    auth_cmd.subcommand("token").description("print an account's token for a credential helper: [<name> | --account NAME] (a terminal needs --show-token)")
+        .arg(cl::Arg("name"))
         .option(takes("account", "NAME", "the account"))
         .option(cl::Option("show-token").help("print it even on a terminal"))
         .action([&](const cl::ParsedArgs& p) {
@@ -2755,7 +2778,10 @@ if (skill_doc(inv, "schema", p)) return;
     cl::App api_cmd("api");
     api_cmd.group(schema::group_of("api"));
     api_cmd.description("an authenticated request to the platform's API: <endpoint> [-X METHOD] [-F k=v] [-f k=v] [-H 'K: v'] [--input FILE] [--paginate]; the endpoint is relative to the API base, or from the host's root when it starts with //")
-        .arg(cl::Arg("endpoint").required())
+        // Not `required()` at the parser: the root's index says `gitany api --agent-skill-doc`, and an
+        // agent that copies it must get the sheet, not "required argument 'endpoint' missing". The flow
+        // refuses a missing endpoint with the same words, after the sheet had its chance.
+        .arg(cl::Arg("endpoint"))
         .option(cl::Option("method").short_name('X').takes_value().values({"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD"}).value_name("METHOD").help("GET (default) | POST | PUT | PATCH | DELETE | HEAD"))
         .option(cl::Option("field").short_name('F').takes_value().multiple(true).value_name("k=v").help("a typed parameter: true/false/null/number/JSON, @file, @-"))
         .option(cl::Option("raw-field").short_name('f').takes_value().multiple(true).value_name("k=v").help("a string parameter"))
@@ -3067,6 +3093,16 @@ int run(int argc, char* argv[]) {
             return inv.exit_code;
         }
         env["GITANY_TOKEN"] = argv_token;
+    }
+    // `gitany completion --agent-skill-doc`: the completion machinery reads the arguments before any
+    // action of this program's runs, so the sheet — which the root's index points at by this very
+    // command — is answered here, before the parse. `--help` keeps its precedence.
+    if (args.size() > 1 && args[1] == "completion" && std::ranges::find(args, std::string_view{"--agent-skill-doc"}) != args.end() &&
+        std::ranges::find(args, std::string_view{"--help"}) == args.end() && std::ranges::find(args, std::string_view{"-h"}) == args.end()) {
+        if (auto s = gitany::agent_skills::sheet("completion")) {
+            output::write_stdout(gitany::agent_skills::body(*s));
+            return 0;
+        }
     }
     if (inv.debug_tokens && inv.ci) {
         report(inv, backend::Error{backend::ErrCode::Usage, "--debug-tokens refused in CI: output is logged", "run locally, or read the quarantine file the warning names"});

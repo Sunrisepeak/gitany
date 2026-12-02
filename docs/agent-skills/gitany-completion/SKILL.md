@@ -26,8 +26,8 @@ $ gitany completion bash
 ## Heuristics
 
 - The command names a shell; without one gitany refuses and names the four.
-- This command answers itself: `--agent-skill-doc` is not served here (the completion
-  machinery reads the arguments first), which is why the index lists this skill as a file.
+- `gitany completion --agent-skill-doc` answers this sheet before the completion machinery
+  reads the arguments; the root's index points at it by that command.
 - An agent rarely needs it; a person who types gitany does.
 
 ## Scenarios
@@ -35,7 +35,7 @@ $ gitany completion bash
 | To | In order | See |
 |---|---|---|
 | a person types gitany | wire the script once per shell | — |
-| know the tree as data | `gitany schema` | [schema](../gitany-schema/SKILL.md) |
+| know the tree as data | `gitany schema` | `gitany schema --agent-skill-doc` |
 
 ## Reference
 
@@ -44,4 +44,4 @@ $ gitany completion bash
 
 ## See also
 
-[schema](../gitany-schema/SKILL.md) — the same tree as data.
+`gitany schema --agent-skill-doc` — the same tree as data.

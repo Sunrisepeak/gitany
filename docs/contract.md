@@ -14,7 +14,7 @@ contract the human and machine outputs keep; the architecture design under
 | `run` | the invocation's id (join it with `~/.gitany/history.jsonl`) |
 | `ok` | the answer's truth |
 | `data` | the payload: the shape the command declares |
-| `error` | when `ok` is false: `kind`, `exit`, `http`, `message`, `remedy`, `platform`, `uncertain`, `retry_after` |
+| `error` | when `ok` is false: `kind`, `exit`, `http`, `message`, `remedy`, `platform`, `uncertain`, `retry_after`; `permissions` when the platform said what the token lacks (github: the `X-Accepted-GitHub-Permissions` header, as it spelled it) |
 | `meta` | `command`, `platform`, `account`, `host`, `target`, `pagination`, `rate_limit`, `degradations`, `redactions`, `duration_ms`, `dry_run` |
 
 `gitany schema <noun.verb>` states a command's answer schema as data, and every json

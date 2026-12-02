@@ -325,6 +325,13 @@ E2E replay{"replay", [] {
         expect(eq(j["error"]["retry_after"], 1));
         expect(eq(j["error"]["http"], 429));
         expect(eq(by_token(platform.requests(), tired).size(), std::size_t{4})) << "asked, then the three idempotent retries the policy allows";
+        // A token that lacks a permission: the platform says which (the header github sends with
+        // every refusal of a read-only token, measured 2026-12-03), and so does the remedy
+        auto noperm = platform.github({"issue", "create", "-R", "o/r", "--title", "t", "--json"}, dir,
+                                      {{"GITANY_TOKEN_GITHUB", "NOPERMAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}});
+        expect(fatal(e2e::exited(noperm, 5))) << show(noperm);
+        expect(eq(document(noperm)["error"]["permissions"], "issues=write")) << show(noperm);
+        expect(mentions(noperm, "the token lacks Issues (write)")) << show(noperm);
     };
 
     "a private CA: with GITANY_CA_FILE the platform's own certificate is trusted under full verification; without it the handshake fails; a bad file is named"_test = [&] {
@@ -1410,10 +1417,10 @@ fields = [{{ to = "id", from = "/id", conv = "id" }}, {{ to = "tag", from = "/ta
     "a run's jobs, the list's filters, a retry of the jobs that did not pass, and a commit's checks: each platform's measured routes"_test = [&] {
         if (platform.base.empty()) skip(platform.why_not());
         const auto dir = platform.dir("runs");
-        const auto sent_after = [&](std::size_t before, std::string_view exact) {
+        const auto sent_after = [&](std::size_t before, const std::string& exact) { // a string: json == string_view is ambiguous under MSVC's STL
             const auto all = platform.requests();
             for (std::size_t i = before; i < all.size(); ++i)
-                if (all[i]["path"] == exact) return true;
+                if (all[i]["path"].get_ref<const std::string&>() == exact) return true;
             return false;
         };
 

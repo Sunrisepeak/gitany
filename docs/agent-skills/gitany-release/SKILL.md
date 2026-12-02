@@ -36,15 +36,15 @@ $ gitany release create v1.2.0 --name "1.2.0" --body "the 1.2.0 notes" -R github
 - A draft is unpublished: `release edit <tag> --draft false` is the last step of shipping.
 - `release delete` is destructive: `--yes` off a terminal, and it reads the release first.
 - `release get`'s `assets` field carries the upload targets the platform handed out;
-  [asset](../gitany-asset/SKILL.md) builds on them.
+  `gitany asset --agent-skill-doc` builds on them.
 
 ## Scenarios
 
 | To | In order | See |
 |---|---|---|
-| ship a release | `tag create` → `release create --draft true` → `asset upload` → `asset verify` → `release edit --draft false` | [tag](../gitany-tag/SKILL.md), [asset](../gitany-asset/SKILL.md) |
-| mirror everywhere | the same, on every platform in a plan → `mirror` | [mirror](../gitany-mirror/SKILL.md) |
-| read what shipped | `release list --limit 5` → `release get <tag>` | [asset](../gitany-asset/SKILL.md) |
+| ship a release | `tag create` → `release create --draft true` → `asset upload` → `asset verify` → `release edit --draft false` | `gitany tag --agent-skill-doc`, `gitany asset --agent-skill-doc` |
+| mirror everywhere | the same, on every platform in a plan → `mirror` | `gitany mirror --agent-skill-doc` |
+| read what shipped | `release list --limit 5` → `release get <tag>` | `gitany asset --agent-skill-doc` |
 
 ## Reference
 
@@ -56,5 +56,5 @@ $ gitany release create v1.2.0 --name "1.2.0" --body "the 1.2.0 notes" -R github
 
 ## See also
 
-[tag](../gitany-tag/SKILL.md) — the tag a release references; [asset](../gitany-asset/SKILL.md) —
+`gitany tag --agent-skill-doc` — the tag a release references; `gitany asset --agent-skill-doc` —
 the files of a release; the repository's [publishing a release](../../../.agents/skills/gitany-publish-release/SKILL.md).

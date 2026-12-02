@@ -9,7 +9,7 @@ license: Apache-2.0
 One execution of the repository's CI, on every platform that names one: GitHub's workflow runs,
 GitLab's pipelines, GitCode's actions (measured 2026-12-03); Gitee's actions surface waits for a
 repository with a pipeline to read. The grain is the run; its jobs ride along with `run view` and
-`run jobs`; stages and runners stay with [api](../gitany-api/SKILL.md).
+`run jobs`; stages and runners stay with `gitany api --agent-skill-doc`.
 
 ## Start here
 
@@ -40,15 +40,15 @@ $ gitany run view 1234567 -R github.com/acme/my-tool
   those again; when every job passed, nothing is sent (`action: nothing to retry`).
 - A kind the platform does not serve refuses with its reason: `gitany platforms` names them
   before a request is spent (GitLab: no run log, no pipeline-level artifacts).
-- A pull request's CI is a run: [pr get](../gitany-pr/SKILL.md) names the head sha.
+- A pull request's CI is a run: `pr get` → `gitany pr --agent-skill-doc` names the head sha.
 
 ## Scenarios
 
 | To | In order | See |
 |---|---|---|
-| watch CI | `run list --sha <head>` → `run view ID` → `run retry ID --failed` | [workflow](../gitany-workflow/SKILL.md) |
-| start CI on demand | `workflow start <id> --ref main` → `run list` | [workflow](../gitany-workflow/SKILL.md) |
-| a change lands | `pr create` → `run list` → `pr merge` when green | [pr](../gitany-pr/SKILL.md) |
+| watch CI | `run list --sha <head>` → `run view ID` → `run retry ID --failed` | `gitany workflow --agent-skill-doc` |
+| start CI on demand | `workflow start <id> --ref main` → `run list` | `gitany workflow --agent-skill-doc` |
+| a change lands | `pr create` → `run list` → `pr merge` when green | `gitany pr --agent-skill-doc` |
 
 ## Reference
 
@@ -59,6 +59,6 @@ $ gitany run view 1234567 -R github.com/acme/my-tool
 
 ## See also
 
-[workflow](../gitany-workflow/SKILL.md) — the definitions a run executes; [api](../gitany-api/SKILL.md) —
-jobs, stages and logs at job grain; [history](../gitany-history/SKILL.md) — the gitany
+`gitany workflow --agent-skill-doc` — the definitions a run executes; `gitany api --agent-skill-doc` —
+jobs, stages and logs at job grain; `gitany history --agent-skill-doc` — the gitany
 invocation's own record (`meta.run` is a different `run`).

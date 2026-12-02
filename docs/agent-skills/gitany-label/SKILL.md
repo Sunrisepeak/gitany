@@ -27,15 +27,15 @@ $ gitany label create bug --color DD4B39 --description "something broke" -R gith
 - A refused name or colour is the platform's answer (exit 5 or 8): the reason is in
   `error.message`.
 - `label delete` is destructive: `--yes` off a terminal; it reads the label first.
-- Create the vocabulary once, then apply with [pr labels](../gitany-pr/SKILL.md); an issue takes
-  its labels through [api](../gitany-api/SKILL.md) where no typed verb names it.
+- Create the vocabulary once, then apply with `pr labels` → `gitany pr --agent-skill-doc`; an issue takes
+  its labels through `gitany api --agent-skill-doc` where no typed verb names it.
 
 ## Scenarios
 
 | To | In order | See |
 |---|---|---|
-| triage | `label create` × the vocabulary → `issue list` → `pr labels N --labels a,b` | [issue](../gitany-issue/SKILL.md), [pr](../gitany-pr/SKILL.md) |
-| propose a change | `pr create` → `pr labels N --labels a,b` | [pr](../gitany-pr/SKILL.md) |
+| triage | `label create` × the vocabulary → `issue list` → `pr labels N --labels a,b` | `gitany issue --agent-skill-doc`, `gitany pr --agent-skill-doc` |
+| propose a change | `pr create` → `pr labels N --labels a,b` | `gitany pr --agent-skill-doc` |
 
 ## Reference
 
@@ -45,4 +45,4 @@ $ gitany label create bug --color DD4B39 --description "something broke" -R gith
 
 ## See also
 
-[pr](../gitany-pr/SKILL.md) — `pr labels`; [issue](../gitany-issue/SKILL.md) — what labels triage.
+`gitany pr --agent-skill-doc` — `pr labels`; `gitany issue --agent-skill-doc` — what labels triage.

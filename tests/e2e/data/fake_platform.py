@@ -140,6 +140,12 @@ class Handler(BaseHTTPRequestHandler):
             self.json_reply(429, {"message": "rate limited"}, {"Retry-After": "1", "X-RateLimit-Remaining": "0",
                                                                 "X-RateLimit-Limit": "100"})
             return True
+        if token.startswith("NOPERM"):
+            # github's refusal of a token that lacks a permission (measured 2026-12-03): the
+            # header names what the request needed
+            self.json_reply(403, {"message": "Resource not accessible by personal access token"},
+                            {"X-Accepted-GitHub-Permissions": "issues=write"})
+            return True
         if token.startswith("INVALID"):
             self.json_reply(401, {"message": "Unauthorized"})
             return True

@@ -41,9 +41,9 @@ $ gitany platforms add <my-platform.toml>
 
 | To | In order | See |
 |---|---|---|
-| a platform of your own | the TOML → `platforms validate` → `platforms add` → `auth add … --platform <id>` → the verbs with `-R host/owner/repo` | [auth](../gitany-auth/SKILL.md), [the grammar](../../platforms.md) |
-| call what no verb names | `platforms show <id>` (the rows) → `api` | [api](../gitany-api/SKILL.md) |
-| a verb refuses with `unsupported` | `platforms` → the reason → another verb, or `api` | [the map](../gitany/SKILL.md) |
+| a platform of your own | the TOML → `platforms validate` → `platforms add` → `auth add … --platform <id>` → the verbs with `-R host/owner/repo` | `gitany auth --agent-skill-doc`, [the grammar](../../platforms.md) |
+| call what no verb names | `platforms show <id>` (the rows) → `api` | `gitany api --agent-skill-doc` |
+| a verb refuses with `unsupported` | `platforms` → the reason → another verb, or `api` | `gitany --agent-skill-doc` |
 
 ## Reference
 
@@ -55,5 +55,5 @@ $ gitany platforms add <my-platform.toml>
 
 ## See also
 
-[auth](../gitany-auth/SKILL.md) — the token a new platform's header takes; [api](../gitany-api/SKILL.md) —
-the escape hatch for what no row serves; [config](../gitany-config/SKILL.md) — the home the files live in.
+`gitany auth --agent-skill-doc` — the token a new platform's header takes; `gitany api --agent-skill-doc` —
+the escape hatch for what no row serves; `gitany config --agent-skill-doc` — the home the files live in.

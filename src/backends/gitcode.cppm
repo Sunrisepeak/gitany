@@ -439,12 +439,12 @@ private:
         // API docs, /api/v8): a job's step log is a POST answering JSON, not a
         // byte stream; the workflows route answered an empty list for a
         // repository that has run a workflow, and so did a run's artifacts —
-        // their item shapes are unverified. No route that starts a pipeline is
-        // published among the actions routes.
+        // their item shapes are unverified. The dispatch route is published
+        // (actions/workflows/{id}/dispatches: `ref` and an `inputs` object); its body was not spent.
         {backend::Op::run_logs, backend::Support::unsupported, "a job's step log is a POST query answering JSON (actions/runs/{id}/jobs/{job}/logs), not a byte stream: gitany api -X POST /api/v8/repos/<owner>/<repo>/actions/runs/<id>/jobs/<job>/logs"},
         {backend::Op::run_artifacts, backend::Support::planned, "the run's artifacts route answered an empty list to a credentialed probe; the item shape is unverified"},
         {backend::Op::workflow_list, backend::Support::planned, "the workflows route answered an empty list for a repository that has run a workflow; the item shape is unverified"},
-        {backend::Op::workflow_start, backend::Support::planned, "no route that starts a pipeline is published among the actions routes (AtomGit's docs list runs, jobs, artifacts and their rerun, retry and stop)"},
+        {backend::Op::workflow_start, backend::Support::planned, "the dispatch route is published (actions/workflows/{id}/dispatches, /api/v8: `ref` and an `inputs` object); its body's exact shape is unverified — no pipeline was started on the probe account's behalf"},
         // A job is not retried alone: the failed jobs of a run are, by their ids.
         {backend::Op::job_retry, backend::Support::unsupported, "gitcode retries the failed jobs of a run by their ids in one request (actions/runs/{id}/retry); it publishes no single-job route"},
         // measured with a credential (2026-12-03): no commit status or check-run

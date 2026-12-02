@@ -152,6 +152,7 @@ inline std::string serialize(const bp::BackendDesc& desc, std::span<const bp::Op
     out += std::format("auth_header = {}\n", detail::quoted(desc.caps.auth_header));
     out += std::format("header_auth = {}\n", desc.caps.header_auth ? "true" : "false");
     out += std::format("web_host    = {}\n", detail::quoted(desc.web_host));
+    if (!desc.permissions_header.empty()) out += std::format("permissions_header = {}\n", detail::quoted(desc.permissions_header));
     if (!hosts.empty()) {
         out += "hosts       = [";
         for (std::size_t i = 0; i < hosts.size(); ++i) out += std::format("{}{}", i ? ", " : "", detail::quoted(hosts[i]));
@@ -346,6 +347,7 @@ private:
         need_str("auth_header", this->desc_.auth_header);
         this->desc_.caps.auth_header = this->desc_.auth_header;
         need_str("web_host", this->desc_.web_host, true);
+        need_str("permissions_header", this->desc_.permissions_header, true);
         if (const auto* n = get("header_auth")) {
             if (n->as_boolean()) this->desc_.caps.header_auth = n->as_boolean()->get();
             else this->problems_.push_back(std::format("{}: 'header_auth' is not a boolean", source));
@@ -999,6 +1001,7 @@ inline nlohmann::json to_json(const File& f, std::string_view source) {
     j["auth_header"] = d.caps.auth_header;
     j["header_auth"] = d.caps.header_auth;
     j["web_host"]    = d.web_host;
+    j["permissions_header"] = d.permissions_header;
     j["hosts"]       = f.hosts();
     j["caps"]        = nlohmann::json::array();
     if (d.caps.create_repo) j["caps"].push_back("repo.create");

@@ -40,6 +40,7 @@ For one run without installing — a test, CI — pass `--platform-file intra.to
 | `auth_header` | `Name: scheme` (`Authorization: Bearer` → `Authorization: Bearer <token>`) or a bare `Name` (`PRIVATE-TOKEN` → `PRIVATE-TOKEN: <token>`) |
 | `header_auth` | whether that header form was verified against the platform; `false` refuses the token unless `--allow-query-auth` acknowledges the degradation (never in CI) |
 | `web_host` | the host a web URL is built on — the host `-R host/owner/repo` names |
+| `permissions_header` | optional: the response header naming the permissions a refusal needed (github's `X-Accepted-GitHub-Permissions`); on a 403 `error.permissions` carries it as spelled, and the remedy names what to add |
 | `hosts` | the allow-list: bare hosts, no wildcard, no scheme; a token reaches only these |
 | `caps` | optional: `repo.create`, `repo.delete`, `release.delete`, `immutable_release`, `asset_sha256_remote` |
 | `[rate_limit]` | `remaining`, `reset`, `limit` — response header names; `rps`, `burst` — the budget |

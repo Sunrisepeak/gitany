@@ -30,7 +30,7 @@ $ gitany api repos/acme/my-tool/releases -X POST -F draft=true -f tag_name=v2 -R
 ## Heuristics
 
 - Check first: `gitany platforms show <id>` prints a platform's rows, and a verb that is
-  `unsupported` there says which endpoint is missing — [platforms](../gitany-platforms/SKILL.md).
+  `unsupported` there says which endpoint is missing — `gitany platforms --agent-skill-doc`.
 - Placeholders come from `-R` and the flags: `{owner}` `{repo}` `{branch}` `{user}` `{id}`;
   `--placeholder name=value` adds your own.
 - The token travels in a header only and never follows a redirect; it is refused on argv; an
@@ -42,8 +42,8 @@ $ gitany api repos/acme/my-tool/releases -X POST -F draft=true -f tag_name=v2 -R
 
 | To | In order | See |
 |---|---|---|
-| call what no verb names | `platforms show <id>` → `api <endpoint>` | [platforms](../gitany-platforms/SKILL.md) |
-| a milestone or a job log | `api` with the platform's endpoint | [milestone](../gitany-milestone/SKILL.md), [run](../gitany-run/SKILL.md) |
+| call what no verb names | `platforms show <id>` → `api <endpoint>` | `gitany platforms --agent-skill-doc` |
+| a milestone or a job log | `api` with the platform's endpoint | `gitany milestone --agent-skill-doc`, `gitany run --agent-skill-doc` |
 | a platform of your own, before it is a file | `api` against it → write the rows | [the grammar](../../platforms.md) |
 
 ## Reference
@@ -54,5 +54,5 @@ $ gitany api repos/acme/my-tool/releases -X POST -F draft=true -f tag_name=v2 -R
 
 ## See also
 
-[platforms](../gitany-platforms/SKILL.md) — what is left uncovered; [schema](../gitany-schema/SKILL.md) —
+`gitany platforms --agent-skill-doc` — what is left uncovered; `gitany schema --agent-skill-doc` —
 why the typed verbs exist.

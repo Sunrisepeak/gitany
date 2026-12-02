@@ -150,4 +150,30 @@ UTest skills_suite{"agent skills", [] {
             }
         }
     };
+
+    "a skill points at another skill by its command, and the command has a sheet"_test = [] {
+        // A relative path to a sibling holds only inside the repository: an agent with the
+        // binary alone could not open it, and the repository serves main's text, not this
+        // binary's. Measured 2026-12-03: 138 such pointers across the 24 sheets.
+        const auto keys = gitany::agent_skills::sheet_keys();
+        const auto has  = [&](std::string_view command) { return std::ranges::find(keys, std::format("{}.md", command)) != keys.end(); };
+        std::size_t pointers = 0;
+        for (const auto& key : keys) {
+            const auto s = gitany::agent_skills::sheet(command_of(key));
+            expect(fatal(s.has_value())) << key;
+            expect(s->find("](../gitany") == std::string_view::npos) << key << " points at a sibling skill by path";
+            for (std::size_t at = 0; (at = s->find("--agent-skill-doc", at)) != std::string_view::npos; at += 17) {
+                const auto open = s->rfind('`', at);
+                if (open == std::string_view::npos || at - open > 24 || at < 2) continue;
+                const auto words = s->substr(open + 1, at - open - 2);
+                // prose that names the flag, and the root's `gitany <command> …` template, are not pointers
+                if (!words.starts_with("gitany") || words.find('<') != std::string_view::npos) continue;
+                const auto command = words.size() > 7 ? words.substr(7) : std::string_view{};
+                expect(has(command.empty() ? std::string_view{"root"} : command))
+                    << key << " names `gitany " << command << " --agent-skill-doc`, which has no sheet";
+                ++pointers;
+            }
+        }
+        expect(pointers > 100) << pointers << " pointers across the sheets";
+    };
 }};

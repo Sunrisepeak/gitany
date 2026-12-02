@@ -445,7 +445,7 @@ inline nlohmann::json envelope_schema(std::string_view shape) {
     nlohmann::json error = detail::obj_schema(
         {{"kind", kind}, {"exit", exit_codes}, {"http", detail::t("integer")}, {"message", detail::t("string")},
          {"remedy", detail::t("string")}, {"platform", detail::t("string")}, {"uncertain", detail::t("boolean")},
-         {"planned", detail::t("boolean")},
+         {"planned", detail::t("boolean")}, {"permissions", detail::t("string")},
          {"retry_after", retry_after}},
         {"kind", "exit", "message", "remedy"}, true);
     nlohmann::json target, pagination, rate_limit;
@@ -633,6 +633,7 @@ inline nlohmann::json envelope(std::string_view run, bool ok, nlohmann::json dat
         e["platform"]     = meta.backend;
         e["uncertain"]   = error->error.uncertain;
         e["planned"]     = error->error.planned;
+        if (!error->error.permissions.empty()) e["permissions"] = error->error.permissions; // what the platform said the token lacks, as it spelled it
         e["retry_after"] = error->error.retry_after.count() > 0 ? nlohmann::json(error->error.retry_after.count()) : nlohmann::json(nullptr);
         doc["error"] = std::move(e);
     } else {

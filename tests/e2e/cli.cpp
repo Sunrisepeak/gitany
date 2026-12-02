@@ -878,4 +878,59 @@ E2E cli{"cli", [] {
         auto fields = run({"release", "list", "-R", "github.com/o/r", "--dry-run", "--fields", "tag,name"});
         expect(fatal(e2e::succeeded(fields))) << show(fields);
     };
+
+    "a terminal asked for a token sees its shadow — *** and, from twelve characters, the last four — and never the token itself"_test = [] {
+        std::string python;
+        for (std::string_view name : {"python3", "python"})
+            if (auto r = e2e::run({.argv = {std::string(name), "--version"}, .timeout = std::chrono::seconds{15}}); e2e::succeeded(r)) python = name;
+        if (python.empty()) skip("python3 (or python) is not on PATH: the pseudo-terminal driver is python");
+        const auto dir    = e2e::tree({{"placeholder", ""}});
+        const auto env    = config_env(dir);
+        const auto script = std::filesystem::absolute(__FILE__).parent_path() / "data" / "pty_run.py";
+        const std::string token = std::string(36, 'T') + "7KxQ";
+        const auto has          = [](std::string_view text, std::string_view needle) { return text.find(needle) != std::string_view::npos; };
+        // What the terminal showed, from a spec of steps (data/pty_run.py); the child inherits this
+        // run's environment: the isolated HOME and config.
+        const auto shown = [&](const nlohmann::json& spec) {
+            { std::ofstream f(dir / "pty.json"); f << spec.dump(); }
+            auto r = e2e::run({.argv = {python, script.string(), (dir / "pty.json").string()}, .cwd = dir, .env = env, .timeout = std::chrono::seconds{60}});
+            expect(fatal(e2e::succeeded(r))) << show(r);
+            return nlohmann::json::parse(r.out, nullptr, false);
+        };
+        const auto program = e2e::program("gitany");
+        // A paste lands on the screen as its shadow; Enter stores the account
+        auto first = shown({
+            {"argv", {program, "auth", "add", "work", "--platform", "github"}},
+            {"cwd", dir.string()},
+            {"steps", {{{"expect", "paste, then Enter"}}, {{"send", token}}, {{"expect", R"(\*\*\*7KxQ)"}}, {{"send", "\r"}}, {{"eof", true}}}}});
+        expect(fatal(!first.is_discarded() && first.contains("transcript"))) << "the driver answers a transcript";
+        const std::string screen = first["transcript"];
+        expect(has(screen, "***7KxQ")) << screen << " — the last four, as `auth list` shows them";
+        expect(eq(has(screen, token.substr(0, token.size() - 4)), false)) << screen << " — the token itself never reaches the terminal";
+        expect(eq(first["status"], 0)) << screen;
+        expect(eq(first["restored"], true)) << "Enter leaves the terminal's mode as it was";
+        expect(mentions(run({"auth", "list"}, env), "***7KxQ")) << "the stored account carries the same hint";
+        // Backspace under twelve characters takes the hint back; Ctrl-C leaves, and the mode is restored
+        auto second = shown({
+            {"argv", {program, "auth", "add", "again", "--platform", "github"}},
+            {"cwd", dir.string()},
+            {"steps", {{{"expect", "paste, then Enter"}},
+                       {{"send", std::string(11, 'A') + "7KxQ"}},
+                       {{"expect", R"(\*\*\*7KxQ)"}},
+                       {{"mark", "hinted"}},
+                       {{"send", "\x7f\x7f\x7f\x7f\x7f"}},
+                       {{"expect", R"(\r\*\*\*    )"}}, // *** and the blanks that cleared the hint
+                       {{"mark", "shortened"}},
+                       {{"send", "\x03"}},
+                       {{"expect", "interrupted"}},
+                       {{"eof", true}}}}});
+        expect(fatal(!second.is_discarded() && second.contains("marks"))) << second.dump();
+        const auto text = std::string(second["transcript"]);
+        const auto part = text.substr(second["marks"]["hinted"].get<std::size_t>(),
+                                      second["marks"]["shortened"].get<std::size_t>() - second["marks"]["hinted"].get<std::size_t>());
+        const auto frame = part.substr(part.rfind('\r'));
+        expect(frame.starts_with("\r***") && std::string_view(frame).substr(4).find_first_not_of(' ') == std::string_view::npos) << part << " — the shadow after the backspaces";
+        expect(eq(second["status"], 2)) << text;
+        expect(eq(second["restored"], true)) << "Ctrl-C leaves the terminal's mode as it was";
+    };
 }};

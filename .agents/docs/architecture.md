@@ -330,7 +330,8 @@ alias 只展开为 gitany 的参数,不经过 shell。补全由命令树生成�
 
 ### 5.2 错误与退出码
 
-`error = {kind, exit, http, message, remedy, platform, uncertain, retry_after}`;退出码 0 成功、1 internal、2 usage 与
+`error = {kind, exit, http, message, remedy, platform, uncertain, retry_after}`,平台说了令牌缺什么时另有 `permissions`
+(注册表的 `permissions_header`:GitHub 的 `X-Accepted-GitHub-Permissions`;remedy 随之写"缺 Issues (write)"而不只是"被拒",2026-12-03 实测);退出码 0 成功、1 internal、2 usage 与
 config 与 unsupported、3 auth、4 rate_limit、5 remote、6 verify、7 not_found、8 conflict,细则见
 [docs/contract.md](../../docs/contract.md)。`net::classify` 是 HTTP 状态变成退出码的唯一一处。批量命令的退出码取
 失败步骤里最重的一个,次序 `6 > 3 > 4 > 2 > 5 > 7 > 8`。非幂等请求在发送后传输失败:`uncertain = true`,remedy 是
@@ -415,11 +416,13 @@ schema 表,`[output]`、`[defaults]`、`[http]`、`[history]`、`[host.<host>]`�
 ### 6.5 auth 的生命周期
 
 `auth add` 写账号(来源三选一:`--token-stdin`、`--token-env`、`--token-file`),`auth list`、`auth test`、`auth use`
-(设为其作用域的默认)、`auth remove`、`auth rename`、`auth rotate`、`auth migrate`、`auth token`(给凭据的助手;
-stdout 是 TTY 时必须 `--show-token`)。
+(设为其作用域的默认)、`auth remove`、`auth rename`、`auth rotate`、`auth migrate`、`auth token [<name> | --account NAME]`
+(给凭据的助手;stdout 是 TTY 时必须 `--show-token`)。
 
 - 终端的提示:stdin 是终端且没写来源时等价于 `--token-stdin`:提示走 stderr,按键不回显,Enter 结束,Ctrl-C 退出码 2。
-  非终端不写来源则报错。回显的控制走 `mcpplibs.os.terminal`。
+  非终端不写来源则报错。回显的控制走 `mcpplibs.os.terminal`。提示语的下一行是令牌的影子:从第一个字符起 `***`,满 12 位起
+  `***末四位`(与 `auth list` 同一条规则),回车加空格重画——粘贴之后人知道粘没粘上;滚动缓冲留下的是末四位,不是令牌
+  (e2e:`tests/e2e/data/pty_run.py` 用 pty 驱动真实终端)。
 - 末四位的提示 `token-hint`:token 至少 12 位才写,存 `config.toml`,只进人类的输出(`ga1 ***7KxQ`);`--json` 里只有
   存储的形态。
 - `auth add` 与 `auth test` 显式打印 token 去往的 host 与 header。

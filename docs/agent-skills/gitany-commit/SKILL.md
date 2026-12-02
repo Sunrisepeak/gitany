@@ -27,21 +27,21 @@ $ gitany commit checks 3f2a9c1 -R github.com/acme/my-tool
 ## Heuristics
 
 - `compare` is not served everywhere: a refusal carries `kind: "unsupported"` (exit 2) and the
-  platform's reason — `gitany platforms` says which. For those, [api](../gitany-api/SKILL.md)
+  platform's reason — `gitany platforms` says which. For those, `gitany api --agent-skill-doc`
   against the platform's diff endpoint.
-- A pull request is a living compare: [pr](../gitany-pr/SKILL.md) for the discussion.
+- A pull request is a living compare: `gitany pr --agent-skill-doc` for the discussion.
 - A commit's checks are one list in the run's words: `status` `queued | running | done`, `conclusion`
-  `success | failure | cancelled | skipped | none`. A failed one is a run: [run](../gitany-run/SKILL.md) has its jobs.
-- The base of a compare is often a tag: [tag list](../gitany-tag/SKILL.md) names the versions.
+  `success | failure | cancelled | skipped | none`. A failed one is a run: `gitany run --agent-skill-doc` has its jobs.
+- The base of a compare is often a tag: `tag list` → `gitany tag --agent-skill-doc` names the versions.
 
 ## Scenarios
 
 | To | In order | See |
 |---|---|---|
-| read a repository | `repo get` → `commit list` → `release list` | [repo](../gitany-repo/SKILL.md) |
-| review a change | `commit compare --base main --head feature/x` → `pr create` | [pr](../gitany-pr/SKILL.md) |
-| did this commit pass | `commit checks <sha>` → `run view <id>` of the one that failed | [run](../gitany-run/SKILL.md) |
-| release notes from the diff | `tag list` → `commit compare --base <last tag> --head main` | [release](../gitany-release/SKILL.md) |
+| read a repository | `repo get` → `commit list` → `release list` | `gitany repo --agent-skill-doc` |
+| review a change | `commit compare --base main --head feature/x` → `pr create` | `gitany pr --agent-skill-doc` |
+| did this commit pass | `commit checks <sha>` → `run view <id>` of the one that failed | `gitany run --agent-skill-doc` |
+| release notes from the diff | `tag list` → `commit compare --base <last tag> --head main` | `gitany release --agent-skill-doc` |
 
 ## Reference
 
@@ -52,5 +52,5 @@ $ gitany commit checks 3f2a9c1 -R github.com/acme/my-tool
 
 ## See also
 
-[tag](../gitany-tag/SKILL.md), [branch](../gitany-branch/SKILL.md) — the refs a compare reads;
-[pr](../gitany-pr/SKILL.md) — what a change carries.
+`gitany tag --agent-skill-doc`, `gitany branch --agent-skill-doc` — the refs a compare reads;
+`gitany pr --agent-skill-doc` — what a change carries.

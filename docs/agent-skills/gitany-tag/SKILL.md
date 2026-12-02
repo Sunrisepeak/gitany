@@ -28,15 +28,15 @@ $ gitany tag create v1.2.0 --ref main -R github.com/acme/my-tool --dry-run
 - `tag delete` is destructive: `--yes` off a terminal, and it reads the tag first.
 - A tag that already exists is the platform's refusal (exit 8 or 5, its reason in `error.message`):
   list first when the tag may exist.
-- Branches answer to the same verbs under [branch](../gitany-branch/SKILL.md).
+- Branches answer to the same verbs under `gitany branch --agent-skill-doc`.
 
 ## Scenarios
 
 | To | In order | See |
 |---|---|---|
-| ship a release | `tag create` → `release create` → `asset upload` → `asset verify` | [release](../gitany-release/SKILL.md) |
-| compare two versions | `tag list` → `commit compare --base v1.0.0 --head v1.1.0` | [commit](../gitany-commit/SKILL.md) |
-| mirror a release everywhere | the tag exists on every target → a plan → `mirror` | [mirror](../gitany-mirror/SKILL.md) |
+| ship a release | `tag create` → `release create` → `asset upload` → `asset verify` | `gitany release --agent-skill-doc` |
+| compare two versions | `tag list` → `commit compare --base v1.0.0 --head v1.1.0` | `gitany commit --agent-skill-doc` |
+| mirror a release everywhere | the tag exists on every target → a plan → `mirror` | `gitany mirror --agent-skill-doc` |
 
 ## Reference
 
@@ -46,5 +46,5 @@ $ gitany tag create v1.2.0 --ref main -R github.com/acme/my-tool --dry-run
 
 ## See also
 
-[branch](../gitany-branch/SKILL.md) — the same verbs for branches; [release](../gitany-release/SKILL.md) —
+`gitany branch --agent-skill-doc` — the same verbs for branches; `gitany release --agent-skill-doc` —
 releases tag too; the repository's [publishing a release](../../../.agents/skills/gitany-publish-release/SKILL.md).
