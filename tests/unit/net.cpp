@@ -191,4 +191,26 @@ UTest net_suite{"net", [] {
         expect(nowhere.error().message.find("declares no host") != std::string::npos) << nowhere.error().message;
         expect(eq(t.sent.size(), std::size_t{1})) << "nothing was sent for a refused request";
     };
+
+    "the transport names itself on every request: a User-Agent is added, and one the caller named stays"_test = [] {
+        std::map<std::string, std::string> h;
+        gitany::net::detail::add_user_agent(h, "gitany/1.2.3");
+        expect(eq(h.at("User-Agent"), std::string("gitany/1.2.3")));
+        // `api -H` named it first, in a spelling of its own: the transport's is the default, not an override
+        for (const std::string name : {"user-agent", "USER-AGENT", "User-Agent"}) {
+            std::map<std::string, std::string> own{{name, "probe/1"}};
+            gitany::net::detail::add_user_agent(own, "gitany/1.2.3");
+            expect(eq(own.size(), std::size_t{1})) << name;
+            expect(eq(own.at(name), std::string("probe/1"))) << name;
+        }
+        // nothing to name: nothing is added
+        std::map<std::string, std::string> none;
+        gitany::net::detail::add_user_agent(none, "");
+        expect(eq(none.size(), std::size_t{0}));
+        // and the seam a dry run reads names the header
+        gitany::net::TinyTransport named(true, {}, "gitany/x");
+        expect(eq(named.extra_header_names(), std::vector<std::string>{"User-Agent"}));
+        gitany::net::TinyTransport silent;
+        expect(eq(silent.extra_header_names().size(), std::size_t{0}));
+    };
 }};

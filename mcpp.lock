@@ -141,21 +141,21 @@ source  = "index+mcpplibs@0.4.8"
 hash    = "fnv1a:c06e42a4f73f118f"
 targets = ["aarch64-macos", "x86_64-linux-gnu", "x86_64-linux-musl", "x86_64-openkal", "x86_64-windows-msvc"]
 
-[package."mcpplibs.os+b251c826d8c50"]
+[package."mcpplibs.os+b2526a46d8c59"]
 namespace = "mcpplibs"
 version = "0.4.5"
 source  = "index+mcpplibs@0.4.5"
 hash    = "fnv1a:c06e45a4f73f16a8"
 targets = ["aarch64-macos", "x86_64-linux-gnu", "x86_64-linux-musl", "x86_64-windows-msvc"]
-programs = ["build:gitany@2026.12.3.1"]
+programs = ["build:gitany@2026.12.3.2"]
 
-[package."mcpplibs.os+b52b8a5e8ca62"]
+[package."mcpplibs.os+b845d248c6497"]
 namespace = "mcpplibs"
 version = "0.4.5"
 source  = "index+mcpplibs@0.4.5"
 hash    = "fnv1a:c06e45a4f73f16a8"
 targets = ["x86_64-openkal"]
-programs = ["build:gitany@2026.12.3.1", "build:mcpplibs.openkal-platform@0.32.1"]
+programs = ["build:gitany@2026.12.3.2", "build:mcpplibs.openkal-platform@0.32.1"]
 
 [package."tinyhttps"]
 namespace = "mcpplibs"

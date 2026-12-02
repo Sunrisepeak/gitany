@@ -704,6 +704,38 @@ E2E replay{"replay", [] {
         expect(eq(on_disk.str().find(token), std::string::npos)) << "the echoed credential never reaches the file";
     };
 
+    "every request names the tool — User-Agent: gitany/<version> — and github's shape refuses a request without one"_test = [&] {
+        if (platform.base.empty()) skip(platform.why_not());
+        const auto dir = platform.dir("user-agent");
+        // the version the program states is the one it names itself with: no second copy of the number here
+        const auto stated = platform.run({"version"}, dir);
+        expect(fatal(e2e::succeeded(stated))) << show(stated);
+        const auto expected = "gitany/" + stated.out.substr(0, stated.out.find('\n'));
+        // the fake answers 403 to a github-shaped request without the header, as api.github.com does (2026-12-03)
+        const auto before = platform.requests().size();
+        auto github_list = platform.github({"release", "list", "-R", "github.com/o/r", "--json"}, dir);
+        expect(fatal(e2e::succeeded(github_list))) << show(github_list);
+        auto gitlab_list = platform.gitlab({"release", "list", "-R", "gitlab.com/o/r", "--json"}, dir);
+        expect(fatal(e2e::succeeded(gitlab_list))) << show(gitlab_list);
+        auto gitcode_list = platform.gitcode({"release", "list", "-R", "o/r", "--json"}, dir);
+        expect(fatal(e2e::succeeded(gitcode_list))) << show(gitcode_list);
+        const auto reqs = platform.requests();
+        expect(fatal(reqs.size() > before)) << "nothing was sent";
+        for (std::size_t i = before; i < reqs.size(); ++i)
+            expect(reqs[i]["user_agent"].template get<std::string>() == expected) << reqs[i].dump();
+    };
+
+    "a User-Agent the caller named with `api -H` is sent as named"_test = [&] {
+        if (platform.base.empty()) skip(platform.why_not());
+        const auto dir    = platform.dir("user-agent-own");
+        const auto before = platform.requests().size();
+        auto r = platform.github({"api", "/user", "-H", "User-Agent: probe/1", "--json"}, dir);
+        expect(fatal(e2e::succeeded(r))) << show(r);
+        const auto reqs = platform.requests();
+        expect(fatal(eq(reqs.size(), before + 1))) << "the api command sends one request";
+        expect(eq(reqs.back()["user_agent"], "probe/1"));
+    };
+
     "github's shape: Link-header pagination follows the platform's cursor; the issues feed drops pull requests; the header is Bearer"_test = [&] {
         if (platform.base.empty()) skip(platform.why_not());
         const auto dir = platform.dir("github");

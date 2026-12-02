@@ -40,7 +40,7 @@ public:
     virtual ~Transport() = default;
     virtual backend::Result<backend::HttpResponseLike> send(const backend::Request& r) = 0;
     // What a request WOULD be, for --dry-run: the transport's own header
-    // names (none today; a proxy or a user agent would land here).
+    // names, the ones no plan carries (TinyTransport's is User-Agent).
     virtual std::vector<std::string> extra_header_names() const { return {}; }
 };
 
@@ -130,6 +130,28 @@ inline backend::Error classify(const backend::Request& r, const backend::HttpRes
 }
 
 
+namespace detail {
+
+// The one header the transport adds of its own. GitHub's REST API refuses a
+// request without a User-Agent: measured 2026-12-03, `GET /user` with a valid
+// token answered 403 — "Request forbidden by administrative rules. Please
+// make sure your request has a User-Agent header" — and the same request
+// with the header 200; tinyhttps sends none. A User-Agent the caller named
+// (`api -H`, in any spelling of the name) stays: this one is the default.
+inline void add_user_agent(std::map<std::string, std::string>& headers, std::string_view user_agent) {
+    if (user_agent.empty()) return;
+    const auto is_user_agent = [](std::string_view name) {
+        return name.size() == 10 && std::ranges::equal(name, std::string_view{"User-Agent"}, [](unsigned char a, unsigned char b) {
+                   return std::tolower(a) == std::tolower(b);
+               });
+    };
+    for (const auto& [name, _] : headers)
+        if (is_user_agent(name)) return;
+    headers.emplace("User-Agent", std::string(user_agent));
+}
+
+} // namespace detail
+
 // tinyhttps-backed transport. Response fields land in the backend layer's own
 // vocabulary (no platform detail leaks past this seam).
 class TinyTransport final : public Transport {
@@ -139,8 +161,15 @@ public:
     // it is never the transport's own decision. `timeout` is the config's
     // [http] timeout in seconds: the bound of one read and of the connect
     // (0: the library's own, 10 s to connect and 60 s to read).
-    explicit TinyTransport(bool verify_tls = true, std::chrono::seconds timeout = {})
-        : verify_tls_(verify_tls), timeout_(timeout) {}
+    // `user_agent` is what every request names itself with — the CLI hands in
+    // `gitany/<version>`, the transport does not know the program's version;
+    // empty adds none.
+    explicit TinyTransport(bool verify_tls = true, std::chrono::seconds timeout = {}, std::string user_agent = {})
+        : verify_tls_(verify_tls), timeout_(timeout), user_agent_(std::move(user_agent)) {}
+
+    std::vector<std::string> extra_header_names() const override {
+        return user_agent_.empty() ? std::vector<std::string>{} : std::vector<std::string>{"User-Agent"};
+    }
 
     backend::Result<backend::HttpResponseLike> send(const backend::Request& r) override {
         tinyhttps::HttpRequest req;
@@ -152,6 +181,7 @@ public:
         else if (r.method == "HEAD") req.method = tinyhttps::Method::HEAD;
         req.url     = r.url;
         req.headers = r.headers;
+        detail::add_user_agent(req.headers, user_agent_);
         req.body    = r.body;
 
         tinyhttps::HttpClientConfig cfg;
@@ -203,6 +233,7 @@ public:
 private:
     bool                verify_tls_;
     std::chrono::seconds timeout_;
+    std::string          user_agent_;
 };
 
 // The retry policy of the thread (design §7.4): idempotent requests are retried
