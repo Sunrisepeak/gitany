@@ -558,6 +558,8 @@ POST、PUT、DELETE 发出后连接断开时,远端可能已经做了:不盲重�
 `docs/agent-skills/<name>/SKILL.md`,`name` 是 `gitany-<command>`,根是 `gitany`;frontmatter 是 `name`、
 `description`、`license`;每份不超过 100 行,英文。正文五段:Start here、Heuristics、Scenarios、Reference、
 See also。根 skill 是地图,末尾是由二进制生成的索引。仓库的 `.agents/skills/` 放面向任务的 SOP,不编入。
+兄弟 skill 之间只以命令相指(`gitany <command> --agent-skill-doc`,离线可用、与二进制同版本):相对路径只在仓库里
+成立,只有二进制的 agent 打不开;指向仓库独有文档的链接(`contract.md`、`platforms.md`、`AGENTS.md`)保留。
 
 ### 10.2 输出与嵌入
 
@@ -572,7 +574,7 @@ See also。根 skill 是地图,末尾是由二进制生成的索引。仓库的 
 |---|---|---|
 | 格式 | unit | `name` 与目录一致;`description` 存在且无管道符;不超过 100 行;无 CR;无禁用的词;索引覆盖每个 skill |
 | 覆盖 | unit · e2e | 命令树第一级的每个命令有 skill,根也有一份 |
-| 链接 | unit | 每份 skill 里相对链接的目标存在 |
+| 链接 | unit · e2e | 相对链接(仓库独有的文档)的目标存在;兄弟 skill 只以命令相指,被指的命令有 sheet、以 0 退出 |
 | 示例可执行 | e2e | console 块的命令行以 `--dry-run` 实跑;含 `<占位符>` 的行是模板 |
 
 ## 11. 构建、测试与发布

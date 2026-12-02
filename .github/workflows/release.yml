@@ -231,6 +231,12 @@ jobs:
         with:
           path: dist
           merge-multiple: true
+      # The release notes of this version, docs/release-notes/<version>.md, when the tree has it
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          sparse-checkout: docs/release-notes
+          sparse-checkout-cone-mode: false
+
       - name: Draft release v${{ needs.descriptor.outputs.version }}
         env:
           GH_TOKEN: ${{ github.token }}
@@ -242,6 +248,10 @@ jobs:
           if gh release view "v$VERSION" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             echo "release v$VERSION exists; refusing to change its assets"; exit 1
           fi
+          # The package's paragraph as the two published releases state it ("with the .okso they
+          # link" was hand-edited out of both), then what changed: docs/release-notes/<version>.md,
+          # when the tree has it. What changed is not written here, where it would go stale.
+          notes="One package for every system: the x86_64 and aarch64 OpenKal images of gitany, and launchers for POSIX and Windows. The images link nothing — the libraries are vendored into them. The runner is a dependency: xlings installs xim:okrun once (the descriptor's deps) and every such package reuses it. The .okb holds the images alone. gitany.lua is the xim-pkgindex descriptor. Verify with SHA256SUMS."
+          if [ -f "docs/release-notes/$VERSION.md" ]; then notes="$notes"$'\n\n'"$(cat "docs/release-notes/$VERSION.md")"; fi
           gh release create "v$VERSION" "${assets[@]}" --repo "$GITHUB_REPOSITORY" --draft \
-            --title "gitany $VERSION" \
-            --notes "One package for every system: the x86_64 and aarch64 OpenKal images of gitany with the .okso they link, and launchers for POSIX and Windows. The runner is a dependency — xlings installs xim:okrun once (the descriptor's deps) and every such package reuses it. The .okb holds the images alone. gitany.lua is the xim-pkgindex descriptor. Verify with SHA256SUMS."
+            --title "gitany $VERSION" --notes "$notes"

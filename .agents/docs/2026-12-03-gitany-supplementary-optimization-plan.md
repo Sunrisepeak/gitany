@@ -24,8 +24,8 @@ checkpoint,最后一个 commit 带版本号 `2026.12.3.3`,所以它同时是 rel
 - **目录是唯一的事实源。** 顺序、分组、每个动词的选项都写在 `schema.cppm` 的目录里;help、无动词时的提示、
   根 skill 的索引、补全读同一份数据。
 - **声称要有凭据。** 一个平台的行为由探测记录或能抓住回归的 e2e 证明;假平台的形状必须跟着真实探测走。
-  2026-12-03 之后,四个平台都有可用的凭据(`speak-agent`、`xlings-res`、`sunrisepeak-gitee`),新的平台
-  声明一律先探测。
+  2026-12-03 之后,四个平台都有可用的凭据(GitHub 的 `speak-agent` 只读、`speak-agent-all` 可写,GitCode 的
+  `xlings-res`,Gitee 的 `sunrisepeak-gitee`),新的平台声明一律先探测。
 
 ## 1. 命令面:一个顺序,四个分组,启发式引导
 
@@ -59,14 +59,14 @@ CN 镜像 `mcpp-res/cmdline` 的 release `0.0.7` 与资产 `cmdline-0.0.7.tar.gz
 `release create`、`asset upload`),下载回来与 GitHub 归档同一 sha256(`2e998d70…`);mcpplibs/mcpp-index#974 合并
 (`bcf6e275`):三个平台各一段,`tests/examples/cmdline` 升到 0.0.7 并断言分组的次序。本地:`lua5.4` 的六个
 描述符 lint 全过;`bash tests/run_members.sh cmdline` → `cmdline: ok`。gitany 取 0.0.7 并重新推导 lock
-(PR #10 `3919948`;lock 的三个本地腿由真实构建得出,另三个沿用,CI 的每条腿验证 lock 不变)。
+(PR #10 `3919948`;gnu、musl、openkal 三条腿由本地真实构建得出,macOS 与 Windows 两条腿的 target 按上一次的做法写进同一条目,CI 的每条腿验证 lock 不变)。
 
 ## 3. skill 的 See also 放命令
 
 **问题。** skill 里指向兄弟 skill 的是相对路径(`[config](../gitany-config/SKILL.md)`),只在仓库的
 `docs/agent-skills/` 下成立:只有二进制的 agent 打不开,去仓库取到的是 `main` 上的版本。
 
-**已落地(PR #10,2026-12-03 实测 138 处,另有 3 处指向根 skill)。** 全部改成 `gitany <command> --agent-skill-doc`
+**已落地(PR #10;2026-12-03 在 `2336f95` 上数得 177 处兄弟 skill 链接,另有 3 处指向根 skill)。** 全部改成 `gitany <command> --agent-skill-doc`
 (带动词短语的那 8 处写成 `` `pr get` → `gitany pr --agent-skill-doc` ``);指向仓库独有文档的链接保留
 (`contract.md`、`platforms.md`、`AGENTS.md`)。守卫:单测断言没有兄弟路径、每个被指的命令都有 sheet;e2e 把每个
 sheet 里写到的 `gitany <cmd> --agent-skill-doc` 都跑一遍,以 0 退出。守卫一上线就抓到两处根索引原样打印、
@@ -115,6 +115,7 @@ sheet 里写到的 `gitany <cmd> --agent-skill-doc` 都跑一遍,以 0 退出。
 | G20 | clang 收下、gcc 拒绝的行 | write verbs 的首轮 CI:gcc 与 musl 两条腿红,七行的 designator 不按声明顺序(`-Wreorder-init-list` 在 clang 只是告警,构建成功时 mcpp 不打印告警;`mcpp.toml` 的 cxxflags 不能按编译器区分,gcc 不认这个 `-Werror=`) | 七行改正;规则写在 `OpSpec` 处 | — | 已落地(`267ba37`);本地拦不住这一点,记给 mcpp |
 | G21 | Gitee 上列出个人的仓库 | `repo list -R gitee.com/<user>/<repo>` 走 `orgs/{owner}/repos`,答 404 Group(2026-12-03 实测) | 个人的仓库在 `users/{login}/repos`(待探测确认) | Gitee | 待做 |
 | G22 | Windows 腿的 e2e 编译失败 | MSVC 的 STL 上 `json == string_view` 有歧义(replay.cpp,`2336f95` 的 CI) | 测试里按字符串比较 | — | 已落地 |
+| G23 | Gitee 的 `label list` 没有分页参数 | v5 的这个操作不声明 `per_page`/`page`(2026-12-03 核对),`--limit` 只在本地裁剪;表驱动的 e2e 因此对"平台不分页的列表"放行 `--limit`/`--page`,并写明理由 | 平台事实记在行与测试里,行为不变 | Gitee | 已记录 |
 
 **验证的约定。** 每条一个用例:单测断言目录里的选项与各平台的行;e2e 以假平台的请求日志证明发出的是什么;
 平台形状由探测证明(本表"平台差异"一栏即探测记录的摘要,不含凭据)。
@@ -143,11 +144,16 @@ openxlings/xlings#744);用户的 shell 要 source xlings 的 profile 补全才�
    最后带版本 `2026.12.3.3`,即 release PR)→ 发布 → CN 镜像 → xim-pkgindex 的新版本条目(§7)→ 本机升级。
 2. 设计的变化随 PR #10 写回 architecture.md(已写:§3.1 的目录与输出、§3.4 的 `//`、§4.2 的 `{?k=v}` 与
    `Conv`、§8.1 的四个 header 形式)。
-3. 发布说明的模板:`release.yml` 生成的说明里还有一句 "with the .okso they link",v2026.12.3.1、v2026.12.3.2
-   都是发布前手改的;随这次一起改模板。状态:待做。
+3. 发布说明:模板里有一句 "with the .okso they link",v2026.12.3.1、v2026.12.3.2 都是发布前手改的。已改:模板只写
+   包的那段(与两次已发布的说明相同),"这一版改了什么"从树的 `docs/release-notes/<version>.md` 读(draft 的 job
+   为此加了一步 sparse checkout);本版的那份(中英)已写好。
 4. CN 镜像用 gitany 自己做(`release create` + `asset upload`,gitcode 的 `xlings-res` 账号)。
 5. 验收:xim-pkgindex 那个 PR 从 `pr create`、等 CI(`run list --sha`、`commit checks`)、`pr merge` 到发布后的
    `release edit`、本机 `xlings update` 与升级,全程只用 gitany;不得不退回 `gh` 的地方记在 §11。
+6. 版本号的机械步骤(本次走通):三处一起改——`mcpp.toml` 的 `version`、`src/cli.cppm` 的 `version` 常量、`mcpp.lock`
+   里两个 `mcpplibs.os` 条目(键名随程序 id 变,`programs` 行写新版本;targets 由本地 `mcpp build`、
+   `--target x86_64-linux-musl`、`--target x86_64-openkal` 得出 gnu/musl/openkal,macOS 与 Windows 沿用上一次的条目)。
+   验证:三条腿的二进制都报 `2026.12.3.3`,再跑一次构建 lock 不再变动。
 
 ## 9. 默认取值,可改
 
@@ -165,14 +171,18 @@ openxlings/xlings#744);用户的 shell 要 source xlings 的 profile 补全才�
   落地;§1、§3、§4、§5 落地;用三个凭据实测了 Gitee 的 header 形式(`Authorization: token` → 200,匿名 401,
   四个平台的 header 全部已验证)、GitCode 的 actions(v8)、GitHub 的 jobs 与 checks、GitLab 的 jobs;新增
   G17–G22 与 G5 的 GitCode 一栏。
+- 2026-12-03(深夜):`speak-agent-all` 验证可写,之后的 GitHub 写操作走它;发布说明模板已改。
+- 2026-12-03(深夜,二):版本 `2026.12.3.3` 的三处改动与 lock 的两个条目落地(三条本地腿构建得出,macOS/Windows 沿用);
+  发布说明改为读 `docs/release-notes/<version>.md`,本版那份写好;本文件按自查改正:链接数(177+3)、lock 的腿、
+  说明的机制,新增 G23 与 §12。
 
 ## 11. 执行记录:哪些操作经了别的东西,为什么
 
-规则是 GitHub 上的操作都走 gitany 的 `speak-agent` 账号。实测这枚 fine-grained 令牌(2027-03-02 过期)对
-`Sunrisepeak/gitany`、`mcpplibs/cmdline`、`mcpplibs/mcpp-index`、`openxlings/xim-pkgindex` 都是协作者,但令牌的权限
-是只读的:每一次写都被拒,`X-Accepted-GitHub-Permissions` 逐个写明要 `issues=write`、`pull_requests=write`、
-`contents=write`、`workflows=write`(现在 gitany 的 remedy 会直接说出缺的那一项,G12)。令牌补上 Issues、
-Pull requests、Contents、Actions 的写权限之后,同样的命令不必改。
+规则是 GitHub 上的操作都走 gitany:`speak-agent` 读,`speak-agent-all` 写(2026-12-03 深夜起)。`speak-agent` 是一枚
+fine-grained 令牌(2027-03-02 过期),对四个仓库都是协作者,但权限只读:每一次写都被拒,`X-Accepted-GitHub-Permissions`
+逐个写明要 `issues=write`、`pull_requests=write`、`contents=write`、`workflows=write`(gitany 的 remedy 现在直接说出
+缺的那一项,G12)。`speak-agent-all` 同名登录、另一枚令牌:对已合并的 PR #8 再发一次 `pr merge`(平台本就会拒绝,
+什么都没改)——`speak-agent` 答 403 `contents=write`,`speak-agent-all` 通过。它之前的写操作经了 gh,逐笔记在下表。
 
 | 操作 | 经了什么 | gitany 这边缺什么 |
 |---|---|---|
@@ -184,6 +194,27 @@ Pull requests、Contents、Actions 的写权限之后,同样的命令不必改�
 | CI 失败 job 的日志(gcc 腿、musl 腿、Windows 腿,共三次) | gh(`gh run view --job --log`) | `actions/jobs/{id}/logs` 答 302 到签名 URL,gitany 不带凭据跟随(G19);`annotations` 能读,但没有错误的正文 |
 | Gitee 的 header 形式探测;GitLab 的形状探测 | curl(Gitee 探测时 gitany 还拒付;GitLab 是匿名读) | G14:没有账号就不发请求 |
 | 验证 G12 | gitany(`speak-agent` 的真实只读令牌:`issue create` → 403,没有创建任何东西) | — |
+| `speak-agent-all` 可写的验证 | gitany(对已合并的 PR #8 发 `pr merge`:只读令牌 403,可写令牌通过;PR 的状态没有变) | — |
 
-xim-pkgindex 上要绕过 review 规则的合并,speak-agent 不是管理员:即使令牌补了权限,这一步仍要 Sunrisepeak 的凭据
-(给 gitany 加一个 `Sunrisepeak` 账号,或退回 gh,二选一,由维护者定)。
+xim-pkgindex 上要绕过 review 规则的合并,speak-agent 不是管理员:`speak-agent-all` 能不能合,到那一步实测;合不了就退回 gh
+(Sunrisepeak 的凭据),记在这里。
+
+## 12. 质量与验证(本次)
+
+**测试。** `mcpp test` 406 个用例(19 个程序)全过;新增的 e2e 覆盖:三个假平台上的 jobs、过滤、`retry --failed`、
+`commit checks`(`tests/e2e/replay.cpp`)、help 的分组与裸命令的回答、真终端里的令牌影子(`tests/e2e/cli.cpp` +
+`tests/e2e/data/pty_run.py`)、skill 指针的守卫(`tests/unit/skills.cpp`、`tests/e2e/skills.cpp`);单测覆盖
+`{?k=v}`、`epoch_ms`、`result_word`、Gitee 的 header、403 的 permissions、`spoken_permissions`。
+
+**真实探测。** 每条平台声明都有凭据实测或 e2e:Gitee 的 `Authorization: token`(200,匿名 401)、GitCode 的
+`/api/v8` actions、GitHub 的 jobs / check-runs / combined status / 过滤、GitLab 的 jobs 与 `ref`/`sha`;Gitee 与
+GitCode 的 commit-check 路由(404)、GitLab 的匿名 401 都记在 §6 的相应行。
+
+**没有验证到的(留给发布那一步或下个版本)。** 改过的 release 流水线(说明文件的 sparse checkout)要到发布时
+才第一次跑;xim 的补全配方与 `config()` 注册在隔离 home 里演练过,但配方本身还没进 index;GitCode 的
+`rerun`/`retry`/`stop` 三条写路由是文档事实、没有真花过;Windows 与 ARM64 上的补全、`speak-agent-all` 在
+`openxlings/xim-pkgindex` 上的权限,都到那一步才知道;G14、G16、G19、G21 与可选的 G11 仍是开着的缺口。
+
+**质量的边界。** 平台事实一律先进注册表或行、再由探测证明;选项要么改变请求、要么按名拒绝(表驱动 e2e 守着);
+输出没有任何一条绕过净化;错误与 remedy 说清"是谁、缺什么、下一步"。gcc 的腿抓到了 clang 收下的一类错误(G20),
+这是这台机器上唯一拦不住的地方(mcpp 在成功的构建里不打印告警)。
