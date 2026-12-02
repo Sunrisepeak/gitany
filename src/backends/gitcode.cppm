@@ -133,6 +133,25 @@ constexpr FieldMap milestone_fields[] = {
     {"due_on", "/due_on", rfc3339},
 };
 
+// (design §3.1): search — measured with a credential (probed 2026-12-03):
+// both endpoints answer a bare array; a repository hit names its page as
+// `web_url`, an issue hit its repository as `repository.full_name`, its number
+// as a string, and its times with an offset (+08:00).
+constexpr FieldMap search_repo_fields[] = {
+    {"id", "/id", id},
+    {"title", "/full_name", text},
+    {"repo", "/full_name", text},
+    {"url", "/web_url|/html_url", text},
+    {"updated_at", "/pushed_at|/updated_at", rfc3339},
+};
+constexpr FieldMap search_discussion_fields[] = {
+    {"id", "/id", id},
+    {"title", "/title", text},
+    {"repo", "/repository/full_name", text},
+    {"url", "/html_url", text},
+    {"updated_at", "/updated_at|/created_at", rfc3339},
+};
+
 } // namespace gitany::backend::gitcode::rows
 
 export namespace gitany::backend::gitcode {
@@ -318,6 +337,15 @@ private:
             // 获取仓库所有里程碑: GET /api/v5/repos/{owner}/{repo}/milestones (page, per_page).
             {.op = Op::milestones_list, .method = "GET", .path = "repos/{owner}/{repo}/milestones", .query = rows::list_query,
              .page = page_param, .fields = rows::milestone_fields, .headers = rows::accept},
+            // (design §3.1): search — probed with a credential (2026-12-03): GET
+            // /api/v5/search/repositories and /search/issues answer a bare array, paged by
+            // page and per_page as every v5 list is.
+            {.op = Op::search_repos, .method = "GET", .path = "search/repositories",
+             .query = "q={query}&per_page={#limit}&page={#page}", .page = page_param,
+             .fields = rows::search_repo_fields, .headers = rows::accept, .stamp = "repo"},
+            {.op = Op::search_issues, .method = "GET", .path = "search/issues",
+             .query = "q={query}&per_page={#limit}&page={#page}", .page = page_param,
+             .fields = rows::search_discussion_fields, .headers = rows::accept, .stamp = "issue"},
         };
     }
 
@@ -342,13 +370,12 @@ private:
         {backend::Op::pr_close, backend::Support::unsupported, "nothing verified says a pull request can be closed through the API; close it from the web UI"},
         {backend::Op::pr_reopen, backend::Support::unsupported, "nothing verified says a pull request can be reopened through the API; reopen it from the web UI"},
         {backend::Op::release_delete, backend::Support::unsupported, "gitcode publishes no release-delete API: a release is deleted from the web UI, or a corrected one is published under a new tag"},
-        // probes (design §3.1): the search endpoints answer 401 to an
-        // anonymous probe and name AtomGit's own search docs — the shape is
-        // unverified, so the rows wait for a credential to probe with.
-        {backend::Op::search_repos, backend::Support::planned, "search answers 401 to an anonymous probe; the v5 search shape is unverified until probed with a credential"},
-        {backend::Op::search_issues, backend::Support::planned, "search answers 401 to an anonymous probe; the v5 search shape is unverified until probed with a credential"},
-        {backend::Op::search_prs, backend::Support::planned, "search answers 401 to an anonymous probe; the v5 search shape is unverified until probed with a credential"},
-        {backend::Op::search_code, backend::Support::planned, "search answers 401 to an anonymous probe; the v5 search shape is unverified until probed with a credential"},
+        // measured with a credential (design §3.1, probed 2026-12-03): search/code
+        // answers 404 — gitcode publishes no code search endpoint; and the issues
+        // search states nothing that tells a pull request from an issue, so that
+        // kind waits for a verified shape.
+        {backend::Op::search_code, backend::Support::unsupported, "gitcode publishes no code search endpoint: search/code answers 404 to an authenticated request"},
+        {backend::Op::search_prs, backend::Support::planned, "the issues search states nothing that tells a pull request from an issue; that shape is unverified"},
         // probes (design §3.1): the actions routes answer 401 (AtomGit's own
         // API docs) — the run and workflow shapes wait for a credential.
         {backend::Op::run_list, backend::Support::planned, "the actions route answers 401 to an anonymous probe; the run shape is unverified until probed with a credential"},

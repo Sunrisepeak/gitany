@@ -160,7 +160,10 @@ flowchart LR
 **CI 执行与搜索的输出。** `run = { id, workflow, status, conclusion, branch, sha, url, created_at, duration_s }`,
 `status ∈ queued | running | done`,`conclusion ∈ success | failure | cancelled | skipped | none`;
 `artifact = { name, size, url }`;搜索的命中是 `{ kind, id, title, repo, path, url, updated_at }`,`search` 跨仓库,
-`-R` 不约束它。`run logs` 是原始的字节流,到 stdout 或 `--output`,不走信封。
+`-R` 不约束它。命中所处的位置是各平台的行自己的事实:GitHub 的搜索答一个对象
+`{ total_count, incomplete_results, items }`,行从 `items` 取;GitLab 与 GitCode 答数组(GitCode 于
+2026-12-03 以凭据探测,`search/code` 答 404)。假平台的形状必须与探测一致,否则 e2e 证明不了行读得对。
+`run logs` 是原始的字节流,到 stdout 或 `--output`,不走信封。
 
 ### 3.2 全局选项与优先级
 
