@@ -45,8 +45,8 @@ $ gitany pr create --head feature/x --base main --title "x" --body "what changed
 
 ## Reference
 
-- Shapes: `pr list` answers `pr[]`, `pr get` one `pr`, `pr comments` `comment[]`, the writes
-  `action` — `gitany schema pr.create`.
+- Shapes: `pr list` answers `pr[]`, `pr get` one `pr` — the labels, the text and the commit of its head included —
+  `pr comments` `comment[]`, the writes `action` — `gitany schema pr.create`.
 - Exit codes: 2 usage (or `unsupported`: some platforms close no pull request through the API),
   5 the platform refused, 7 not found, 8 a conflict.
 - Flags: `gitany pr <verb> --help`; the tree: `gitany schema pr`.

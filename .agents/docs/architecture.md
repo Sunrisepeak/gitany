@@ -236,7 +236,13 @@ alias 只展开为 gitany 的参数,不经过 shell。补全由命令树生成�
 - 分页:头名是平台级的事实,core 不含任何平台的头名。平台给头的读头;否则短页即末页。`--limit` 默认 30,`0` 为
   全部,受 `--max-pages`(默认 100)约束;`meta.pagination = {limit, page, count, has_more}`。
 - `Conv`:`text`、`number`、`size`、`id`(统一为字符串)、`boolean`、`first_line`、`state`(统一为
-  `open | closed | merged | other`)、`login`、`rfc3339`(统一为 UTC)、`web_repo`。平台没有的字段输出 `null`,不省略。
+  `open | closed | merged | other`)、`login`、`rfc3339`(统一为 UTC)、`web_repo`、`names`(对象数组取其
+  `name`,字符串数组原样:标签)。平台没有的字段输出 `null`,不省略。
+- 2026-12-03 实测四个平台的 issue / PR 记录(GitHub 与 GitCode 带凭据,Gitee 与 GitLab 匿名读公开仓库):
+  标签在 GitHub、GitCode、Gitee 是带 `name` 的对象数组(GitCode 的 PR 标签另带 `title`),在 GitLab 是字符串
+  数组;正文是 `body`(GitLab 是 `description`);PR 的头提交是 `head.sha`(GitLab 是 `sha`)。记录因此多三个
+  字段:`labels`、`body`、`head_sha`,`issue get`、`pr get` 与两个 list 一并携带。人读的单条记录(非契约)
+  先写标题(有编号的带 `#编号`),再按表的顺序写其余字段,空一行写正文;此前按键的字母序逐行倾倒。
 
 ### 4.3 支持模型
 

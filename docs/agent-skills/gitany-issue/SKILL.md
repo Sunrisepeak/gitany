@@ -43,8 +43,8 @@ $ gitany issue create --title "upload fails on gitee" --body "steps to reproduce
 
 ## Reference
 
-- Shapes: `issue list` answers `issue[]`, `issue get` one `issue`, `issue comments` `comment[]`,
-  the writes `action` — `gitany schema issue.create`.
+- Shapes: `issue list` answers `issue[]`, `issue get` one `issue` — the labels and the text included —
+  `issue comments` `comment[]`, the writes `action` — `gitany schema issue.create`.
 - Exit codes: 2 usage, 5 the platform refused, 7 not found.
 - Flags: `gitany issue <verb> --help`; the tree: `gitany schema issue`.
 

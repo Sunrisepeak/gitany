@@ -93,7 +93,7 @@ headers = ["Accept: application/json", "Content-Type: application/json"]
 | `body` | a JSON template: `{name}` puts the value as a JSON string, `{=name}` escapes it inside a string of yours |
 | `page` | `none`, `link_next`, `next_header` or `page_param` |
 | `items` | a JSON pointer to the array inside an answer |
-| `fields` | `[{ to, from, conv }]`: an answer field read from a JSON pointer and converted — `text`, `id`, `number`, `boolean`, `first_line`, `state`, `rfc3339`, `size`, `present`, `base_name`, `dir_name`, `web_repo` |
+| `fields` | `[{ to, from, conv }]`: an answer field read from a JSON pointer and converted — `text`, `id`, `number`, `boolean`, `first_line`, `state`, `rfc3339`, `size`, `present`, `base_name`, `dir_name`, `web_repo`, `names` (an array of objects → their `name`, an array of strings as is) |
 | `headers` | fixed headers, `Name: value` |
 | `vars` | `[{ name, tmpl, map }]`: a variable computed before the request |
 | `body_fields` | `[{ name, from, type, truth, required }]`: a create's or an edit's body, assembled from the flags (`type` is `string`, `bool` or `number`; a `bool` names its `truth`) |

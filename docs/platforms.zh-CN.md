@@ -90,7 +90,7 @@ headers = ["Accept: application/json", "Content-Type: application/json"]
 | `body` | JSON 模板:`{name}` 把值放成 JSON 字符串,`{=name}` 在你自己写的字符串里做转义 |
 | `page` | `none`、`link_next`、`next_header` 或 `page_param` |
 | `items` | 指向答案里那个数组的 JSON 指针 |
-| `fields` | `[{ to, from, conv }]`:从 JSON 指针读出并转换 —— `text`、`id`、`number`、`boolean`、`first_line`、`state`、`rfc3339`、`size`、`present`、`base_name`、`dir_name`、`web_repo` |
+| `fields` | `[{ to, from, conv }]`:从 JSON 指针读出并转换 —— `text`、`id`、`number`、`boolean`、`first_line`、`state`、`rfc3339`、`size`、`present`、`base_name`、`dir_name`、`web_repo`、`names`(对象数组取其 `name`,字符串数组原样) |
 | `headers` | 固定的头,`Name: value` |
 | `vars` | `[{ name, tmpl, map }]`:请求前算出的变量 |
 | `body_fields` | `[{ name, from, type, truth, required }]`:创建或编辑的请求体,由选项拼成(`type` 是 `string`、`bool` 或 `number`;`bool` 要写 `truth`) |

@@ -855,12 +855,21 @@ void run_verb(Invocation& inv, Context& ctx, const schema::Noun& noun, const sch
 
 // --- human rendering (NOT a contract) --------------------------------------------------------
 
+std::vector<std::string> text_lines(std::string_view text);
+
 std::string cell(Invocation& inv, const nlohmann::json& v, std::string_view name, const std::string& resource) {
     if (v.is_null()) return "-";
+    if (v.is_array()) { // the labels' names: "bug, cli", not compact JSON
+        std::string joined;
+        for (const auto& one : v) {
+            if (!one.is_string()) continue;
+            joined += (joined.empty() ? "" : ", ") + output::human_value(one);
+        }
+        return joined.empty() ? "-" : joined;
+    }
     if (inv.time_format == "relative" && name.ends_with("_at") && v.is_string())
         return output::relative_time(v.get<std::string>(), std::chrono::system_clock::now());
     if (resource == "commit" && name == "sha" && v.is_string() && v.get<std::string>().size() > 10) return v.get<std::string>().substr(0, 10);
-    if (name == "body" && v.is_string()) return output::human_value(v);
     return output::human_value(v);
 }
 
@@ -899,13 +908,39 @@ std::vector<std::string> human_lines(Invocation& inv) {
         return out;
     }
     if (!res.empty() && inv.data.is_object()) {
-        for (auto it = inv.data.begin(); it != inv.data.end(); ++it) {
-            if (it.key() == "action") continue;
-            const auto v = cell(inv, it.value(), it.key(), res);
-            if (v == "-" && it.value().is_null()) continue;
-            out.push_back(std::format("{}: {}", it.key(), v));
+        // A record reads as a page does: what names it first — a title, a
+        // summary, a name — with its number where it has one; then what it is,
+        // in its table's order; then its text. The first suite printed the keys
+        // alphabetically, one per line, and an issue read "body, created_at, id,
+        // number, state, …, title": the one line a reader wants was in the middle.
+        std::string naming; // the key that names the record
+        for (std::string_view k : {"title", "summary", "name", "tag"}) {
+            const std::string key(k);
+            if (inv.data.contains(key) && inv.data[key].is_string() && !inv.data[key].get_ref<const std::string&>().empty()) {
+                naming = key;
+                break;
+            }
+        }
+        std::vector<std::string> order; // the keys present, the table's order first
+        for (const auto& f : output::fields_of(res))
+            if (inv.data.contains(f.name)) order.emplace_back(f.name);
+        for (auto it = inv.data.begin(); it != inv.data.end(); ++it)
+            if (std::ranges::find(order, it.key()) == order.end()) order.push_back(it.key());
+        if (!naming.empty()) {
+            std::string line;
+            if (inv.data.contains("number") && !inv.data["number"].is_null()) line = "#" + cell(inv, inv.data["number"], "number", res) + " ";
+            out.push_back(line + cell(inv, inv.data[std::string(naming)], naming, res));
+        }
+        for (const auto& k : order) {
+            if (k == "action" || k == "body" || k == naming) continue;
+            if (inv.data[k].is_null()) continue;
+            out.push_back(std::format("{}: {}", k, cell(inv, inv.data[k], k, res)));
         }
         if (inv.data.contains("action")) out.push_back(std::format("action: {}", inv.data["action"].get<std::string>()));
+        if (inv.data.contains("body") && inv.data["body"].is_string()) {
+            out.push_back("");
+            for (auto& line : text_lines(inv.data["body"].get<std::string>())) out.push_back(line);
+        }
         if (res == "compare" && inv.data.contains("commits") && inv.data["commits"].is_array())
             for (const auto& c : inv.data["commits"])
                 out.push_back(std::format("  {}  {}  {}", cell(inv, c["sha"], "sha", "commit"), c.value("date", "-"), c.value("summary", "-")));

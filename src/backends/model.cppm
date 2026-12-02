@@ -301,6 +301,7 @@ enum class Conv : std::uint8_t {
     base_name, // a path's last segment ("o/r" -> "r"; no slash -> the text)
     dir_name,  // a path's leading segments ("a/b/r" -> "a/b"; no slash -> the text)
     web_repo,  // a web URL's owner/repository ("…/o/r/-/issues/1" -> "o/r", "…/o/r/blob/x" -> "o/r")
+    names,     // an array of objects (or of strings) -> their names, an array of strings
 };
 
 struct FieldMap {
@@ -734,6 +735,19 @@ inline nlohmann::json convert(const nlohmann::json& v, Conv c) {
         const auto name   = second == std::string_view::npos ? path.substr(first + 1) : path.substr(first + 1, second - first - 1);
         if (owner.empty() || name.empty()) return nullptr;
         return nlohmann::json(std::string(owner) + "/" + std::string(name));
+    }
+    case Conv::names: {
+        // Measured on the four platforms (2026-12-03): GitHub, GitCode and Gitee
+        // state a label as an object with a `name` (a GitCode pull request's
+        // label carries a `title` as well), GitLab as the string itself. An
+        // element of another shape states no name and is not listed.
+        if (!v.is_array()) return nullptr;
+        nlohmann::json out = nlohmann::json::array();
+        for (const auto& one : v) {
+            if (one.is_string()) out.push_back(one.get<std::string>());
+            else if (one.is_object() && one.contains("name") && one["name"].is_string()) out.push_back(one["name"].get<std::string>());
+        }
+        return out;
     }
     }
     return nullptr;

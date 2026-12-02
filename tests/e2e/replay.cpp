@@ -675,6 +675,17 @@ E2E replay{"replay", [] {
         auto pr = platform.gitcode({"pr", "get", "12", "-R", "o/r", "--json", "--jq", ".data.title"}, dir);
         expect(fatal(e2e::succeeded(pr))) << show(pr);
         expect(eq(pr.out, "Add x\n"));
+        auto record = platform.gitcode({"pr", "get", "12", "-R", "o/r", "--json"}, dir);
+        const auto full = document(record);
+        expect(fatal(e2e::succeeded(record))) << show(record);
+        expect(eq(full["data"]["labels"][0], "bug") && eq(full["data"]["labels"][1], "cli")) << show(record) << "a record carries its labels' names";
+        expect(eq(full["data"]["body"], "the body of #12")) << show(record) << "and its text";
+        expect(eq(full["data"]["head_sha"], "cccccccccccccccccccccccccccccccccccccccc")) << show(record) << "and the commit of its head";
+        auto page = platform.gitcode({"issue", "get", "7", "-R", "o/r"}, dir);
+        expect(fatal(e2e::succeeded(page))) << show(page);
+        expect(page.out.starts_with("#7 Bug\n")) << show(page) << "a record reads as a page does: what names it, first";
+        expect(mentions(page, "labels: bug")) << show(page) << "the labels' names, spelled as a list";
+        expect(page.out.find("\n\nthe body of #7\n") != std::string::npos) << show(page) << "the text follows, after a blank line";
         auto prc = platform.gitcode({"pr", "create", "-R", "o/r", "--head", "feat", "--base", "main", "--title", "Add y", "--json"}, dir);
         expect(fatal(e2e::succeeded(prc))) << show(prc);
         expect(eq(document(prc)["data"]["number"], "13"));

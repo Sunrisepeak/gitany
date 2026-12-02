@@ -86,7 +86,9 @@ constexpr FieldMap asset_fields[] = {
     {"url", "/browser_download_url", text},
 };
 // A v5 pull request or issue is GitHub's shape: number, id, title, state,
-// user.login, html_url; a pull request adds the two branch refs.
+// user.login, html_url; a pull request adds the two branch refs. Measured with
+// a credential (2026-12-03, src-openeuler/mcpp): a label is an object with a
+// `name`, the text is `body`, a pull request's head commit is `head.sha`.
 constexpr FieldMap discussion_fields[] = {
     {"id", "/id", id},
     {"number", "/number", id},
@@ -95,10 +97,13 @@ constexpr FieldMap discussion_fields[] = {
     {"user", "/user/login", text},
     {"head", "/head/ref", text},
     {"base", "/base/ref", text},
+    {"head_sha", "/head/sha", text},
     {"merged", "/merged_at", present},
+    {"labels", "/labels", names},
     {"url", "/html_url", text},
     {"created_at", "/created_at", rfc3339},
     {"updated_at", "/updated_at", rfc3339},
+    {"body", "/body", text},
 };
 constexpr FieldMap repo_fields[] = {
     {"id", "/id", id},

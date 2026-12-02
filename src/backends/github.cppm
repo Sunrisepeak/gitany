@@ -94,6 +94,8 @@ constexpr FieldMap asset_fields[] = {
     {"url", "/browser_download_url", text},
 };
 // A pull request or an issue: one shape (REST › Pull requests / Issues).
+// Measured (2026-12-03): a label is an object with a `name`, the text is
+// `body`, a pull request's head commit is `head.sha`.
 constexpr FieldMap discussion_fields[] = {
     {"id", "/id", id},
     {"number", "/number", id},
@@ -102,10 +104,13 @@ constexpr FieldMap discussion_fields[] = {
     {"user", "/user/login", text},
     {"head", "/head/ref", text},
     {"base", "/base/ref", text},
+    {"head_sha", "/head/sha", text},
     {"merged", "/merged_at", present},
+    {"labels", "/labels", names},
     {"url", "/html_url", text},
     {"created_at", "/created_at", rfc3339},
     {"updated_at", "/updated_at", rfc3339},
+    {"body", "/body", text},
 };
 constexpr FieldMap repo_fields[] = {
     {"id", "/id", id},
