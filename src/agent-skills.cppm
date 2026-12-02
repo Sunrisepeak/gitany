@@ -71,17 +71,16 @@ inline std::string_view body(std::string_view skill) {
 
 // The index that ends the root's answer: one row per skill but the root, from
 // the frontmatter — the first level of the format's progressive disclosure
-// (name and description first; a skill's instructions when it is the one).
-inline std::string index() {
+// (name and description first; a skill's instructions when it is the one). The
+// rows come in the help's order (`commands`, schema::command_order): an agent
+// reads the same list a person does.
+inline std::string index(std::span<const std::string_view> commands) {
     std::string out = "\n## The skills in this binary\n\n| command | skill | use it when |\n|---|---|---|\n";
-    for (std::size_t i = 0; i < gitany::skills::sheets_size; ++i) {
-        const auto& row = gitany::skills::sheets[i];
-        const std::string_view key{row.key};
-        if (key == "root.md") continue;
-        const std::string_view skill(reinterpret_cast<const char*>(row.data), row.size);
-        const auto             command = key.substr(0, key.size() - 3);
-        out += std::format("| `gitany {} --agent-skill-doc` | {} | {} |\n", command, frontmatter_field(skill, "name"),
-                           frontmatter_field(skill, "description"));
+    for (const std::string_view command : commands) {
+        const auto skill = sheet(command);
+        if (!skill) continue; // a command the tree grew without a sheet: the guards turn that red
+        out += std::format("| `gitany {} --agent-skill-doc` | {} | {} |\n", command, frontmatter_field(*skill, "name"),
+                           frontmatter_field(*skill, "description"));
     }
     return out;
 }

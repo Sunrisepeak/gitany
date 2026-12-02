@@ -283,6 +283,51 @@ inline constexpr Noun catalog[] = {
     {"workflow", "CI definitions and their triggers", rows::workflow_verbs},
 };
 
+// Where each command of the root sits, in the four groups a first reader walks
+// through — the first step, the everyday nouns, the platform's own surface,
+// the rest — and by name inside a group. One table for every place that lists
+// the commands: the help (cmdline 0.0.7's groups), the bare run's message, the
+// root skill's index, completion's candidates. Measured 2026-12-03: the first
+// suite listed the same 23 names in three orders.
+inline constexpr std::pair<std::string_view, std::string_view> command_groups[]{
+    {"auth", "START HERE"}, {"config", "START HERE"},
+    {"asset", "COMMON COMMANDS"}, {"branch", "COMMON COMMANDS"}, {"commit", "COMMON COMMANDS"}, {"issue", "COMMON COMMANDS"},
+    {"label", "COMMON COMMANDS"}, {"milestone", "COMMON COMMANDS"}, {"pr", "COMMON COMMANDS"}, {"release", "COMMON COMMANDS"},
+    {"repo", "COMMON COMMANDS"}, {"run", "COMMON COMMANDS"}, {"search", "COMMON COMMANDS"}, {"tag", "COMMON COMMANDS"},
+    {"workflow", "COMMON COMMANDS"},
+    {"api", "PLATFORMS AND AGENTS"}, {"mirror", "PLATFORMS AND AGENTS"}, {"platforms", "PLATFORMS AND AGENTS"},
+    {"schema", "PLATFORMS AND AGENTS"},
+    {"alias", "OTHER COMMANDS"}, {"completion", "OTHER COMMANDS"}, {"history", "OTHER COMMANDS"}, {"version", "OTHER COMMANDS"},
+};
+
+// The group a root command sits in; empty for a name the tree does not have.
+inline constexpr std::string_view group_of(std::string_view command) {
+    for (const auto& [name, group] : command_groups)
+        if (name == command) return group;
+    return {};
+}
+
+// The groups in the order they are read: as the table first names them.
+inline std::vector<std::string_view> group_order() {
+    std::vector<std::string_view> out;
+    for (const auto& [name, group] : command_groups)
+        if (std::ranges::find(out, group) == out.end()) out.push_back(group);
+    return out;
+}
+
+// The commands in the help's order: group by group, by name inside a group.
+inline std::vector<std::string_view> command_order() {
+    std::vector<std::string_view> out;
+    for (const auto group : group_order()) {
+        std::vector<std::string_view> names;
+        for (const auto& [name, g] : command_groups)
+            if (g == group) names.push_back(name);
+        std::ranges::sort(names);
+        out.insert(out.end(), names.begin(), names.end());
+    }
+    return out;
+}
+
 // The variables a flow hands a row beyond the verb's own arguments and options:
 // resolved from them (a ref to its commit id) or read from the platform first
 // (an id). What a platform file's templates may name for the op (design §4.5).

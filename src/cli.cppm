@@ -1173,7 +1173,7 @@ bool skill_doc(Invocation& inv, std::string_view command, const cl::ParsedArgs& 
     if (!p.is_flag_set("agent-skill-doc")) return false;
     if (auto s = gitany::agent_skills::sheet(command)) {
         output::write_stdout(gitany::agent_skills::body(*s));
-        if (command == "root") output::write_stdout(gitany::agent_skills::index());
+        if (command == "root") output::write_stdout(gitany::agent_skills::index(schema::command_order()));
         return true;
     }
     err(inv, std::format("no skill for '{}'; the guards keep the skills and the command tree in step", command));
@@ -2481,7 +2481,22 @@ cl::App build_app(Invocation& inv, Context& ctx) {
         .description("A static, multi-platform CLI — GitHub, GitLab, Gitee, GitCode. Output: --output-format human|json|ndjson; "
                      "what each platform can do: gitany platforms; the command tree as data: gitany schema; "
                      "a command's skill for agents: gitany <command> --agent-skill-doc")
-        .completion(cl::CompletionOptions{.command = "completion", .entry = "__complete"})
+        .completion(cl::CompletionOptions{.command = "completion", .entry = "__complete", .group = std::string(schema::group_of("completion"))})
+        // The help reads in four groups and by name — schema::command_groups is
+        // the one table every listing reads — then the lines to copy and where
+        // to read on (cmdline 0.0.7).
+        .help_options(cl::HelpOptions{.order = cl::HelpOrder::alphabetical})
+        .help_epilogue(
+            "EXAMPLES:\n"
+            "    gitany auth add work --platform github --token-stdin     the first step: an account\n"
+            "    gitany issue list -R github.com/owner/repo                 what is open\n"
+            "    gitany pr get 12 -R github.com/owner/repo                  a change, read as a page\n"
+            "    gitany release list -R owner/repo                          what was shipped\n"
+            "\n"
+            "LEARN MORE:\n"
+            "    gitany <command> --help               a command's verbs and their options\n"
+            "    gitany <command> --agent-skill-doc    a command's skill for agents\n"
+            "    gitany platforms                      the platforms and what each serves\n")
         .option(cl::Option("output-format").global(true).takes_value().value_name("FMT").values({"human", "json", "ndjson", "raw"})
                     .help("human | json | ndjson | raw (env GITANY_OUTPUT_FORMAT, config [output] format)"))
         .option(cl::Option("json").global(true).help("the same as --output-format json"))
@@ -2510,41 +2525,9 @@ cl::App build_app(Invocation& inv, Context& ctx) {
         .option(cl::Option("debug-tokens").global(true).help("release quarantined output instead of refusing it (refused in CI)"))
         .option(cl::Option("ci").global(true).help("state that this run is in CI: what a runner's logged output forbids is refused here too (--token, --debug-tokens, --allow-query-auth, GITANY_TLS_VERIFY=0)"));
 
-    // every resource noun: its verbs from the catalog
-    for (const auto& noun : schema::catalog) {
-        cl::App noun_app(std::string(noun.name));
-        noun_app.description(std::string(noun.doc));
-        for (const auto& verb : noun.verbs) {
-            cl::App v(std::string(verb.name));
-            v.description(std::string(verb.doc) + (verb.destructive ? " (--yes off a terminal)" : "") + (verb.dry_run ? " (--dry-run)" : ""));
-            for (const auto& a : verb.args) {
-                cl::Arg arg(a.name);
-                arg.help(a.help).required(a.required).repeatable(a.repeatable);
-                v.arg(std::move(arg));
-            }
-            for (const auto& o : verb.opts) {
-                cl::Option opt(o.name);
-                opt.help(std::string(o.help) + (o.required ? " (required)" : ""));
-                if (o.short_name) opt.short_name(o.short_name);
-                opt.takes_value(!o.values.empty() || true);
-                if (!o.value_name.empty()) opt.value_name(o.value_name);
-                if (!o.values.empty()) opt.values({o.values.begin(), o.values.end()});
-                v.option(std::move(opt));
-            }
-            const schema::Noun* n = &noun;
-            const schema::Verb* vb = &verb;
-            v.action([&inv, &ctx, n, vb](const cl::ParsedArgs& p) {
-                if (skill_doc(inv, n->name, p)) return;
-                if (!begin(inv, ctx, p, false, true)) return; // a verb rehearses: --dry-run plans it
-                run_verb(inv, ctx, *n, *vb, p);
-            });
-            noun_app.subcommand(std::move(v));
-        }
-        root.subcommand(std::move(noun_app));
-    }
-
     cl::App auth_cmd("auth");
     auth_cmd.description("accounts (tokens never travel on argv)");
+    auth_cmd.group(schema::group_of("auth"));
     auth_cmd.subcommand("list").description("the accounts, their scope and their token's state").action([&](const cl::ParsedArgs& p) {
 if (skill_doc(inv, "auth", p)) return;
                 if (!begin(inv, ctx, p)) return;
@@ -2619,10 +2602,21 @@ if (skill_doc(inv, "auth", p)) return;
             Scoped h(ctx.log, inv, "auth.token");
             flow_auth_token(inv, ctx, p);
         });
+    // The verbs of a command built by hand (not a catalog noun), as its own tree
+    // lists them: a bare `gitany auth` answers with them, as a bare noun does.
+    std::map<std::string, std::string, std::less<>> own_verbs;
+    const auto own = [&](const cl::App& app) {
+        const auto  tree = cl::snapshot(app);
+        std::string names;
+        for (const auto& s : tree.subcommands) names += (names.empty() ? "" : ", ") + s.name;
+        own_verbs[tree.name] = std::move(names);
+    };
+    own(auth_cmd);
     root.subcommand(std::move(auth_cmd));
 
     cl::App config_cmd("config");
     config_cmd.description("the settings (flag > env > config > default)");
+    config_cmd.group(schema::group_of("config"));
     config_cmd.subcommand("get").description("a setting's effective value").arg(cl::Arg("key").required()).action([&](const cl::ParsedArgs& p) {
 if (skill_doc(inv, "config", p)) return;
                 if (!begin(inv, ctx, p)) return;
@@ -2641,9 +2635,45 @@ if (skill_doc(inv, "config", p)) return;
         Scoped h(ctx.log, inv, "config.list");
         flow_config_list(inv, ctx);
     });
+    own(config_cmd);
     root.subcommand(std::move(config_cmd));
+    // every resource noun: its verbs from the catalog. Declared after auth and
+    // config: a group takes the place of its first command, and the first step
+    // comes before the everyday nouns.
+    for (const auto& noun : schema::catalog) {
+        cl::App noun_app(std::string(noun.name));
+        noun_app.description(std::string(noun.doc)).group(schema::group_of(noun.name));
+        for (const auto& verb : noun.verbs) {
+            cl::App v(std::string(verb.name));
+            v.description(std::string(verb.doc) + (verb.destructive ? " (--yes off a terminal)" : "") + (verb.dry_run ? " (--dry-run)" : ""));
+            for (const auto& a : verb.args) {
+                cl::Arg arg(a.name);
+                arg.help(a.help).required(a.required).repeatable(a.repeatable);
+                v.arg(std::move(arg));
+            }
+            for (const auto& o : verb.opts) {
+                cl::Option opt(o.name);
+                opt.help(std::string(o.help) + (o.required ? " (required)" : ""));
+                if (o.short_name) opt.short_name(o.short_name);
+                opt.takes_value(!o.values.empty() || true);
+                if (!o.value_name.empty()) opt.value_name(o.value_name);
+                if (!o.values.empty()) opt.values({o.values.begin(), o.values.end()});
+                v.option(std::move(opt));
+            }
+            const schema::Noun* n = &noun;
+            const schema::Verb* vb = &verb;
+            v.action([&inv, &ctx, n, vb](const cl::ParsedArgs& p) {
+                if (skill_doc(inv, n->name, p)) return;
+                if (!begin(inv, ctx, p, false, true)) return; // a verb rehearses: --dry-run plans it
+                run_verb(inv, ctx, *n, *vb, p);
+            });
+            noun_app.subcommand(std::move(v));
+        }
+        root.subcommand(std::move(noun_app));
+    }
 
     cl::App platforms_cmd("platforms");
+    platforms_cmd.group(schema::group_of("platforms"));
     platforms_cmd.description("the platforms gitany knows: the built-ins and the files under GITANY_HOME/platforms, what each serves, and the files refused").action([&](const cl::ParsedArgs& p) {
 if (skill_doc(inv, "platforms", p)) return;
                 if (!begin(inv, ctx, p)) return;
@@ -2674,10 +2704,12 @@ if (skill_doc(inv, "platforms", p)) return;
         Scoped h(ctx.log, inv, "platforms.remove");
         flow_platforms_remove(inv, ctx, p, p.positional(0));
     });
+    own(platforms_cmd);
     root.subcommand(std::move(platforms_cmd));
 
     // `schema [command]`: the command tree as data; a resource command names its envelope schema
     cl::App schema_cmd("schema");
+    schema_cmd.group(schema::group_of("schema"));
     schema_cmd.description("the command tree as data (gitany schema), or a command's output schema (gitany schema release.list)")
         .arg(cl::Arg("command"))
         .action([&](const cl::ParsedArgs& p) {
@@ -2689,6 +2721,7 @@ if (skill_doc(inv, "schema", p)) return;
     root.subcommand(std::move(schema_cmd));
 
     cl::App api_cmd("api");
+    api_cmd.group(schema::group_of("api"));
     api_cmd.description("an authenticated request to the platform's API: <endpoint> [-X METHOD] [-F k=v] [-f k=v] [-H 'K: v'] [--input FILE] [--paginate]")
         .arg(cl::Arg("endpoint").required())
         .option(cl::Option("method").short_name('X').takes_value().values({"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD"}).value_name("METHOD").help("GET (default) | POST | PUT | PATCH | DELETE | HEAD"))
@@ -2712,6 +2745,7 @@ if (skill_doc(inv, "api", p)) return;
     root.subcommand(std::move(api_cmd));
 
     cl::App mirror_cmd("mirror");
+    mirror_cmd.group(schema::group_of("mirror"));
     mirror_cmd.description("run a plan: ensure releases, upload and verify assets, across platforms and accounts")
         .option(takes("plan", "FILE", "the plan: a JSON array of entries"))
         .action([&](const cl::ParsedArgs& p) {
@@ -2722,6 +2756,7 @@ if (skill_doc(inv, "mirror", p)) return;
     root.subcommand(std::move(mirror_cmd));
 
     cl::App history_cmd("history");
+    history_cmd.group(schema::group_of("history"));
     history_cmd.description("what gitany did, with which account, and how it went")
         .option(cl::Option("last").takes_value().value_type<long>().value_name("N").help("the last N (default 20)"))
         .option(takes("op", "noun.verb", "only this operation"))
@@ -2743,6 +2778,7 @@ if (skill_doc(inv, "history", p)) return;
 
     cl::App alias_cmd("alias");
     alias_cmd.description("names that expand to gitany arguments — never a shell (config [alias])");
+    alias_cmd.group(schema::group_of("alias"));
     alias_cmd.subcommand("list").description("the aliases and what they expand to").action([&](const cl::ParsedArgs& p) {
 if (skill_doc(inv, "alias", p)) return;
                 if (!begin(inv, ctx, p)) return;
@@ -2796,9 +2832,11 @@ if (skill_doc(inv, "alias", p)) return;
         set_data(inv, "raw", {{"name", p.positional(0)}});
         inv.human_override = std::format("alias {} removed", p.positional(0));
     });
+    own(alias_cmd);
     root.subcommand(std::move(alias_cmd));
 
     cl::App version_cmd("version");
+    version_cmd.group(schema::group_of("version"));
     version_cmd.description("the version").action([&](const cl::ParsedArgs& p) {
 if (skill_doc(inv, "version", p)) return;
                 if (!begin(inv, ctx, p)) return;
@@ -2810,17 +2848,36 @@ if (skill_doc(inv, "version", p)) return;
     // The sheets need an action to hang off the root: `gitany --agent-skill-doc`
     // (design §10). A bare tree keeps the parser's answer for a commandless
     // run and adds where an agent goes next — the heuristic the sheets build on.
-    // The names are captured by value: the parser prints this tree's own
-    // subcommand list, and the action outlives this local root.
-    std::string names;
-    for (const auto& s : cl::snapshot(root).subcommands) names += (names.empty() ? "" : ", ") + s.name;
-    root.action([&inv, names = std::move(names)](const cl::ParsedArgs& p) {
-        // A bare noun (`gitany release --agent-skill-doc`) has no action of
-        // its own: its sheet is answered here, by the noun the parser named
-        // (the root sheet was).
-        if (skill_doc(inv, p.subcommand_name().empty() ? "root" : p.subcommand_name(), p)) return;
-        std::println(std::cerr, "gitany: a subcommand is required: {}", names);
-        std::println(std::cerr, "gitany: see 'gitany --help'");
+    // A bare noun reaches the root's action too (it has none of its own), and so
+    // does a word after a noun that is not one of its verbs: the answer names
+    // that noun's own verbs. The first suite printed the root's commands there,
+    // whatever was asked, and never named the word that was not a verb.
+    root.action([&inv, own = std::move(own_verbs)](const cl::ParsedArgs& p) {
+        const std::string command(p.subcommand_name());
+        if (skill_doc(inv, command.empty() ? "root" : command, p)) return;
+        // the command's own verbs: a catalog noun's, or the tree's for one built by hand
+        std::string verbs;
+        for (const auto& n : schema::catalog)
+            if (n.name == command)
+                for (const auto& v : n.verbs) verbs += (verbs.empty() ? "" : ", ") + std::string(v.name);
+        if (verbs.empty() && own.contains(command)) verbs = own.at(command);
+        const bool named = !command.empty() && !verbs.empty(); // a command with verbs of its own, and none given
+        // the words after a bare command are that command's to read: it declares no argument, so they stay as typed
+        const std::vector<std::string>& extra = p.subcommand_matches ? p.subcommand_matches->positionals : p.positionals;
+        if (named && !extra.empty()) {
+            std::println(std::cerr, "gitany: '{}' is not a verb of {}: its verbs are {}", extra[0], command, verbs);
+        } else if (named) {
+            std::println(std::cerr, "gitany: {} needs one of its verbs: {}", command, verbs);
+        } else {
+            std::println(std::cerr, "gitany: a subcommand is required:");
+            for (const auto group : schema::group_order()) {
+                std::string names;
+                for (const auto& [name, g] : schema::command_groups)
+                    if (g == group) names += (names.empty() ? "" : ", ") + std::string(name);
+                std::println(std::cerr, "  {:<22} {}", std::string(group) + ":", names);
+            }
+        }
+        std::println(std::cerr, "gitany: see 'gitany {}--help'", named ? command + " " : std::string());
         std::println(std::cerr, "gitany: a command's skill for agents: gitany <command> --agent-skill-doc");
         inv.exit_code = 2;
     });

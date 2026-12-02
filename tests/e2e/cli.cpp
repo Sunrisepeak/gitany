@@ -173,17 +173,44 @@ E2E cli{"cli", [] {
         expect(eq(document(run({"version", "--json"}))["data"]["version"], declared)) << "version --json";
     };
 
-    "help exits 0 and names every command"_test = [] {
+    "help exits 0, names every command, and lists them in four groups by name"_test = [] {
         auto r = run({"--help"});
         expect(fatal(e2e::succeeded(r))) << show(r);
         for (std::string_view word : {"USAGE", "auth", "repo", "release", "asset", "alias", "api", "schema", "--output-format", "--jq", "-R"})
             expect(mentions(r, word)) << word;
+        // the four groups in the order a first reader walks through, then the lines to copy and where to read on
+        std::size_t at = 0;
+        for (std::string_view heading : {"START HERE:", "COMMON COMMANDS:", "PLATFORMS AND AGENTS:", "OTHER COMMANDS:", "EXAMPLES:", "LEARN MORE:"}) {
+            const auto found = r.out.find(heading, at);
+            expect(fatal(found != std::string::npos)) << std::format("{} after the one before it", heading) << show(r);
+            at = found + 1;
+        }
+        const auto commands = r.out.substr(r.out.find("SUBCOMMANDS:"));
+        expect(commands.find("auth") < commands.find("config") && commands.find("config") < commands.find("asset")) << "the first step comes first";
+        expect(commands.find("asset") < commands.find("branch") && commands.find("branch") < commands.find("commit")) << "by name inside a group";
     };
 
-    "no subcommand is a usage error"_test = [] {
+    "no subcommand is a usage error that lists the groups"_test = [] {
         auto r = run({});
         expect(e2e::exited(r, 2));
         expect(mentions(r, "a subcommand is required"));
+        expect(mentions(r, "START HERE:") && mentions(r, "PLATFORMS AND AGENTS:"));
+        expect(r.err.find("auth, config") < r.err.find("asset, branch")) << show(r) << "the groups in the help's order";
+    };
+
+    "a bare command names its own verbs; a word that is not one of them is named"_test = [] {
+        const struct Case { std::vector<std::string> args; std::string_view says; bool roots_list; } cases[]{
+            {{"issue"}, "issue needs one of its verbs: list, get, create", true},
+            {{"auth"}, "auth needs one of its verbs: list, add, test", true},
+            {{"issue", "view", "743"}, "'view' is not a verb of issue: its verbs are list, get", false},
+            {{"auth", "nud"}, "'nud' is not a verb of auth", false},
+        };
+        for (const auto& c : cases) {
+            auto r = run(c.args);
+            expect(fatal(e2e::exited(r, 2))) << show(r);
+            expect(mentions(r, c.says)) << show(r);
+            if (c.roots_list) expect(!mentions(r, "a subcommand is required")) << show(r) << "the root's commands are not the answer to a bare command";
+        }
     };
 
     "a required positional that is missing is a usage error, before any account"_test = [] {

@@ -8,6 +8,7 @@ import std;
 import mcpplibs.mtest;
 
 import gitany.agent_skills;
+import gitany.schema;
 
 using namespace mcpplibs::mtest;
 
@@ -81,7 +82,7 @@ UTest skills_suite{"agent skills", [] {
     };
 
     "the index names every skill but the root, with the description that says when"_test = [] {
-        const auto index = gitany::agent_skills::index();
+        const auto index = gitany::agent_skills::index(gitany::schema::command_order());
         expect(fatal(index.starts_with("\n## The skills in this binary\n")));
         std::size_t rows = 0;
         for (const auto& key : gitany::agent_skills::sheet_keys()) {
@@ -96,6 +97,33 @@ UTest skills_suite{"agent skills", [] {
         }
         expect(fatal(rows >= 20)) << rows;
         expect(eq(index.contains("| gitany |"), false)) << "the root is the skill the index follows";
+    };
+
+    "the help's order is one list: every command has a group and a sheet, every sheet a command, and the index reads in that order"_test = [] {
+        const auto order = gitany::schema::command_order();
+        expect(eq(order.size(), std::size_t{23})) << order.size() << "commands";
+        expect(fatal(!order.empty()));
+        expect(order.front() == "auth") << "the first step comes first";
+        std::vector<std::string_view> groups;
+        for (const auto command : order) {
+            const auto group = gitany::schema::group_of(command);
+            expect(fatal(!group.empty())) << command << " sits in no group";
+            if (groups.empty() || groups.back() != group) groups.push_back(group);
+            expect(fatal(gitany::agent_skills::sheet(command).has_value())) << std::format("{}: a command with no sheet", command);
+        }
+        expect(eq(groups, gitany::schema::group_order())) << "group by group, as the table names them";
+        for (const auto& key : gitany::agent_skills::sheet_keys()) { // and no sheet without a command
+            const auto command = command_of(key);
+            if (command == "root") continue;
+            expect(fatal(std::ranges::find(order, std::string_view(command)) != order.end())) << key;
+        }
+        const auto index = gitany::agent_skills::index(order);
+        std::size_t at   = 0;
+        for (const auto command : order) {
+            const auto row = index.find(std::format("| `gitany {} --agent-skill-doc` |", command), at);
+            expect(fatal(row != std::string::npos)) << std::format("{}: the index names it, in the help's order", command);
+            at = row + 1;
+        }
     };
 
     "every link a skill makes resolves, from the skill's own directory"_test = [] {
