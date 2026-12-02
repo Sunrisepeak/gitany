@@ -12,10 +12,35 @@ namespace {
 
 using env_entry = std::pair<std::string, std::optional<std::string>>;
 
+// The home of a run that configures nothing: a directory of this test program's
+// own, removed when it ends. The first suite left HOME the host's, so `version`
+// read the developer's own ~/.gitany/config.toml — and on a machine where the
+// openkal image had written that file (0664: the image cannot chmod, design
+// §6.2) a native build refused it, and 21 cases failed before their first check.
+const std::filesystem::path& own_home() {
+    static std::filesystem::path dir;
+    static const bool            made = [] {
+        std::error_code ec;
+        dir = std::filesystem::temp_directory_path(ec) /
+              std::format("gitany-e2e-home-{}", std::chrono::steady_clock::now().time_since_epoch().count());
+        std::filesystem::remove_all(dir, ec);
+        std::filesystem::create_directories(dir, ec);
+        std::atexit([] {
+            std::error_code ec;
+            std::filesystem::remove_all(dir, ec);
+        });
+        return true;
+    }();
+    (void)made;
+    return dir;
+}
+
 // The host's own credential never reaches a case: every GITANY_* account and
-// output variable is removed first, and a case that needs an account sets its own.
+// output variable is removed first, HOME is a directory of this program's own,
+// and a case that needs an account sets its own.
 std::vector<env_entry> clean_env() {
-    std::vector<env_entry> env{{"GITANY_TOKEN", std::nullopt}, {"GITANY_PLATFORM", std::nullopt}, {"GITANY_HOST", std::nullopt},
+    std::vector<env_entry> env{{"HOME", own_home().string()},
+                               {"GITANY_TOKEN", std::nullopt}, {"GITANY_PLATFORM", std::nullopt}, {"GITANY_HOST", std::nullopt},
                                {"GITANY_OUTPUT_FORMAT", std::nullopt}, {"GITANY_TLS_VERIFY", std::nullopt}, {"GITANY_PARALLEL", std::nullopt},
                                {"GITANY_CONFIG", std::nullopt}, {"GITANY_HOME", std::nullopt}, {"GITANY_NO_HISTORY", std::nullopt},
                                {"CI", std::nullopt}, {"NO_COLOR", std::nullopt}};
