@@ -121,13 +121,13 @@ flowchart LR
 |---|---|
 | `repo` | list · create · get · update · delete · archive;`repo set-default <target>` |
 | `tag` · `branch` | list · create(`--ref`)· delete |
-| `commit` | get · list · compare(`--base` · `--head`) |
+| `commit` | get · list · compare(`--base` · `--head`)· checks |
 | `release` | list · create · get · edit · delete |
 | `asset` | upload · verify · list · download · delete |
 | `pr` | list · get · create · edit · comment · comments · labels · merge · close · reopen |
 | `issue` | list · get · create · edit · comment · comments · close · reopen |
 | `label` · `milestone` | list;`label` 另有 create · delete |
-| `run` | list · view · cancel · retry · logs · artifacts |
+| `run` | list(`--workflow` · `--branch` · `--sha`)· view · jobs · cancel · retry(`--failed`)· logs · artifacts |
 | `workflow` | list · start |
 | `search` | repo · issue · pr · code |
 | `mirror` | `--plan <file>`(Flow,§7.6) |
@@ -164,6 +164,17 @@ flowchart LR
 `{ total_count, incomplete_results, items }`,行从 `items` 取;GitLab 与 GitCode 答数组(GitCode 于
 2026-12-03 以凭据探测,`search/code` 答 404)。假平台的形状必须与探测一致,否则 e2e 证明不了行读得对。
 `run logs` 是原始的字节流,到 stdout 或 `--output`,不走信封。
+`job = { id, name, status, conclusion, started_at, completed_at, url }`(`run view` 的 `jobs`、`run jobs`);
+`check = { name, status, conclusion, url, started_at, completed_at }`(`commit checks`:GitHub 先列 check runs,
+再列 commit statuses)。2026-12-03 实测:GitHub 的 `actions/runs/{id}/jobs`、`commits/{ref}/check-runs` 与
+`commits/{ref}/status`(没有上下文报告时是 `{state: pending, total_count: 0, statuses: []}`),列表的 `branch`、
+`head_sha` 过滤与 workflow 自己的路由 `actions/workflows/{id|name|file}/runs`;GitLab 的 `pipelines/{id}/jobs`
+(一个词同时是阶段和结果,`finished_at` 是结束)与列表的 `ref`、`sha` 过滤,commit statuses 匿名答 401,形状待凭据;
+GitCode 的 actions API 在 `/api/v8`(v5 的 base 之外):`actions/runs`、`runs/{id}/jobs`,词是大写的(`FAILED`、
+`RUNNING`、`COMPLETED`),时间是毫秒,`workflow_name` 与 `branch` 过滤而 `head_sha` 被忽略;Gitee 的 `actions/runs`
+对带凭据的 GET 答 405,`check-runs` 对匿名答空列表。`run retry --failed` 的做法是平台的行:GitHub 一个请求
+(`rerun-failed-jobs`),GitCode 一个请求带上 flow 先读出的 job id(`retry`),GitLab 逐个 job(`job_retry` 行)。
+没通过的 job 是 `status: done` 且 `conclusion` 不是 success、skipped、neutral 的那些。
 
 ### 3.2 全局选项与优先级
 
@@ -195,7 +206,8 @@ flowchart LR
 ### 3.4 `api` 透传
 
 - `gitany api <endpoint> [-X METHOD] [-F k=v] [-f k=v] [-H 'K: v'] [--input FILE|-] [--paginate] [--include] [--silent]`。
-  endpoint 是平台 API 的路径;绝对 URL 只允许账号 `allowed_hosts` 内的 host。方法默认 GET;给了 `-F` 或 `-f` 而未给
+  endpoint 是平台 API 的路径,相对 API base;以 `//` 开头时从 host 的根读起(GitCode 的 actions 在
+  `//api/v8/…`,base 是 `/api/v5`);绝对 URL 只允许账号 `allowed_hosts` 内的 host。方法默认 GET;给了 `-F` 或 `-f` 而未给
   `-X` 时为 POST。
 - 占位符 `{owner}`、`{repo}`、`{branch}`、`{user}`、`{id}`、`{fullpath}` 来自目标与账号;每个占位符是一段,按段百分号
   编码。
@@ -220,8 +232,8 @@ alias 只展开为 gitany 的参数,不经过 shell。补全由命令树生成�
 
 | 成员 | 内容 |
 |---|---|
-| `op` · `method` · `path` | 动词;HTTP 方法;路径模板,每个占位符是一个路径段 |
-| `query` | 查询模板 |
+| `op` · `method` · `path` | 动词;HTTP 方法;路径模板,每个占位符是一个路径段;以 `//` 开头时从 host 的根读起(GitCode 的 actions 在 `/api/v8`,base 是 `/api/v5`) |
+| `query` | 查询模板;`{?key=name}` 是可选的参数,变量给出了才发 `&key=value`(列表的过滤) |
 | `items` | 一页的数组在应答里的位置;空表示整个应答就是它 |
 | `page` | 分页风格:`none`、`link_next`、`next_header`、`page_param` |
 | `fields` | `FieldMap{to, from, conv}`:平台对象 → 归一化对象;`from` 是 JSON 指针 |
@@ -236,8 +248,11 @@ alias 只展开为 gitany 的参数,不经过 shell。补全由命令树生成�
 - 分页:头名是平台级的事实,core 不含任何平台的头名。平台给头的读头;否则短页即末页。`--limit` 默认 30,`0` 为
   全部,受 `--max-pages`(默认 100)约束;`meta.pagination = {limit, page, count, has_more}`。
 - `Conv`:`text`、`number`、`size`、`id`(统一为字符串)、`boolean`、`first_line`、`state`(统一为
-  `open | closed | merged | other`)、`login`、`rfc3339`(统一为 UTC)、`web_repo`、`names`(对象数组取其
-  `name`,字符串数组原样:标签)。平台没有的字段输出 `null`,不省略。
+  `open | closed | merged | other`)、`login`、`rfc3339`(统一为 UTC)、`epoch_ms`(平台的毫秒时间戳,0 读 null)、
+  `web_repo`、`names`(对象数组取其 `name`,字符串数组原样:标签)、`result_word`(同时是阶段和结果的状态词,不论大小写
+  → `success | failure | cancelled | skipped | timed_out`)。平台没有的字段输出 `null`,不省略。执行的 `status` 由
+  `Post::run_state` 折成 `queued | running | done`,不论平台词的大小写;`conclusion` 是行读出的(GitHub 在 status 旁
+  另有 `conclusion`;GitLab、GitCode 用 `result_word` 从同一个词读)。
 - 2026-12-03 实测四个平台的 issue / PR 记录(GitHub 与 GitCode 带凭据,Gitee 与 GitLab 匿名读公开仓库):
   标签在 GitHub、GitCode、Gitee 是带 `name` 的对象数组(GitCode 的 PR 标签另带 `title`),在 GitLab 是字符串
   数组;正文是 `body`(GitLab 是 `description`);PR 的头提交是 `head.sha`(GitLab 是 `sha`)。记录因此多三个
@@ -470,7 +485,10 @@ POST、PUT、DELETE 发出后连接断开时,远端可能已经做了:不盲重�
 
 结构性的规则;削弱其中之一需要新的设计与经过评审的迁移。
 
-1. token 只在 header 里传输;查询参数的降级必须显式启用(`--allow-query-auth`),大声报告,CI 中拒绝。
+1. token 只在 header 里传输;查询参数的降级必须显式启用(`--allow-query-auth`),大声报告,CI 中拒绝。四个内置平台的
+   header 形式都已实测(2026-12-03):GitHub、GitCode `Authorization: Bearer`,GitLab `PRIVATE-TOKEN`,Gitee
+   `Authorization: token`(`GET /api/v5/user` 答 200,Bearer 同样被接受,匿名答 401);`--allow-query-auth` 只对声明
+   `header_auth = false` 的平台文件才有意义。
 2. 用户可见的每个字节都经 `gitany.sanitize`,fail-closed。
 3. token 不上 argv。
 4. 平台的错误体是敌意的输入:只取状态码与净化后的 `message`;打印的 URL 在 `?` 处截断。

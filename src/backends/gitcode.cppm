@@ -158,6 +158,30 @@ constexpr FieldMap search_discussion_fields[] = {
     {"updated_at", "/updated_at|/created_at", rfc3339},
 };
 
+// (design §3.1): the actions API — measured with a credential on 2026-12-03
+// (gitcode-pipeline/test-pipeline-actions; AtomGit's API docs, /api/v8). A run
+// and a job carry one word, in capitals, for the phase and the outcome
+// (FAILED, RUNNING, COMPLETED); the times are milliseconds; neither states a
+// page url, and the run states no duration.
+constexpr FieldMap run_fields[] = {
+    {"id", "/workflow_run_id", id},
+    {"workflow", "/workflow_name", text},
+    {"status", "/status", text},
+    {"conclusion", "/status", result_word},
+    {"branch", "/head_branch", text},
+    {"sha", "/head_sha", text},
+    {"url", "", text},
+    {"created_at", "/start_time", epoch_ms},
+};
+constexpr FieldMap job_fields[] = {
+    {"id", "/id", id},
+    {"name", "/name", text},
+    {"status", "/status", text},
+    {"conclusion", "/status", result_word},
+    {"started_at", "/start_time", epoch_ms},
+    {"completed_at", "/end_time", epoch_ms},
+    {"url", "", text},
+};
 } // namespace gitany::backend::gitcode::rows
 
 export namespace gitany::backend::gitcode {
@@ -359,6 +383,28 @@ private:
             {.op = Op::search_issues, .method = "GET", .path = "search/issues",
              .query = "q={query}&per_page={#limit}&page={#page}", .page = page_param,
              .fields = rows::search_discussion_fields, .headers = rows::accept, .stamp = "issue"},
+            // (design §3.1): the actions API lives under /api/v8, beside the v5
+            // base — these paths start with `//`, which reads from the host's
+            // root. Measured with a credential (2026-12-03): the runs list, a run
+            // and its jobs. The list pages by per_page and page with nothing that
+            // names the next one; `workflow_name` and `branch` narrow it, and
+            // `head_sha` is ignored — so --sha is refused here, by the row.
+            {.op = Op::run_list, .method = "GET", .path = "//api/v8/repos/{owner}/{repo}/actions/runs",
+             .query = "per_page={#limit}&page={#page}{?workflow_name=workflow}{?branch=branch}", .page = page_param, .items = "/workflow_runs",
+             .fields = rows::run_fields, .post = Post::run_state, .headers = rows::accept},
+            {.op = Op::run_get, .method = "GET", .path = "//api/v8/repos/{owner}/{repo}/actions/runs/{id}",
+             .fields = rows::run_fields, .post = Post::run_state, .headers = rows::accept},
+            {.op = Op::run_jobs, .method = "GET", .path = "//api/v8/repos/{owner}/{repo}/actions/runs/{id}/jobs",
+             .items = "/jobs", .fields = rows::job_fields, .post = Post::run_state, .headers = rows::accept},
+            // 重新运行流水线, 重试失败任务 (the jobs' ids in the body), 停止运行中的流水线实例 —
+            // published in AtomGit's API docs, and not spent: the probe account
+            // owns no pipeline to run again.
+            {.op = Op::run_cancel, .method = "POST", .path = "//api/v8/repos/{owner}/{repo}/actions/runs/{id}/stop",
+             .headers = rows::accept_json},
+            {.op = Op::run_retry, .method = "POST", .path = "//api/v8/repos/{owner}/{repo}/actions/runs/{id}/rerun",
+             .headers = rows::accept_json, .when = "!failed"},
+            {.op = Op::run_retry, .method = "POST", .path = "//api/v8/repos/{owner}/{repo}/actions/runs/{id}/retry",
+             .body = R"({{"job_run_ids":{#failed_jobs}}})", .headers = rows::accept_json, .when = "failed"},
         };
     }
 
@@ -389,16 +435,22 @@ private:
         // kind waits for a verified shape.
         {backend::Op::search_code, backend::Support::unsupported, "gitcode publishes no code search endpoint: search/code answers 404 to an authenticated request"},
         {backend::Op::search_prs, backend::Support::planned, "the issues search states nothing that tells a pull request from an issue; that shape is unverified"},
-        // probes (design §3.1): the actions routes answer 401 (AtomGit's own
-        // API docs) — the run and workflow shapes wait for a credential.
-        {backend::Op::run_list, backend::Support::planned, "the actions route answers 401 to an anonymous probe; the run shape is unverified until probed with a credential"},
-        {backend::Op::run_get, backend::Support::planned, "the actions route answers 401 to an anonymous probe; the run shape is unverified until probed with a credential"},
-        {backend::Op::run_cancel, backend::Support::planned, "the actions route answers 401 to an anonymous probe; the run shape is unverified until probed with a credential"},
-        {backend::Op::run_retry, backend::Support::planned, "the actions route answers 401 to an anonymous probe; the run shape is unverified until probed with a credential"},
-        {backend::Op::run_logs, backend::Support::planned, "the actions route answers 401 to an anonymous probe; the run shape is unverified until probed with a credential"},
-        {backend::Op::run_artifacts, backend::Support::planned, "the actions route answers 401 to an anonymous probe; the run shape is unverified until probed with a credential"},
-        {backend::Op::workflow_list, backend::Support::planned, "the actions route answers 401 to an anonymous probe; the workflow shape is unverified until probed with a credential"},
-        {backend::Op::workflow_start, backend::Support::planned, "the actions route answers 401 to an anonymous probe; the workflow shape is unverified until probed with a credential"},
+        // probes (design §3.1), measured with a credential (2026-12-03; AtomGit's
+        // API docs, /api/v8): a job's step log is a POST answering JSON, not a
+        // byte stream; the workflows route answered an empty list for a
+        // repository that has run a workflow, and so did a run's artifacts —
+        // their item shapes are unverified. No route that starts a pipeline is
+        // published among the actions routes.
+        {backend::Op::run_logs, backend::Support::unsupported, "a job's step log is a POST query answering JSON (actions/runs/{id}/jobs/{job}/logs), not a byte stream: gitany api -X POST /api/v8/repos/<owner>/<repo>/actions/runs/<id>/jobs/<job>/logs"},
+        {backend::Op::run_artifacts, backend::Support::planned, "the run's artifacts route answered an empty list to a credentialed probe; the item shape is unverified"},
+        {backend::Op::workflow_list, backend::Support::planned, "the workflows route answered an empty list for a repository that has run a workflow; the item shape is unverified"},
+        {backend::Op::workflow_start, backend::Support::planned, "no route that starts a pipeline is published among the actions routes (AtomGit's docs list runs, jobs, artifacts and their rerun, retry and stop)"},
+        // A job is not retried alone: the failed jobs of a run are, by their ids.
+        {backend::Op::job_retry, backend::Support::unsupported, "gitcode retries the failed jobs of a run by their ids in one request (actions/runs/{id}/retry); it publishes no single-job route"},
+        // measured with a credential (2026-12-03): no commit status or check-run
+        // route — v5 and v8 answer 404 Route Not Found.
+        {backend::Op::commit_checks, backend::Support::unsupported, "gitcode publishes no check-run route: commits/{sha}/check-runs answers 404 Route Not Found to an authenticated request (v5 and v8)"},
+        {backend::Op::commit_statuses, backend::Support::unsupported, "gitcode publishes no commit-status route: commits/{sha}/status answers 404 Route Not Found to an authenticated request (v5 and v8)"},
     };
     // The words of --method this platform serves for a merge: the reference
     // states one. Not measured — a merge is final, none was spent on it.

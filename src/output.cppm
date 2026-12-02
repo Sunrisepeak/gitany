@@ -196,14 +196,37 @@ inline constexpr Field run_fields[] = {
     {"id", "string", Class::base, "the execution's id, as the platform's string spells it"},
     {"workflow", "string|null", Class::base, "the CI definition that ran"},
     {"status", "string", Class::base, "queued | running | done"},
-    {"conclusion", "string|null", Class::base, "success | failure | cancelled | skipped | none"},
+    {"conclusion", "string|null", Class::base, "success | failure | cancelled | skipped | none, or the platform's own word"},
     {"branch", "string|null", Class::base, "the ref the run was for"},
     {"sha", "string|null", Class::base, "the commit the run was on"},
     {"url", "string|null", Class::base, "the run's web url"},
     {"created_at", "string|null", Class::base, "UTC RFC 3339"},
     {"duration_s", "number|null", Class::base, "the seconds the platform states"},
+    {"jobs", "array", Class::base, "the run's jobs, each a job object (run view; absent where the platform lists none)"},
 };
 inline constexpr std::string_view run_columns[] = {"id", "workflow", "status", "conclusion", "branch", "sha", "created_at"};
+// One job of a run: the same status and conclusion as the run, the two
+// timestamps a job states.
+inline constexpr Field job_fields[] = {
+    {"id", "string|null", Class::base, "the platform's job id"},
+    {"name", "string|null", Class::base, "the job's name, as the platform states it"},
+    {"status", "string", Class::base, "queued | running | done"},
+    {"conclusion", "string|null", Class::base, "success | failure | cancelled | skipped | none, or the platform's own word"},
+    {"started_at", "string|null", Class::base, "UTC RFC 3339"},
+    {"completed_at", "string|null", Class::base, "UTC RFC 3339"},
+    {"url", "string|null", Class::base, "the job's web url"},
+};
+inline constexpr std::string_view job_columns[] = {"id", "name", "status", "conclusion"};
+// One check of a commit: a check run or a commit status, in the run's vocabulary.
+inline constexpr Field check_fields[] = {
+    {"name", "string|null", Class::base, "the check's name (a status: its context)"},
+    {"status", "string", Class::base, "queued | running | done"},
+    {"conclusion", "string|null", Class::base, "success | failure | cancelled | skipped | none, or the platform's own word"},
+    {"url", "string|null", Class::base, "the page the platform serves for it"},
+    {"started_at", "string|null", Class::base, "UTC RFC 3339"},
+    {"completed_at", "string|null", Class::base, "UTC RFC 3339"},
+};
+inline constexpr std::string_view check_columns[] = {"name", "status", "conclusion", "url"};
 inline constexpr Field artifact_fields[] = {
     {"name", "string", Class::base, "the artifact's name"},
     {"size", "number|null", Class::base, "bytes"},
@@ -237,6 +260,8 @@ inline constexpr Resource resources[] = {
     {"run", "one CI execution", tables::run_fields, tables::run_columns},
     {"artifact", "an artifact of a run", tables::artifact_fields, tables::artifact_columns},
     {"workflow", "a CI definition", tables::workflow_fields, tables::workflow_columns},
+    {"job", "one job of a run", tables::job_fields, tables::job_columns},
+    {"check", "one check of a commit", tables::check_fields, tables::check_columns},
 };
 
 inline const Resource* resource(std::string_view name) {

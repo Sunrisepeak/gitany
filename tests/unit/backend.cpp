@@ -97,8 +97,8 @@ UTest backend_suite{"platform", [] {
         expect(eq(rows[3].id, std::string_view("gitlab")));
     };
 
-    "gitee is the only row with header_auth false (its form is unverified)"_test = [] {
-        for (const auto& r : registry()) expect(eq(r.caps.header_auth, r.id != "gitee"));
+    "every built-in's header form is measured (gitee's on 2026-12-03: Authorization: token -> 200 on /user)"_test = [] {
+        for (const auto& r : registry()) expect(eq(r.caps.header_auth, true)) << std::string(r.id);
     };
 
     "gitcode is the only platform that cannot delete a release (no published API)"_test = [] {
@@ -118,15 +118,17 @@ UTest backend_suite{"platform", [] {
                 expect(eq(reason.empty(), false)) << std::format("{}: {} has no reason", r.id, to_string(op));
                 unsupported += state == Support::unsupported;
             }
-            // github lacks only the archive; gitee the compare, the archive, pr.close and the
-            // two search kinds it publishes no endpoint for; gitcode the compare, the archive,
-            // pr.close, pr.reopen, release.delete and the code search (probed: 404); gitlab the
-            // code shape. (The assertion found gitcode's pr.reopen undeclared: the code of the time refused
-            // it with no fact.)
-            const std::size_t expected = std::string_view(r.id) == "github"   ? 1
-                                         : std::string_view(r.id) == "gitlab" ? 5
+            // github lacks the archive and a single job's retry; gitee the compare, the archive,
+            // pr.close and the two search kinds it publishes no endpoint for; gitcode the compare,
+            // the archive, pr.close, pr.reopen, release.delete, the code search (probed: 404), the
+            // step log (a POST answering JSON), a single job's retry and both commit-check routes
+            // (probed: 404 Route Not Found); gitlab the code shape, a pipeline's log and artifacts,
+            // the workflow entity and check runs. (The assertion found gitcode's pr.reopen
+            // undeclared: the code of the time refused it with no fact.)
+            const std::size_t expected = std::string_view(r.id) == "github"   ? 2
+                                         : std::string_view(r.id) == "gitlab" ? 6
                                          : std::string_view(r.id) == "gitee"  ? 7
-                                                                              : 6; // gitcode: compare, archive, pr.close, pr.reopen, release.delete, search.code
+                                                                              : 10; // gitcode
             expect(eq(unsupported, expected)) << std::string(r.id);
         }
     };
@@ -526,6 +528,16 @@ UTest backend_suite{"platform", [] {
         expect(!missing);
         expect(eq(missing.error().code, ErrCode::Internal));
         expect(missing.error().message.find("{owner}") != std::string::npos) << missing.error().message;
+    };
+
+    "an optional query part, {?key=name}, is sent only when its variable is given"_test = [] {
+        const Vars with{{"branch", "feat/x"}, {"limit", "30"}, {"page", "2"}};
+        const Vars without{{"limit", "30"}, {"page", "2"}};
+        const char part[] = "per_page={#limit}&page={#page}{?branch=branch}{?head_sha=sha}";
+        expect(eq(*render(part, with, 1), std::string("per_page=30&page=2&branch=feat%2Fx")));
+        expect(eq(*render(part, without, 1), std::string("per_page=30&page=2")));
+        expect(!render("repos/{?branch=branch}", with, 0)) << "a query part belongs to a query";
+        expect(!render("{?branch}", with, 1)) << "and names its variable";
     };
 
     "github rows render the v3 paths and JSON bodies the reference states"_test = [] {

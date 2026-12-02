@@ -182,16 +182,30 @@ constexpr FieldMap search_discussion_fields[] = {
     {"updated_at", "/updated_at|/created_at", rfc3339},
 };
 
-// (design §3.1): pipelines. One word (`status`) carries both the state and
-// the outcome — Post::run_state folds it; `duration` is stated in seconds.
+// (design §3.1): pipelines. One word (`status`) carries both the phase and the
+// outcome — Post::run_state folds the phase, result_word reads the outcome;
+// `duration` is stated in seconds. Measured 2026-12-03 on gitlab.com
+// (gitlab-org/gitlab-foss): a pipeline, its jobs, and the list's `ref`/`sha` filters.
 constexpr FieldMap run_fields[] = {
     {"id", "/id", id},
     {"status", "/status", text},
+    {"conclusion", "/status", result_word},
     {"branch", "/ref", text},
     {"sha", "/sha", text},
     {"url", "/web_url", text},
     {"created_at", "/created_at", rfc3339},
     {"duration_s", "/duration", number},
+};
+// A job of a pipeline (Pipelines › List pipeline jobs): the same word, the
+// two timestamps a job states, its page.
+constexpr FieldMap job_fields[] = {
+    {"id", "/id", id},
+    {"name", "/name", text},
+    {"status", "/status", text},
+    {"conclusion", "/status", result_word},
+    {"started_at", "/started_at", rfc3339},
+    {"completed_at", "/finished_at", rfc3339},
+    {"url", "/web_url", text},
 };
 constexpr FieldMap workflow_fields[] = {
     {"id", "/id", id},
@@ -231,6 +245,11 @@ private:
         {backend::Op::run_artifacts, backend::Support::unsupported, "a pipeline's artifacts hang off its jobs, not the pipeline (gitany api .../jobs lists them)"},
         {backend::Op::workflow_list, backend::Support::unsupported, "gitlab names no workflow entity: a pipeline is its ref's .gitlab-ci.yml"},
         {backend::Op::workflow_start, backend::Support::unsupported, "a pipeline is started by its ref (gitany api .../pipelines POST ref=…) — no workflow entity to dispatch"},
+        // (design §3.1): a commit's results are commit statuses here, and no
+        // check runs; that route answered 401 to an anonymous probe (measured
+        // 2026-12-03), so its shape waits for a credential.
+        {backend::Op::commit_checks, backend::Support::unsupported, "gitlab states a commit's results as commit statuses, not as check runs"},
+        {backend::Op::commit_statuses, backend::Support::planned, "the commit statuses route answers 401 to an anonymous probe; the shape is unverified until probed with a credential"},
     };
     // The words of --method this platform serves for a merge.
     static constexpr backend::ValuesDecl option_values_[] = {
@@ -429,12 +448,19 @@ private:
             // grain: a pipeline has no log of its own and its artifacts hang
             // off jobs (declared below), and gitlab names no workflow entity.
             {.op = Op::run_list, .method = "GET", .path = "projects/{project}/pipelines",
-             .query = "per_page={#limit}&page={#page}", .page = next_header,
+             .query = "per_page={#limit}&page={#page}{?ref=branch}{?sha=sha}", .page = next_header,
              .fields = rows::run_fields, .post = Post::run_state},
             {.op = Op::run_get, .method = "GET", .path = "projects/{project}/pipelines/{id}",
              .fields = rows::run_fields, .post = Post::run_state},
+            {.op = Op::run_jobs, .method = "GET", .path = "projects/{project}/pipelines/{id}/jobs",
+             .query = "per_page={#limit}&page={#page}", .page = next_header,
+             .fields = rows::job_fields, .post = Post::run_state},
             {.op = Op::run_cancel, .method = "POST", .path = "projects/{project}/pipelines/{id}/cancel"},
-            {.op = Op::run_retry, .method = "POST", .path = "projects/{project}/pipelines/{id}/retry"},
+            // The pipeline again (Pipelines › Retry a pipeline). The jobs that did
+            // not pass go one by one (Jobs › Retry a job): gitlab states no
+            // failed-only route, which is what `run retry --failed` composes.
+            {.op = Op::run_retry, .method = "POST", .path = "projects/{project}/pipelines/{id}/retry", .when = "!failed"},
+            {.op = Op::job_retry, .method = "POST", .path = "projects/{project}/jobs/{job}/retry"},
         };
     }
 

@@ -71,12 +71,14 @@ inline constexpr std::string_view name(bp::Conv c) {
     case bp::Conv::dir_name:   return "dir_name";
     case bp::Conv::web_repo:   return "web_repo";
     case bp::Conv::names:      return "names";
+    case bp::Conv::epoch_ms:    return "epoch_ms";
+    case bp::Conv::result_word: return "result_word";
     }
     return "text";
 }
 inline bp::Conv conv(std::string_view word, bool& ok) {
     ok = true;
-    for (const auto c : {bp::Conv::text, bp::Conv::id, bp::Conv::number, bp::Conv::boolean, bp::Conv::first_line, bp::Conv::state, bp::Conv::rfc3339, bp::Conv::size, bp::Conv::present, bp::Conv::base_name, bp::Conv::dir_name, bp::Conv::web_repo, bp::Conv::names})
+    for (const auto c : {bp::Conv::text, bp::Conv::id, bp::Conv::number, bp::Conv::boolean, bp::Conv::first_line, bp::Conv::state, bp::Conv::rfc3339, bp::Conv::size, bp::Conv::present, bp::Conv::base_name, bp::Conv::dir_name, bp::Conv::web_repo, bp::Conv::names, bp::Conv::epoch_ms, bp::Conv::result_word})
         if (name(c) == word) return c;
     ok = false;
     return bp::Conv::text;
@@ -555,6 +557,7 @@ public:
                     auto var = text.substr(k + 1, close - k - 1);
                     if (!var.empty() && var.front() == '#') var.remove_prefix(1); // `{#name}`: the raw spelling of a value
                     if (!var.empty() && var.front() == '=') var.remove_prefix(1); // `{=name}`: the value as the inside of a JSON string literal
+                    if (!var.empty() && var.front() == '?') var = var.substr(var.find('=') + 1); // `{?key=name}`: a query part, sent only when name is given
                     if (!var.empty() && var.front() == '$') continue;             // `{$.step.pointer}`: an earlier step's answer, raw or quoted
                     if (!allowed.contains(var)) bad(where + std::format("{} names {{{}}}, which is not an argument of {}", what, var, bp::to_string(r.op)));
                     k = close;

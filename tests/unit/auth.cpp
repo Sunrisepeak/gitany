@@ -4,6 +4,7 @@ import mcpplibs.mtest;
 
 import gitany.auth;
 import gitany.backend;
+import gitany.platform;
 import gitany.config;
 
 using namespace mcpplibs::mtest;
@@ -119,20 +120,41 @@ UTest auth_suite{"auth", [] {
         expect(eq(h->allowed_hosts, std::vector<std::string>{"gh.example.com", "uploads.gh.example.com"})) << "a self-managed instance uploads under its own site's host";
     };
 
-    "the unverified-header backend refuses without the explicit downgrade; acknowledged, the run is degraded"_test = [] {
-        auto* d = gitany::backend::find("gitee");
-        gitany::config::Account a{.name = "b", .backend = "gitee", .host = "", .token = "T0K3N", .token_env = ""};
-        auto h = gitany::auth::resolve_header(*d, a, no_env, false);
+    "a platform whose header form is unverified refuses without the explicit downgrade; acknowledged, the run is degraded"_test = [] {
+        // Every built-in's form is measured (gitee's on 2026-12-03); a file's platform states its own.
+        const auto file = gitany::platform::File::read(
+            R"(schema = "gitany.platform.v1"
+id = "corp"
+api_base = "https://git.corp.example"
+api_path = "/api/v1"
+auth_header = "Authorization: Bearer"
+header_auth = false
+web_host = "git.corp.example"
+hosts = ["git.corp.example"]
+
+[rate_limit]
+remaining = ""
+reset = ""
+limit = ""
+rps = 2.0
+burst = 5.0
+)",
+            "corp.toml");
+        expect(fatal(file->problems().empty())) << (file->problems().empty() ? "" : file->problems().front());
+        const gitany::platform::FileBackend unverified(file, "https://git.corp.example");
+        gitany::config::Account a{.name = "b", .backend = "corp", .host = "", .token = "T0K3N", .token_env = ""};
+        auto h = gitany::auth::resolve_header(unverified.file().desc(), a, no_env, false);
         expect(!h);
         expect(eq(h.error().code, gitany::backend::ErrCode::Auth));
         expect(eq(h.error().message.find("unverified") != std::string::npos, true));
         expect(eq(h.error().remedy.empty(), false));
-        h = gitany::auth::resolve_header(*d, a, no_env, true);
+        h = gitany::auth::resolve_header(unverified.file().desc(), a, no_env, true);
         expect(static_cast<bool>(h));
         expect(eq(h->degraded, true));
         expect(eq(h->degradation.empty(), false));
         expect(eq(h->header_value.find("T0K3N") != std::string::npos, true)) << "still the header, never a query";
     };
+
 
     "pick honours an explicit name over the default"_test = [] {
         std::vector<gitany::config::Account> accounts{acct("first", "github", "", true), acct("second", "gitcode")};

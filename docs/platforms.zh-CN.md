@@ -95,12 +95,12 @@ headers = ["Accept: application/json", "Content-Type: application/json"]
 |---|---|
 | `op` | 目录里的动词,`noun.verb` |
 | `method` | `GET`、`POST`、`PATCH`、`DELETE` |
-| `path` | 可含 `{owner}` `{repo}` 和动词自己的参数 |
-| `query` | 查询模板;`{#limit}`、`{#page}` 是列表自己的变量 |
+| `path` | 可含 `{owner}` `{repo}` 和动词自己的参数;相对 `api_base`,以 `//` 开头时从 host 的根读起(GitCode 的 actions 在 `/api/v8`,`/api/v5` 的 base 之外) |
+| `query` | 查询模板;`{#limit}`、`{#page}` 是列表自己的变量;`{?key=name}` 是可选的参数 `&key=value`,变量给出了才发 |
 | `body` | JSON 模板:`{name}` 把值放成 JSON 字符串,`{=name}` 在你自己写的字符串里做转义 |
 | `page` | `none`、`link_next`、`next_header` 或 `page_param` |
 | `items` | 指向答案里那个数组的 JSON 指针 |
-| `fields` | `[{ to, from, conv }]`:从 JSON 指针读出并转换 —— `text`、`id`、`number`、`boolean`、`first_line`、`state`、`rfc3339`、`size`、`present`、`base_name`、`dir_name`、`web_repo`、`names`(对象数组取其 `name`,字符串数组原样) |
+| `fields` | `[{ to, from, conv }]`:从 JSON 指针读出并转换 —— `text`、`id`、`number`、`boolean`、`first_line`、`state`、`rfc3339`、`epoch_ms`(平台的毫秒时间戳,0 读 null)、`size`、`present`、`base_name`、`dir_name`、`web_repo`、`names`(对象数组取其 `name`,字符串数组原样)、`result_word`(同时是阶段和结果的状态词 → `success | failure | cancelled | skipped | timed_out`) |
 | `headers` | 固定的头,`Name: value` |
 | `vars` | `[{ name, tmpl, map }]`:请求前算出的变量 |
 | `body_fields` | `[{ name, from, type, truth, required }]`:创建或编辑的请求体,由选项拼成(`type` 是 `string`、`bool` 或 `number`;`bool` 要写 `truth`) |

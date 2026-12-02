@@ -398,17 +398,25 @@ private:
         // no pull-request or code search is published.
         {backend::Op::search_prs, backend::Support::unsupported, "gitee publishes no pull-request search endpoint (the v5 search serves repositories and issues)"},
         {backend::Op::search_code, backend::Support::unsupported, "gitee publishes no code search endpoint"},
-        // probes (design §3.1): an /actions/runs-shaped route exists and
-        // answers 40001 (login required) to an anonymous probe — the shape is
-        // unverified. No /actions/workflows route answered.
-        {backend::Op::run_list, backend::Support::planned, "the actions route answers 40001 to an anonymous probe; the run shape is unverified until probed with a credential"},
-        {backend::Op::run_get, backend::Support::planned, "the actions route answers 40001 to an anonymous probe; the run shape is unverified until probed with a credential"},
-        {backend::Op::run_cancel, backend::Support::planned, "the actions route answers 40001 to an anonymous probe; the run shape is unverified until probed with a credential"},
-        {backend::Op::run_retry, backend::Support::planned, "the actions route answers 40001 to an anonymous probe; the run shape is unverified until probed with a credential"},
-        {backend::Op::run_logs, backend::Support::planned, "the actions route answers 40001 to an anonymous probe; the run shape is unverified until probed with a credential"},
-        {backend::Op::run_artifacts, backend::Support::planned, "the actions route answers 40001 to an anonymous probe; the run shape is unverified until probed with a credential"},
+        // probes (design §3.1), measured 2026-12-03 with a credential: an
+        // /actions/runs route exists and answers 405 to a GET, actions/runs/{id}
+        // and actions/jobs answer 404, and the account's repositories carry no
+        // .workflow — no pipeline was there to read a run or a job from.
+        {backend::Op::run_list, backend::Support::planned, "the actions/runs route answers 405 to a GET with a credential; no route that lists runs was found"},
+        {backend::Op::run_get, backend::Support::planned, "actions/runs/{id} answered 404 to a credentialed probe; the run shape is unverified until a repository with a pipeline is read"},
+        {backend::Op::run_cancel, backend::Support::planned, "no cancel route was found with a credential; the account's repositories run no pipeline"},
+        {backend::Op::run_retry, backend::Support::planned, "no rerun route was found with a credential; the account's repositories run no pipeline"},
+        {backend::Op::run_logs, backend::Support::planned, "no log route was found with a credential; the account's repositories run no pipeline"},
+        {backend::Op::run_artifacts, backend::Support::planned, "no artifacts route was found with a credential; the account's repositories run no pipeline"},
+        {backend::Op::run_jobs, backend::Support::planned, "actions/jobs answered 404 to a credentialed probe; the job shape is unverified until a repository with a pipeline is read"},
+        {backend::Op::job_retry, backend::Support::planned, "no single-job route was found with a credential; the account's repositories run no pipeline"},
         {backend::Op::workflow_list, backend::Support::unsupported, "the probe found no workflow route (gitee's pipelines live outside the v5 API)"},
         {backend::Op::workflow_start, backend::Support::unsupported, "the probe found no workflow route (gitee's pipelines live outside the v5 API)"},
+        // measured anonymously (2026-12-03) on public repositories: the
+        // check-runs route answers an empty list (its item shape is unverified),
+        // and the status routes answer 404 Commit not found.
+        {backend::Op::commit_checks, backend::Support::planned, "the check-runs route answered an empty list to anonymous probes of public repositories; the item shape is unverified"},
+        {backend::Op::commit_statuses, backend::Support::planned, "the commit status routes answer 404 Commit not found to an anonymous probe"},
     };
     // The words of --method this platform serves for a merge: the reference
     // states one. Not measured — a merge is final, none was spent on it.

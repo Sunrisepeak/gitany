@@ -309,7 +309,7 @@ E2E cli{"cli", [] {
         expect(eq(mentions(r, token), false));
     };
 
-    "backends states the capability table: gitee's header form unverified, gitcode without release delete"_test = [] {
+    "platforms states the capability table: every header form verified, gitcode without release delete"_test = [] {
         auto r = run({"platforms"});
         expect(fatal(e2e::succeeded(r))) << show(r);
         std::istringstream lines(r.out);
@@ -323,10 +323,11 @@ E2E cli{"cli", [] {
             }
             if (line.starts_with("gitee")) {
                 saw_gitee = true;
-                expect(mentions(r, "UNVERIFIED"));
+                expect(line.find("header auth: verified") != std::string::npos) << line; // measured 2026-12-03: Authorization: token -> 200 on /user
             }
         }
         expect(eq(saw_gitcode && saw_gitee, true));
+        expect(mentions(r, "UNVERIFIED") == false) << r.out;
         auto j = document(run({"platforms", "--json"}));
         expect(fatal(is_envelope(j))) << "backends --json";
         expect(eq(j["data"].size(), std::size_t{4}));

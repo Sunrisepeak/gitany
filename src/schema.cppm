@@ -31,13 +31,15 @@ struct Opt {
     std::string_view                help;
     std::span<const std::string_view> values;  // a closed set, when it has one
     bool                            required = false; // refused before any request when missing
+    bool                            flag = false;     // takes no value: given or not
 };
 
 // How a verb's flow is run: "op" is the generic pipeline on the verb's op; the
 // others are the flows gitany.core composes (an ensure, a fetch-then-delete, an
 // upload's two hops).
 enum class Flow : std::uint8_t { op, repo_create, repo_get, repo_delete, repo_set_default, ref_create, asset_upload, asset_verify,
-                                 asset_download, asset_delete, release_create, release_get, release_edit, release_delete };
+                                 asset_download, asset_delete, release_create, release_get, release_edit, release_delete,
+                                 run_view, run_retry, commit_checks };
 
 struct Verb {
     std::string_view name;
@@ -91,6 +93,10 @@ inline constexpr Opt target_opt{"target", '\0', "commit|branch", "what the new t
 inline constexpr Opt method_opt{"method", '\0', "merge|squash|rebase", "how the change lands (default: the repository's own way)", method_values};
 inline constexpr Opt expect_head_opt{"expect-head", '\0', "sha", "merge only while the head is this commit: a head that moved is refused (8), nothing is merged"};
 inline constexpr Opt labels_opt_any{"labels", 'l', "a,b", "the labels it starts with", {}};
+inline constexpr Opt workflow_opt{"workflow", '\0', "name", "only the runs of this workflow (github: its id, name or file name; gitcode: its name)", {}};
+inline constexpr Opt branch_opt{"branch", '\0', "branch", "only the runs of this branch", {}};
+inline constexpr Opt sha_opt{"sha", '\0', "sha", "only the runs on this commit", {}};
+inline constexpr Opt failed_flag{"failed", '\0', "", "only the jobs that did not pass", {}, false, true};
 
 // The options a verb cannot run without: refused before any request, named.
 inline constexpr Opt title_req_opt{"title", 't', "text", "the title", {}, true};
@@ -143,6 +149,8 @@ inline constexpr std::array labels_opt_only{labels_opt};
 inline constexpr std::array pr_merge_opts{method_opt, expect_head_opt};
 inline constexpr std::array label_create_opts{color_opt, description_opt};
 inline constexpr std::array max_pages_opt_only{max_pages_opt};
+inline constexpr std::array run_list_opts{workflow_opt, branch_opt, sha_opt, limit_opt, page_opt};
+inline constexpr std::array run_retry_opts{failed_flag};
 
 inline constexpr std::array repo_verbs{
     Verb{"list", backend::Op::repo_list, "list the account's repositories, or an organization's", "repo[]", Flow::op, false, false, false, none_arg, repo_list_opts},
@@ -173,6 +181,8 @@ inline constexpr std::array commit_verbs{
     Verb{"get", backend::Op::commit_get, "the commit", "commit", Flow::op, false, false, true, sha_arg_only, none_opt},
     Verb{"list", backend::Op::commits_list, "the commits of --ref (default: the platform's default branch)", "commit[]", Flow::op, false, false, true, none_arg, ref_list_opts},
     Verb{"compare", backend::Op::compare, "what --head adds to --base, and the reverse", "compare", Flow::op, false, false, true, none_arg, compare_opts},
+    Verb{"checks", backend::Op::none, "the checks of the commit, each with its name, status and page (github: check runs, then commit statuses)", "check[]",
+         Flow::commit_checks, false, false, true, sha_arg_only, none_opt},
 };
 
 inline constexpr std::array release_verbs{
@@ -244,19 +254,22 @@ inline constexpr std::array search_verbs{
     Verb{"code", backend::Op::search_code, "search code", "search_result[]", Flow::op, false, false, false, query_arg_only, none_opt},
 };
 
-// (design §3.1): CI executions — `run` at the execution's own grain (jobs
-// and stages stay with `api`), `workflow` for the definition and its trigger.
-// The status folds both ways: queued | running | done, with the conclusion.
+// (design §3.1): CI executions — `run` at the execution's own grain, its jobs
+// listed by `run view` and `run jobs`; `workflow` for the definition and its
+// trigger. The status folds both ways: queued | running | done, with the conclusion.
 inline constexpr Arg id_arg{"id", "the execution's id, as the platform names it"};
 inline constexpr Opt ref_branch_req_opt{"ref", '\0', "branch", "the branch the workflow runs on", {}, true};
 inline constexpr std::array id_arg_only{id_arg};
 inline constexpr std::array id_input_args{id_arg, input_arg};
 inline constexpr std::array workflow_start_opts{ref_branch_req_opt};
 inline constexpr std::array run_verbs{
-    Verb{"list", backend::Op::run_list, "the runs, newest first", "run[]", Flow::op, false, false, true, none_arg, list_opts},
-    Verb{"view", backend::Op::run_get, "one run", "run", Flow::op, false, false, true, id_arg_only, none_opt},
+    Verb{"list", backend::Op::run_list, "the runs, newest first (--workflow, --branch and --sha narrow them where the platform takes them)", "run[]", Flow::op,
+         false, false, true, none_arg, run_list_opts},
+    Verb{"view", backend::Op::run_get, "one run, with its jobs (where the platform lists them)", "run", Flow::run_view, false, false, true, id_arg_only, none_opt},
+    Verb{"jobs", backend::Op::run_jobs, "the run's jobs", "job[]", Flow::op, false, false, true, id_arg_only, list_opts},
     Verb{"cancel", backend::Op::run_cancel, "cancel a run", "action", Flow::op, true, true, true, id_arg_only, none_opt},
-    Verb{"retry", backend::Op::run_retry, "run it again", "action", Flow::op, false, true, true, id_arg_only, none_opt},
+    Verb{"retry", backend::Op::run_retry, "run it again (--failed: only the jobs that did not pass)", "action", Flow::run_retry, false, true, true, id_arg_only,
+         run_retry_opts},
     Verb{"logs", backend::Op::run_logs, "the run's log, raw bytes (no envelope)", "raw", Flow::op, false, false, true, id_arg_only, none_opt},
     Verb{"artifacts", backend::Op::run_artifacts, "the run's artifacts", "artifact[]", Flow::op, false, false, true, id_arg_only, none_opt},
 };
@@ -342,6 +355,9 @@ inline constexpr std::pair<backend::Op, std::string_view> flow_vars[] = {
     {backend::Op::asset_upload, "origin"},                                        // the instance's origin: the API base's scheme, host and port
     {backend::Op::repo_create, "name"},                                           // -R's repository name, as the body's member
     {backend::Op::workflow_start, "inputs"},                                      // the key=value arguments after the id, one per line
+    {backend::Op::commit_checks, "ref"},   {backend::Op::commit_statuses, "ref"}, // the sha argument, as the platform's path spells it
+    {backend::Op::job_retry, "job"},                                            // the id of a job the flow read (run retry --failed)
+    {backend::Op::run_retry, "failed_jobs"},                                    // the ids of the jobs that did not pass, a JSON array
 };
 
 // The verb that runs an op: the verb whose `op` it is, else the flow verb that
@@ -369,6 +385,9 @@ inline const Verb* verb_of(backend::Op op) {
     case backend::Op::release_get:    flow = Flow::release_get;    break;
     case backend::Op::release_delete: flow = Flow::release_delete; break;
     case backend::Op::asset_delete:   flow = Flow::asset_delete;   break;
+    case backend::Op::job_retry:       flow = Flow::run_retry;       break;
+    case backend::Op::commit_checks:   flow = Flow::commit_checks;   break;
+    case backend::Op::commit_statuses: flow = Flow::commit_checks;   break;
     case backend::Op::asset_upload:   flow = Flow::asset_upload;   break;
     case backend::Op::repo_create:    flow = Flow::repo_create;    break;
     case backend::Op::repo_get:       flow = Flow::repo_get;       break;

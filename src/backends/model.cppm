@@ -147,12 +147,21 @@ enum class Op : std::uint64_t {
     // an issue's labels (a pull request's were pr_labels): the same write on
     // the other noun, as its own op so a platform can state it apart.
     issue_labels    = 1ull << 57,
+    // A run's jobs, read by `run view` and by a retry of the jobs that did not
+    // pass (design §3.1); the retry of one job, where a platform retries job
+    // by job.
+    run_jobs        = 1ull << 58,
+    job_retry       = 1ull << 59,
+    // A commit's checks: check runs where a platform has them, commit
+    // statuses where it states only those.
+    commit_checks   = 1ull << 60,
+    commit_statuses = 1ull << 61,
 };
 
 // Every op of the table, bit 0 to bit 39: what a platform's rows and its
 // declarations together must cover (design §4.3) — the built-ins are
 // asserted against it, a platform file is validated against it.
-inline constexpr std::array<Op, 58> ops_all{{
+inline constexpr std::array<Op, 62> ops_all{{
     Op::tags_list,
     Op::tag_create,
     Op::tag_delete,
@@ -211,6 +220,10 @@ inline constexpr std::array<Op, 58> ops_all{{
     Op::workflow_list,
     Op::workflow_start,
     Op::issue_labels,
+    Op::run_jobs,
+    Op::job_retry,
+    Op::commit_checks,
+    Op::commit_statuses,
 }};
 
 constexpr Op  operator|(Op a, Op b) { return static_cast<Op>(static_cast<std::uint64_t>(a) | static_cast<std::uint64_t>(b)); }
@@ -227,6 +240,10 @@ inline std::string to_string(Op op) {
     case Op::run_artifacts:  return "run.artifacts";
     case Op::workflow_list:  return "workflow.list";
     case Op::workflow_start: return "workflow.start";
+    case Op::run_jobs:        return "run.jobs";
+    case Op::job_retry:       return "job.retry";
+    case Op::commit_checks:   return "commit.checks";
+    case Op::commit_statuses: return "commit.statuses";
     case Op::search_repos:  return "search.repo";
     case Op::search_issues: return "search.issue";
     case Op::search_prs:    return "search.pr";
@@ -307,6 +324,8 @@ enum class Conv : std::uint8_t {
     dir_name,  // a path's leading segments ("a/b/r" -> "a/b"; no slash -> the text)
     web_repo,  // a web URL's owner/repository ("…/o/r/-/issues/1" -> "o/r", "…/o/r/blob/x" -> "o/r")
     names,     // an array of objects (or of strings) -> their names, an array of strings
+    epoch_ms,    // milliseconds since the epoch (a platform's timestamp; 0 = none) -> UTC "YYYY-MM-DDTHH:MM:SSZ"
+    result_word, // a status word that names a result, in whatever case -> success | failure | cancelled | skipped | timed_out; null for any other word
 };
 
 struct FieldMap {
@@ -521,6 +540,20 @@ inline std::expected<std::string, Error> render(std::string_view text, const Var
         const bool raw = is_raw_number(name);
         const bool inner = !raw && !name.empty() && name.front() == '=';
         if (raw || inner) name.erase(name.begin());
+        // `{?key=name}`: an extra query parameter, `&key=value`, sent only when
+        // the variable is given — nothing at all otherwise. A list's filters are
+        // optional by nature, and before this a template could not say "this
+        // parameter only when asked": every name had to be given.
+        if (!raw && !inner && !name.empty() && name.front() == '?') {
+            const auto eq = name.find('=');
+            if (kind != 1 || eq == std::string::npos)
+                return std::unexpected(Error{ErrCode::Internal, std::format("template '{}' uses {{?{}}} outside a query, or names no '=variable'", text, name.substr(1)),
+                                         "this is a bug in an OpSpec row"});
+            const auto part = vars.find(name.substr(eq + 1));
+            if (part != vars.end() && !part->second.empty()) out.append("&").append(name.substr(1, eq - 1)).append("=").append(url_encode(part->second));
+            i = close + 1;
+            continue;
+        }
         if (name == "project") {
             const auto o = vars.find("owner"), r = vars.find("repo");
             if (o == vars.end() || r == vars.end())
@@ -774,6 +807,32 @@ inline nlohmann::json convert(const nlohmann::json& v, Conv c) {
         }
         return out;
     }
+    case Conv::epoch_ms: {
+        if (v.is_number()) return v.get<long long>() > 0 ? nlohmann::json(format_epoch(v.get<long long>() / 1000)) : nlohmann::json(nullptr);
+        if (v.is_string()) {
+            const auto parsed = nlohmann::json::parse(v.get_ref<const std::string&>(), nullptr, false);
+            if (parsed.is_number() && parsed.get<long long>() > 0) return format_epoch(parsed.get<long long>() / 1000);
+        }
+        return nullptr;
+    }
+    case Conv::result_word: {
+        // Measured 2026-12-03: gitlab spells a pipeline's or a job's result in its status
+        // (success, failed, canceled, skipped); gitcode spells it in capitals (COMPLETED,
+        // FAILED, CANCELED, IGNORED). A word that names no result reads null.
+        if (!v.is_string()) return nullptr;
+        std::string s = v.get<std::string>();
+        std::ranges::transform(s, s.begin(), [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+        static constexpr std::pair<std::string_view, std::string_view> results[]{
+            {"success", "success"}, {"succeeded", "success"}, {"successful", "success"}, {"passed", "success"}, {"completed", "success"},
+            {"failure", "failure"}, {"failed", "failure"}, {"error", "failure"}, {"errored", "failure"},
+            {"cancelled", "cancelled"}, {"canceled", "cancelled"},
+            {"skipped", "skipped"}, {"ignored", "skipped"},
+            {"timed_out", "timed_out"}, {"timeout", "timed_out"},
+        };
+        for (const auto& [word, to] : results)
+            if (word == s) return std::string(to);
+        return nullptr;
+    }
     }
     return nullptr;
 }
@@ -804,30 +863,27 @@ inline nlohmann::json map_fields(const nlohmann::json& item, std::span<const Fie
         if (m != out.end() && m->is_boolean() && m->get<bool>()) out["state"] = "merged";
         else if (out["state"] == "merged") out["merged"] = true;
     }
-    // The execution words both ways (design §3.1): the platform's status
-    // folds to queued | running | done, and the conclusion follows where the
-    // platform states it in the same word (gitlab) or beside it (github).
+    // The status word folds to the phase (design §3.1) — queued | running | done —
+    // whatever its case (gitcode spells RUNNING). A word that says the execution
+    // still waits or works names its phase; every other word says it is done. The
+    // conclusion is the row's (github states it beside the status; gitlab and
+    // gitcode state it in the same word, through result_word) and reads none
+    // where the platform states none.
     if (post == Post::run_state) {
-        static constexpr std::pair<std::string_view, std::pair<std::string_view, std::string_view>> words[]{
-            {"queued", {"queued", "none"}},      {"in_progress", {"running", "none"}}, {"completed", {"done", ""}},
-            {"success", {"done", "success"}},    {"failure", {"done", "failure"}},     {"cancelled", {"done", "cancelled"}},
-            {"canceled", {"done", "cancelled"}}, {"skipped", {"done", "skipped"}},
-            {"created", {"queued", "none"}},     {"pending", {"queued", "none"}},      {"waiting_for_resource", {"queued", "none"}},
-            {"preparing", {"queued", "none"}},   {"running", {"running", "none"}},     {"manual", {"queued", "none"}},
-            {"scheduled", {"queued", "none"}},   {"failed", {"done", "failure"}},
-        };
+        static constexpr std::string_view waiting[]{"queued", "created",      "pending",          "waiting",       "requested",
+                                                   "waiting_for_resource", "preparing", "manual",   "scheduled",     "paused",
+                                                   "suspend",              "waiting_for_callback"};
+        static constexpr std::string_view working[]{"in_progress", "running"};
         const auto w = out.find("status");
         if (w != out.end() && w->is_string()) {
-            const auto& word = w->get_ref<const std::string&>();
-            for (const auto& [raw, to] : words)
-                if (raw == word) {
-                    w->get_ref<std::string&>() = std::string(to.first);
-                    if (!to.second.empty()) out["conclusion"] = std::string(to.second);
-                    break;
-                }
+            std::string word = w->get<std::string>();
+            std::ranges::transform(word, word.begin(), [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+            const auto found = [](std::span<const std::string_view> words, std::string_view word) {
+                return std::ranges::find(words, word) != words.end();
+            };
+            w->get_ref<std::string&>() = found(waiting, word) ? "queued" : found(working, word) ? "running" : "done";
         }
-        const auto c = out.find("conclusion");
-        if (c != out.end() && c->is_null()) *c = "none";
+        if (out["conclusion"].is_null()) out["conclusion"] = "none";
     }
     return out;
 }
@@ -911,11 +967,12 @@ inline const std::span<const BackendDesc> builtins() {
         {"gitcode", "https://api.gitcode.com/api/v5", "/api/v5", "Authorization: Bearer",
          {true, true, false, false, false, true, "Authorization: Bearer", ops_gitee_like},
          "gitcode.com", {"", "", "", 2.0, 5.0}},
-        // header form UNVERIFIED (design §8.1): the documented alternative is
-        // "Authorization: token <access_token>"; nothing has been measured.
-        // X-RateLimit-* names are the v5 swagger's; not yet read from a response.
+        // header form measured against gitee.com (GET /api/v5/user, 2026-12-03):
+        // "Authorization: token <access_token>" -> 200 with the login, and Bearer
+        // as well; anonymous -> 401. No X-RateLimit-* came with that answer: the
+        // names below are the v5 swagger's, not yet read from a response.
         {"gitee", "https://gitee.com/api/v5", "/api/v5", "Authorization: token",
-         {true, true, true, false, false, false, "Authorization: token", ops_gitee_like},
+         {true, true, true, false, false, true, "Authorization: token", ops_gitee_like},
          "gitee.com", {"X-RateLimit-Remaining", "X-RateLimit-Reset", "X-RateLimit-Limit", 2.0, 5.0}},
         // header form per GitLab docs (PRIVATE-TOKEN); release delete by tag.
         // RateLimit-* headers come with a 429; the steady limit is not published.

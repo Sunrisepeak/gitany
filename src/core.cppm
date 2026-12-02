@@ -221,7 +221,17 @@ Result<backend::Request> plan(const backend::Backend& b, backend::Op op, const V
     if (!path) return std::unexpected(path.error());
     auto base = std::string(b.base());
     if (!base.ends_with('/')) base += '/';
-    r.url = base + (path->starts_with('/') ? path->substr(1) : *path);
+    // A row's path is relative to the base; starting with `//`, it is from the
+    // host's root: a platform whose routes live under another version of its
+    // API (gitcode's actions are /api/v8 beside a /api/v5 base). A single `/`
+    // stays what it was — relative to the base, as the platform's own
+    // reference spells its endpoints (gitlab's `/projects/:id`, after `/api/v4`).
+    if (path->starts_with("//")) {
+        const auto authority = backend::url_authority(base);
+        if (!authority) return std::unexpected(Error{ErrCode::Internal, std::format("{} states a base that is not a URL: {}", b.id(), sanitize::redact_url(base)),
+                                                     "this is a bug in the platform's registry row"});
+        r.url = authority->scheme + "://" + authority->host + (authority->port.empty() ? std::string() : ":" + authority->port) + path->substr(1);
+    } else r.url = base + (path->starts_with('/') ? path->substr(1) : *path);
     auto query = backend::render(row->query, v, 1);
     if (!query) return std::unexpected(query.error());
     if (!query->empty()) r.url += "?" + *query;
@@ -250,6 +260,7 @@ bool row_reads(const backend::OpSpec& row, std::string_view var) {
             if (close == std::string_view::npos) break;
             auto one = text.substr(at + 1, close - at - 1);
             if (one.starts_with('#')) one.remove_prefix(1);
+            if (one.starts_with('?')) one = one.substr(one.find('=') + 1); // `{?key=name}` reads name
             if (one == name) return true;
         }
         return false;
@@ -441,6 +452,171 @@ nlohmann::json dry_run_data(const std::vector<backend::Request>& requests, const
         reqs.push_back({{"method", r.method}, {"url", sanitize::redact_url(r.url)}, {"header_names", headers}, {"body_bytes", static_cast<long>(r.body.size())}});
     }
     return reqs;
+}
+
+// --- the reads and writes a flow composes from rows (design §4.4) -------------------------
+
+// One run with its jobs: the run's own row, then the jobs' where the platform
+// lists them (one that does not leaves `jobs` out, and says so in `gitany
+// platforms`). Every job page is read, bounded by max_pages. Described (a dry
+// run), the two requests are the plan and nothing is asked.
+Result<OpResult> run_view(net::Transport& t, const backend::Backend& b, const auth::ResolvedToken& token, Vars vars, long max_pages, bool dry_run) {
+    if (dry_run) {
+        OpResult out;
+        vars["limit"] = "1";
+        vars["page"]  = "1";
+        auto run = plan(b, backend::Op::run_get, vars);
+        if (!run) return std::unexpected(run.error());
+        out.requests.push_back(*run);
+        if (b.support_of(backend::Op::run_jobs).first == backend::Support::supported) {
+            vars["limit"] = "100";
+            auto jobs = plan(b, backend::Op::run_jobs, vars);
+            if (!jobs) return std::unexpected(jobs.error());
+            out.requests.push_back(*jobs);
+        }
+        return out;
+    }
+    auto out = run_op(t, b, token, backend::Op::run_get, vars, Page{1, 1, 1});
+    if (!out) return std::unexpected(out.error());
+    if (b.support_of(backend::Op::run_jobs).first != backend::Support::supported) return out;
+    auto jobs = run_op(t, b, token, backend::Op::run_jobs, vars, Page{0, 1, max_pages});
+    if (!jobs) return std::unexpected(jobs.error());
+    out->data["jobs"] = std::move(jobs->data);
+    out->requests.insert(out->requests.end(), jobs->requests.begin(), jobs->requests.end());
+    return out;
+}
+
+// Whether a job did not pass: finished, and not cleanly — success, skipped and
+// neutral pass; a job still queued or running is left alone.
+bool not_passed(const nlohmann::json& job) {
+    const auto word = [&](std::string_view key) {
+        const auto it = job.find(key);
+        return it != job.end() && it->is_string() ? it->get<std::string>() : std::string(); // a stated null is no word, not a crash
+    };
+    if (word("status") != "done") return false;
+    const auto conclusion = word("conclusion");
+    return conclusion != "success" && conclusion != "skipped" && conclusion != "neutral" && conclusion != "none";
+}
+
+// Run it again: the whole run, or with `--failed` the jobs that did not pass.
+// How a platform retries those is its rows': the run.retry row that holds only
+// with `failed` — github's rerun-failed-jobs, gitcode's retry by the ids the
+// flow reads first as `failed_jobs` — or job by job through a job.retry row
+// (gitlab). Described (a dry run), the jobs are not read: one is named in
+// their place.
+Result<OpResult> run_retry(net::Transport& t, const backend::Backend& b, const auth::ResolvedToken& token, Vars vars, long max_pages, bool dry_run) {
+    const auto failed = vars.find("failed");
+    if (failed == vars.end() || failed->second.empty()) return run_op(t, b, token, backend::Op::run_retry, vars, {}, dry_run);
+    if (auto ok = need(b, backend::Op::run_retry); !ok) return std::unexpected(ok.error());
+    const auto* row         = b.row(backend::Op::run_retry, vars);
+    const bool  one_request = row && !row->when.empty() && core::row_reads(*row, "failed");
+    if (!one_request && b.support_of(backend::Op::job_retry).first != backend::Support::supported) {
+        const auto [state, reason] = b.support_of(backend::Op::job_retry);
+        return std::unexpected(Error{ErrCode::Unsupported,
+            std::format("{} does not support run.retry --failed{}: {}", b.id(), state == backend::Support::planned ? " yet" : "", reason),
+            "retry the whole run: gitany run retry " + (vars.contains("id") ? vars.at("id") : std::string())});
+    }
+    OpResult out;
+    if (dry_run) {
+        // The jobs' first page as the plan states it: one request, the ids unnamed.
+        Vars listed_vars = vars;
+        listed_vars["limit"] = "100";
+        listed_vars["page"]  = "1";
+        const auto jobs_request = [&]() -> Result<backend::Request> { return plan(b, backend::Op::run_jobs, listed_vars); };
+        if (one_request && row_reads(*row, "failed_jobs")) {
+            auto listed = jobs_request();
+            if (!listed) return std::unexpected(listed.error());
+            out.requests.push_back(*listed);
+            vars["failed_jobs"] = R"(["<the ids run.jobs reads>"])";
+            auto post = plan(b, backend::Op::run_retry, vars);
+            if (!post) return std::unexpected(post.error());
+            out.requests.push_back(*post);
+        } else if (one_request) {
+            auto post = plan(b, backend::Op::run_retry, vars);
+            if (!post) return std::unexpected(post.error());
+            out.requests.push_back(*post);
+        } else {
+            auto listed = jobs_request();
+            if (!listed) return std::unexpected(listed.error());
+            out.requests.push_back(*listed);
+            Vars one = vars;
+            one["job"] = "<the id of each job that did not pass>";
+            auto post = plan(b, backend::Op::job_retry, one);
+            if (!post) return std::unexpected(post.error());
+            out.requests.push_back(*post);
+        }
+        return out;
+    }
+    auto listed = run_op(t, b, token, backend::Op::run_jobs, vars, Page{0, 1, max_pages});
+    if (!listed) return std::unexpected(listed.error());
+    out.requests.insert(out.requests.end(), listed->requests.begin(), listed->requests.end());
+    out.http = listed->http; // the last answer, until a retry answers
+    out.last = listed->last;
+    nlohmann::json ids  = nlohmann::json::array();
+    long           again = 0;
+    for (const auto& job : listed->data) {
+        if (!job.is_object() || !not_passed(job)) continue;
+        const std::string id = backend::jstr(job, "id");
+        if (one_request) {
+            if (!id.empty()) ids.push_back(id);
+            continue;
+        }
+        if (id.empty()) return std::unexpected(Error{ErrCode::Remote, "the platform's job carried no id to retry", "gitany run jobs shows what the platform states"});
+        Vars one = vars;
+        one["job"] = id;
+        auto retried = run_op(t, b, token, backend::Op::job_retry, one, {}, false);
+        if (!retried) return std::unexpected(retried.error());
+        out.requests.insert(out.requests.end(), retried->requests.begin(), retried->requests.end());
+        out.http = retried->http;
+        out.last = retried->last;
+        ++again;
+    }
+    if (one_request) {
+        again = static_cast<long>(ids.size());
+        if (again > 0) {
+            vars["failed_jobs"] = ids.dump();
+            auto retried = run_op(t, b, token, backend::Op::run_retry, vars, {}, false);
+            if (!retried) return std::unexpected(retried.error());
+            out.requests.insert(out.requests.end(), retried->requests.begin(), retried->requests.end());
+            out.http = retried->http;
+            out.last = retried->last;
+        }
+    }
+    // Nothing to run again is said as that, and nothing is sent for it: a
+    // platform asked to retry what passed answers an error of its own.
+    out.data = {{"jobs", again}};
+    if (again == 0) out.data["action"] = "nothing to retry";
+    return out;
+}
+
+// A commit's checks (design §3.1): the check runs a platform states, then its
+// commit statuses — one list, each in the run's vocabulary. A platform that
+// states one of them answers with that; one that states neither refuses before
+// any request.
+Result<OpResult> commit_checks(net::Transport& t, const backend::Backend& b, const auth::ResolvedToken& token, const Vars& vars, const Page& page, bool dry_run) {
+    OpResult         out;
+    nlohmann::json   items = nlohmann::json::array();
+    for (const auto op : {backend::Op::commit_checks, backend::Op::commit_statuses}) {
+        if (b.support_of(op).first != backend::Support::supported) continue;
+        auto part = run_op(t, b, token, op, vars, page, dry_run);
+        if (!part) return std::unexpected(part.error());
+        out.requests.insert(out.requests.end(), part->requests.begin(), part->requests.end());
+        if (dry_run) { // the plan: each request, as a dry run states it
+            for (auto& r : part->data) items.push_back(std::move(r));
+            continue;
+        }
+        out.http    = part->http;
+        out.last    = part->last;
+        out.has_more = out.has_more || part->has_more;
+        for (auto& item : part->data) items.push_back(std::move(item));
+    }
+    if (out.requests.empty()) {
+        if (auto ok = need(b, backend::Op::commit_checks); !ok) return std::unexpected(ok.error());
+    }
+    if (!dry_run && page.limit > 0 && items.size() > static_cast<std::size_t>(page.limit)) items.erase(items.begin() + static_cast<long>(page.limit), items.end());
+    out.data  = std::move(items);
+    out.count = dry_run ? 0 : static_cast<long>(out.data.size());
+    return out;
 }
 
 // --- the multi-step flows (each composes the same rows) --------------------------------------

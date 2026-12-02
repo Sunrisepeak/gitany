@@ -503,6 +503,10 @@ backend::Vars vars_for(const schema::Noun& noun, const schema::Verb& verb, const
         put("query", first);
     } else if (n == "run" || n == "workflow") {
         put("id", first);
+        put("workflow", p.value("workflow").value_or("")); // run list's filters, where the platform takes them
+        put("branch", p.value("branch").value_or(""));
+        put("sha", p.value("sha").value_or(""));
+        v["failed"] = p.is_flag_set("failed") ? "true" : ""; // run retry --failed: the jobs that did not pass
     }
     if (n != "commit") put("ref", p.value("ref").value_or(""));
     if (n == "pr" || n == "issue") put("state", p.value("state").value_or("open"));
@@ -850,6 +854,17 @@ void run_verb(Invocation& inv, Context& ctx, const schema::Noun& noun, const sch
         out = core::release_delete(ctx.transport, res.b(), res.token, tgt.owner, tgt.repo, positionals[0], dry_run);
         break;
     case schema::Flow::repo_set_default: break;
+    case schema::Flow::run_view:
+        out = core::run_view(ctx.transport, res.b(), res.token, vars, p.value_as<long>("max-pages").value_or(ctx.settings.max_pages), dry_run);
+        break;
+    case schema::Flow::run_retry:
+        out = core::run_retry(ctx.transport, res.b(), res.token, vars, p.value_as<long>("max-pages").value_or(ctx.settings.max_pages), dry_run);
+        break;
+    case schema::Flow::commit_checks: {
+        core::Page page{limit, p.value_as<long>("page").value_or(1), p.value_as<long>("max-pages").value_or(ctx.settings.max_pages)};
+        out = core::commit_checks(ctx.transport, res.b(), res.token, vars, page, dry_run);
+        break;
+    }
     }
     if (!out) return report(inv, out.error());
     learn(inv, res, *out, limit);
@@ -965,7 +980,7 @@ std::vector<std::string> human_lines(Invocation& inv) {
             out.push_back(line + cell(inv, inv.data[std::string(naming)], naming, res));
         }
         for (const auto& k : order) {
-            if (k == "action" || k == "body" || k == naming) continue;
+            if (k == "action" || k == "body" || k == naming || k == "jobs") continue; // jobs have their table below
             if (inv.data[k].is_null()) continue;
             out.push_back(std::format("{}: {}", k, cell(inv, inv.data[k], k, res)));
         }
@@ -977,6 +992,17 @@ std::vector<std::string> human_lines(Invocation& inv) {
         if (res == "compare" && inv.data.contains("commits") && inv.data["commits"].is_array())
             for (const auto& c : inv.data["commits"])
                 out.push_back(std::format("  {}  {}  {}", cell(inv, c["sha"], "sha", "commit"), c.value("date", "-"), c.value("summary", "-")));
+        // A run's jobs, each a line: which job did not pass is the question a
+        // failed run asks (the first suite answered at the run's grain alone).
+        if (res == "run" && inv.data.contains("jobs") && inv.data["jobs"].is_array() && !inv.data["jobs"].empty()) {
+            std::vector<std::vector<std::string>> rows;
+            for (const auto& j : inv.data["jobs"])
+                rows.push_back({cell(inv, j["id"], "id", "job"), cell(inv, j["name"], "name", "job"), cell(inv, j["status"], "status", "job"),
+                                cell(inv, j["conclusion"], "conclusion", "job")});
+            out.push_back("");
+            static const std::string columns[]{"id", "name", "status", "conclusion"};
+            for (auto& line : output::table(columns, rows, output::stdout_is_tty() && inv.color)) out.push_back("  " + line);
+        }
         return out;
     }
     if (shape == "action") {
@@ -2052,7 +2078,13 @@ void flow_api(Invocation& inv, Context& ctx, const cl::ParsedArgs& p) {
     }
     backend::Request req;
     req.method = method;
-    req.url    = res.tgt.api_base + (path.starts_with("/") ? path : "/" + path);
+    // The endpoint is relative to the platform's API base; starting with `//`,
+    // it is from the host's root — a route under another version of the API
+    // (gitcode's actions are /api/v8 beside a /api/v5 base) was out of reach.
+    const auto authority = backend::url_authority(res.tgt.api_base);
+    req.url    = path.starts_with("//") && authority
+                     ? authority->scheme + "://" + authority->host + (authority->port.empty() ? std::string() : ":" + authority->port) + path.substr(1)
+                     : res.tgt.api_base + (path.starts_with("/") ? path : "/" + path);
     if (!query.empty()) req.url += "?" + query;
     if (!raw_body_given && !have_json && !to_query) req.headers["Content-Type"] = "application/json";
     if (!raw_body_given && have_json) { req.body = json_body.dump(); req.headers["Content-Type"] = "application/json"; }
@@ -2655,7 +2687,7 @@ if (skill_doc(inv, "config", p)) return;
                 cl::Option opt(o.name);
                 opt.help(std::string(o.help) + (o.required ? " (required)" : ""));
                 if (o.short_name) opt.short_name(o.short_name);
-                opt.takes_value(!o.values.empty() || true);
+                opt.takes_value(!o.flag);
                 if (!o.value_name.empty()) opt.value_name(o.value_name);
                 if (!o.values.empty()) opt.values({o.values.begin(), o.values.end()});
                 v.option(std::move(opt));
@@ -2722,7 +2754,7 @@ if (skill_doc(inv, "schema", p)) return;
 
     cl::App api_cmd("api");
     api_cmd.group(schema::group_of("api"));
-    api_cmd.description("an authenticated request to the platform's API: <endpoint> [-X METHOD] [-F k=v] [-f k=v] [-H 'K: v'] [--input FILE] [--paginate]")
+    api_cmd.description("an authenticated request to the platform's API: <endpoint> [-X METHOD] [-F k=v] [-f k=v] [-H 'K: v'] [--input FILE] [--paginate]; the endpoint is relative to the API base, or from the host's root when it starts with //")
         .arg(cl::Arg("endpoint").required())
         .option(cl::Option("method").short_name('X').takes_value().values({"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD"}).value_name("METHOD").help("GET (default) | POST | PUT | PATCH | DELETE | HEAD"))
         .option(cl::Option("field").short_name('F').takes_value().multiple(true).value_name("k=v").help("a typed parameter: true/false/null/number/JSON, @file, @-"))

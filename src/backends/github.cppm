@@ -202,6 +202,37 @@ constexpr FieldMap run_fields[] = {
     {"url", "/html_url", text},
     {"created_at", "/created_at", rfc3339},
 };
+// A job of a run and a commit's check run (measured 2026-12-03: Actions › List
+// jobs for a workflow run, Checks › List check runs for a commit reference):
+// the same status/conclusion pair as a run, the two timestamps, the page.
+constexpr FieldMap job_fields[] = {
+    {"id", "/id", id},
+    {"name", "/name", text},
+    {"status", "/status", text},
+    {"conclusion", "/conclusion", text},
+    {"started_at", "/started_at", rfc3339},
+    {"completed_at", "/completed_at", rfc3339},
+    {"url", "/html_url", text},
+};
+constexpr FieldMap check_fields[] = {
+    {"name", "/name", text},
+    {"status", "/status", text},
+    {"conclusion", "/conclusion", text},
+    {"url", "/details_url", text},
+    {"started_at", "/started_at", rfc3339},
+    {"completed_at", "/completed_at", rfc3339},
+};
+// A commit status (Repos › Get the combined status for a specific reference;
+// measured 2026-12-03: `{state, total_count, statuses}`, empty until a context
+// reports): the context names it; the state is the phase and the outcome both.
+constexpr FieldMap status_fields[] = {
+    {"name", "/context", text},
+    {"status", "/state", text},
+    {"conclusion", "/state", result_word},
+    {"url", "/target_url", text},
+    {"started_at", "", text},
+    {"completed_at", "/updated_at", rfc3339},
+};
 constexpr FieldMap artifact_fields[] = {
     {"name", "/name", text},
     {"size", "/size_in_bytes", number},
@@ -449,20 +480,41 @@ private:
             // cancel/retry/start dispatches are POST with an empty body; the
             // answers carry no content. run.logs is the raw stream (core reads
             // it: the authed hop never follows github's 302 to the signed url).
+            // The list filters by branch and head sha on both routes, and by
+            // workflow on the workflow's own (measured 2026-12-03: `branch` and
+            // `head_sha` narrow the list; the workflow is its id, name or file name).
             {.op = Op::run_list, .method = "GET", .path = "repos/{owner}/{repo}/actions/runs",
-             .query = "per_page={#limit}&page={#page}", .page = link_next, .items = "/workflow_runs",
-             .fields = rows::run_fields, .post = Post::run_state, .headers = rows::accept},
+             .query = "per_page={#limit}&page={#page}{?branch=branch}{?head_sha=sha}", .page = link_next, .items = "/workflow_runs",
+             .fields = rows::run_fields, .post = Post::run_state, .headers = rows::accept, .when = "!workflow"},
+            {.op = Op::run_list, .method = "GET", .path = "repos/{owner}/{repo}/actions/workflows/{workflow}/runs",
+             .query = "per_page={#limit}&page={#page}{?branch=branch}{?head_sha=sha}", .page = link_next, .items = "/workflow_runs",
+             .fields = rows::run_fields, .post = Post::run_state, .headers = rows::accept, .when = "workflow"},
             {.op = Op::run_get, .method = "GET", .path = "repos/{owner}/{repo}/actions/runs/{id}",
              .fields = rows::run_fields, .post = Post::run_state, .headers = rows::accept},
+            {.op = Op::run_jobs, .method = "GET", .path = "repos/{owner}/{repo}/actions/runs/{id}/jobs",
+             .query = "per_page={#limit}&page={#page}", .page = link_next, .items = "/jobs",
+             .fields = rows::job_fields, .post = Post::run_state, .headers = rows::accept},
             {.op = Op::run_cancel, .method = "POST", .path = "repos/{owner}/{repo}/actions/runs/{id}/cancel",
              .headers = rows::accept_json},
-            {.op = Op::run_retry, .method = "POST", .path = "repos/{owner}/{repo}/actions/runs/{id}/rerun",
-             .headers = rows::accept_json},
+            // The run again (Actions › Re-run a workflow run); with --failed, the
+            // jobs that failed and those that depend on them (Actions › Re-run failed jobs).
+            {.op = Op::run_retry, .method = "POST", .path = "repos/{owner}/{repo}/actions/runs/{id}/rerun", .headers = rows::accept_json,
+             .when = "!failed"},
+            {.op = Op::run_retry, .method = "POST", .path = "repos/{owner}/{repo}/actions/runs/{id}/rerun-failed-jobs",
+             .headers = rows::accept_json, .when = "failed"},
             {.op = Op::run_logs, .method = "GET", .path = "repos/{owner}/{repo}/actions/runs/{id}/logs",
              .headers = rows::accept},
             {.op = Op::run_artifacts, .method = "GET", .path = "repos/{owner}/{repo}/actions/runs/{id}/artifacts",
              .query = "per_page={#limit}&page={#page}", .page = link_next, .items = "/artifacts",
              .fields = rows::artifact_fields, .headers = rows::accept},
+            // A commit's checks (measured 2026-12-03): the latest check run of
+            // each suite on the commit reference, and the combined status's
+            // statuses — empty until a context reports one.
+            {.op = Op::commit_checks, .method = "GET", .path = "repos/{owner}/{repo}/commits/{ref}/check-runs",
+             .query = "per_page={#limit}&page={#page}&check_suite_latest=true", .page = link_next, .items = "/check_runs",
+             .fields = rows::check_fields, .post = Post::run_state, .headers = rows::accept},
+            {.op = Op::commit_statuses, .method = "GET", .path = "repos/{owner}/{repo}/commits/{ref}/status", .items = "/statuses",
+             .fields = rows::status_fields, .post = Post::run_state, .headers = rows::accept},
             {.op = Op::workflow_list, .method = "GET", .path = "repos/{owner}/{repo}/actions/workflows",
              .query = "per_page={#limit}&page={#page}", .page = link_next, .items = "/workflows",
              .fields = rows::workflow_fields, .headers = rows::accept},
@@ -487,6 +539,8 @@ private:
     static constexpr backend::SupportDecl unsupported_[] = {
         // GitHub has no endpoint to archive a repository through the API: it is a web action.
         {backend::Op::repo_archive, backend::Support::unsupported, "GitHub has no archive endpoint: a repository is archived from its web UI"},
+        // A job is not re-run alone: the run is (as a whole, or by its failed jobs).
+        {backend::Op::job_retry, backend::Support::unsupported, "GitHub re-runs a run as a whole or by its failed jobs; it publishes no single-job retry"},
     };
 
     std::vector<OpSpec> rows_; // per instance: the plan closures build urls from base_

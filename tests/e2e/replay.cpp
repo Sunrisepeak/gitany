@@ -1397,10 +1397,138 @@ fields = [{{ to = "id", from = "/id", conv = "id" }}, {{ to = "tag", from = "/ta
         expect(fatal(e2e::exited(gl_logs, 2))) << show(gl_logs);
         expect(mentions(gl_logs, "a pipeline has no log of its own"));
 
-        // planned until a credential probes the shape
-        auto planned = platform.gitcode({"run", "list", "-R", "o/r", "--json"}, dir);
-        expect(fatal(e2e::exited(planned, 2))) << show(planned);
-        expect(mentions(planned, "unverified until probed"));
+        // gitcode (measured with a credential, 2026-12-03): its actions API lives
+        // under /api/v8, and one capital word carries the phase and the outcome
+        auto gc = document(platform.gitcode({"run", "list", "-R", "o/r", "--json"}, dir));
+        expect(fatal(gc["ok"] == true)) << gc.dump();
+        expect(eq(gc["data"][0]["status"], "done"));
+        expect(eq(gc["data"][0]["conclusion"], "failure"));
+        expect(eq(gc["data"][1]["status"], "running"));
+        expect(eq(gc["data"][1]["conclusion"], "none"));
+    };
+
+    "a run's jobs, the list's filters, a retry of the jobs that did not pass, and a commit's checks: each platform's measured routes"_test = [&] {
+        if (platform.base.empty()) skip(platform.why_not());
+        const auto dir = platform.dir("runs");
+        const auto sent_after = [&](std::size_t before, std::string_view exact) {
+            const auto all = platform.requests();
+            for (std::size_t i = before; i < all.size(); ++i)
+                if (all[i]["path"] == exact) return true;
+            return false;
+        };
+
+        // github: the list narrows by branch and head sha, and by the workflow's own route
+        expect(eq(document(platform.github({"run", "list", "-R", "o/r", "--json"}, dir))["data"].size(), std::size_t{2}));
+        auto dev = document(platform.github({"run", "list", "--branch", "dev", "--sha", std::string(40, 'c'), "-R", "o/r", "--json"}, dir));
+        expect(fatal(dev["ok"] == true)) << dev.dump();
+        expect(eq(dev["data"].size(), std::size_t{1})) << dev.dump();
+        expect(eq(dev["data"][0]["id"], "4241"));
+        auto wf = document(platform.github({"run", "list", "--workflow", "ci.yml", "--branch", "main", "-R", "o/r", "--json"}, dir));
+        expect(eq(wf["data"].size(), std::size_t{1}));
+        expect(eq(wf["data"][0]["id"], "4242"));
+        expect(sent_after(0, "/api/v3/repos/o/r/actions/workflows/ci.yml/runs?per_page=30&page=1&branch=main")) << "the workflow's own route";
+        expect(sent_after(0, "/api/v3/repos/o/r/actions/runs?per_page=30&page=1&branch=dev&head_sha=" + std::string(40, 'c')));
+
+        // one run with its jobs, the jobs on their own, and the table a person reads
+        auto view = document(platform.github({"run", "view", "4242", "-R", "o/r", "--json"}, dir));
+        expect(fatal(view["ok"] == true)) << view.dump();
+        expect(eq(view["data"]["jobs"].size(), std::size_t{3}));
+        expect(eq(view["data"]["jobs"][0]["name"], "build"));
+        expect(eq(view["data"]["jobs"][0]["status"], "done"));
+        expect(eq(view["data"]["jobs"][0]["conclusion"], "failure"));
+        expect(eq(view["data"]["jobs"][0]["completed_at"], "2026-02-03T04:07:06Z"));
+        expect(eq(view["data"]["jobs"][2]["status"], "running"));
+        expect(eq(view["data"]["jobs"][2]["conclusion"], "none"));
+        expect(eq(document(platform.github({"run", "jobs", "4242", "-R", "o/r", "--json"}, dir))["data"].size(), std::size_t{3}));
+        auto human = platform.github({"run", "view", "4242", "-R", "o/r"}, dir);
+        expect(mentions(human, "build")) << human.out;
+        expect(mentions(human, "in_progress") == false) << "the table speaks gitany's words";
+
+        // github: the jobs that did not pass are one request — rehearsed, then sent
+        auto before  = platform.requests().size();
+        auto planned = document(platform.github({"run", "retry", "4242", "--failed", "-R", "o/r", "--dry-run", "--json"}, dir));
+        expect(fatal(planned["ok"] == true)) << planned.dump();
+        expect(eq(planned["data"].size(), std::size_t{1}));
+        expect(eq(planned["data"][0]["url"], platform.base + "/api/v3/repos/o/r/actions/runs/4242/rerun-failed-jobs"));
+        expect(eq(platform.requests().size(), before)) << "a rehearsal sends nothing";
+        auto failed = document(platform.github({"run", "retry", "4242", "--failed", "-R", "o/r", "--json"}, dir));
+        expect(fatal(failed["ok"] == true)) << failed.dump();
+        expect(eq(failed["data"]["action"], "retry"));
+        expect(eq(failed["data"]["jobs"], 1)) << "build did not pass; test did; lint still runs";
+        expect(sent_after(before, "/api/v3/repos/o/r/actions/runs/4242/rerun-failed-jobs"));
+        expect(sent_after(before, "/api/v3/repos/o/r/actions/runs/4242/rerun") == false) << "the whole run is not retried";
+
+        // github: a commit's checks — the check runs, then the statuses
+        before            = platform.requests().size();
+        auto checks       = platform.github({"commit", "checks", std::string(40, 'b'), "-R", "o/r", "--json"}, dir);
+        const auto checks_j = document(checks);
+        expect(fatal(checks_j["ok"] == true)) << checks_j.dump();
+        expect(eq(checks_j["data"].size(), std::size_t{3}));
+        expect(eq(checks_j["data"][0]["name"], "mcpp"));
+        expect(eq(checks_j["data"][0]["conclusion"], "success"));
+        expect(eq(checks_j["data"][1]["conclusion"], "skipped"));
+        expect(eq(checks_j["data"][2]["name"], "ci/legacy")) << "a status is named by its context";
+        expect(eq(checks_j["data"][2]["status"], "done"));
+        expect(eq(checks_j["data"][2]["conclusion"], "failure"));
+        expect(eq(checks_j["data"][2]["url"], platform.base + "/legacy/1"));
+        expect(sent_after(before, "/api/v3/repos/o/r/commits/" + std::string(40, 'b') + "/check-runs?per_page=30&page=1&check_suite_latest=true"));
+        expect(sent_after(before, "/api/v3/repos/o/r/commits/" + std::string(40, 'b') + "/status"));
+
+        // gitlab: `ref` and `sha` narrow the pipelines; a workflow is not an entity there
+        expect(eq(document(platform.gitlab({"run", "list", "--branch", "main", "--sha", "beef", "-R", "o/r", "--json"}, dir))["data"].size(), std::size_t{1}));
+        expect(eq(document(platform.gitlab({"run", "list", "--branch", "dev", "-R", "o/r", "--json"}, dir))["data"].size(), std::size_t{0}));
+        auto no_wf = platform.gitlab({"run", "list", "--workflow", "ci", "-R", "o/r", "--json"}, dir);
+        expect(fatal(e2e::exited(no_wf, 2))) << show(no_wf);
+        expect(mentions(no_wf, "gitlab carries no --workflow for run.list"));
+        auto gl_view = document(platform.gitlab({"run", "view", "9", "-R", "o/r", "--json"}, dir));
+        expect(fatal(gl_view["ok"] == true)) << gl_view.dump();
+        expect(eq(gl_view["data"]["jobs"].size(), std::size_t{4}));
+        expect(eq(gl_view["data"]["jobs"][0]["conclusion"], "failure"));
+        expect(eq(gl_view["data"]["jobs"][3]["conclusion"], "skipped"));
+        expect(eq(gl_view["data"]["jobs"][3]["status"], "done"));
+        // gitlab: the jobs that did not pass go one by one; a skipped, a running and a passed job are left alone
+        before         = platform.requests().size();
+        auto gl_plan   = document(platform.gitlab({"run", "retry", "9", "--failed", "-R", "o/r", "--dry-run", "--json"}, dir));
+        expect(eq(gl_plan["data"].size(), std::size_t{2})) << gl_plan.dump();
+        expect(eq(gl_plan["data"][1]["url"], platform.base + "/api/v4/projects/o%2Fr/jobs/%3Cthe%20id%20of%20each%20job%20that%20did%20not%20pass%3E/retry"));
+        expect(eq(platform.requests().size(), before));
+        auto gl_failed = document(platform.gitlab({"run", "retry", "9", "--failed", "-R", "o/r", "--json"}, dir));
+        expect(fatal(gl_failed["ok"] == true)) << gl_failed.dump();
+        expect(eq(gl_failed["data"]["jobs"], 1));
+        expect(sent_after(before, "/api/v4/projects/o%2Fr/pipelines/9/jobs?per_page=100&page=1"));
+        expect(sent_after(before, "/api/v4/projects/o%2Fr/jobs/21/retry"));
+        expect(sent_after(before, "/api/v4/projects/o%2Fr/jobs/22/retry") == false);
+        expect(sent_after(before, "/api/v4/projects/o%2Fr/jobs/23/retry") == false);
+        expect(sent_after(before, "/api/v4/projects/o%2Fr/jobs/24/retry") == false);
+        expect(sent_after(before, "/api/v4/projects/o%2Fr/pipelines/9/retry") == false) << "the whole pipeline is not retried";
+
+        // gitcode: the v8 routes; `workflow_name` and `branch` narrow the list, and head_sha is no filter there
+        expect(eq(document(platform.gitcode({"run", "list", "-R", "o/r", "--json"}, dir))["data"].size(), std::size_t{2}));
+        expect(eq(document(platform.gitcode({"run", "list", "--branch", "main", "--workflow", "CI", "-R", "o/r", "--json"}, dir))["data"].size(), std::size_t{2}));
+        expect(eq(document(platform.gitcode({"run", "list", "--branch", "dev", "-R", "o/r", "--json"}, dir))["data"].size(), std::size_t{0}));
+        auto gc_sha = platform.gitcode({"run", "list", "--sha", "abc", "-R", "o/r", "--json"}, dir);
+        expect(fatal(e2e::exited(gc_sha, 2))) << show(gc_sha);
+        expect(mentions(gc_sha, "gitcode carries no --sha for run.list"));
+        auto gc_view = document(platform.gitcode({"run", "view", "run1", "-R", "o/r", "--json"}, dir));
+        expect(fatal(gc_view["ok"] == true)) << gc_view.dump();
+        expect(eq(gc_view["data"]["jobs"].size(), std::size_t{2}));
+        expect(eq(gc_view["data"]["jobs"][0]["conclusion"], "failure"));
+        expect(eq(gc_view["data"]["jobs"][0]["started_at"], "2026-02-03T12:57:36Z"));
+        expect(eq(gc_view["data"]["jobs"][1]["conclusion"], "success"));
+        expect(eq(gc_view["data"]["jobs"][1]["status"], "done"));
+        before         = platform.requests().size();
+        auto gc_failed = platform.gitcode({"run", "retry", "run1", "--failed", "-R", "o/r", "--json"}, dir);
+        expect(fatal(e2e::succeeded(gc_failed))) << show(gc_failed);
+        expect(eq(document(gc_failed)["data"]["jobs"], 1));
+        expect(sent_after(before, "/api/v8/repos/o/r/actions/runs/run1/retry"));
+        expect(sent_after(before, "/api/v8/repos/o/r/actions/runs/run1/rerun") == false);
+        for (std::size_t i = before; i < platform.requests().size(); ++i)
+            if (platform.requests()[i]["path"] == "/api/v8/repos/o/r/actions/runs/run1/retry")
+                expect(eq(platform.requests()[i]["json"]["job_run_ids"], nlohmann::json::array({"job1"})));
+        // gitcode publishes no commit-check route (probed: 404 Route Not Found)
+        auto gc_checks = platform.gitcode({"commit", "checks", "abc", "-R", "o/r", "--json"}, dir);
+        expect(fatal(e2e::exited(gc_checks, 2))) << show(gc_checks);
+        expect(mentions(gc_checks, "publishes no check-run route"));
     };
 
     "every verb with an op rehearses without a request, and every option it declares either changes the plan or is refused by name (table-driven over the catalog)"_test = [&] {
@@ -1517,11 +1645,14 @@ fields = [{{ to = "id", from = "/id", conv = "id" }}, {{ to = "tag", from = "/ta
                         const auto oname = o["name"].get<std::string>();
                         if (oname == "help" || control.contains(oname) || std::ranges::find(required, oname) != required.end()) continue;
                         // a page-param list reads the platform's maximum page and trims locally (design §4.2):
-                        // --limit changes the answer, never the request
+                        // --limit changes the answer, never the request; and a list the platform pages by
+                        // nothing (gitee's labels: the operation states no page parameters) is read whole
+                        // and trimmed locally too — --limit and --page never reach that request
                         if (!write && oname == "limit" && bare_path.find("per_page=100") != std::string::npos) continue;
+                        if (!write && (oname == "limit" || oname == "page") && bare_path.find("per_page=") == std::string::npos) continue;
                         checked.push_back(std::format("{}:{}@{}", name, oname, id));
                         const auto start    = platform.requests().size();
-                        const auto with     = run({"--" + oname, sample(oname)});
+                        const auto with     = o.contains("takes_value") ? run({"--" + oname, sample(oname)}) : run({"--" + oname});
                         const auto with_doc = document(with);
                         const auto with_kind = kind(with_doc);
                         if (write) {
