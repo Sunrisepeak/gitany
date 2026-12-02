@@ -1052,6 +1052,11 @@ struct Discussion {
 struct Request;
 // A header every request of the row carries: the platform's Accept and API
 // version, the Content-Type a JSON body needs. The credential is never here.
+//
+// A row's designators name the members in declaration order. GCC 16 refuses
+// any other order; clang 23 only warns (`-Wreorder-init-list`), so a row the
+// local build takes can fail the gcc legs of CI: the write verbs' first run did,
+// on seven rows that put `.headers` after `.when` or `.body_fields`.
 struct OpSpec {
     Op                        op;
     std::string_view          method;

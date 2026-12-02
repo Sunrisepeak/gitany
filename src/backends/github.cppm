@@ -337,9 +337,9 @@ private:
             // Pull requests › Merge a pull request: with no --method the request
             // carries no body and the repository's own allowed method is used.
             {.op = Op::pr_merge, .method = "PUT", .path = "repos/{owner}/{repo}/pulls/{number}/merge",
-             .when = "!method", .headers = rows::accept_json},
+             .headers = rows::accept_json, .when = "!method"},
             {.op = Op::pr_merge, .method = "PUT", .path = "repos/{owner}/{repo}/pulls/{number}/merge",
-             .when = "method", .body_fields = rows::merge_fields, .headers = rows::accept_json},
+             .headers = rows::accept_json, .when = "method", .body_fields = rows::merge_fields},
             // Pull requests › Update a pull request, with state closed.
             {.op = Op::pr_close, .method = "PATCH", .path = "repos/{owner}/{repo}/pulls/{number}",
              .body = R"({{"state":"closed"}})", .fields = rows::discussion_fields, .post = Post::pr_state,
@@ -355,8 +355,8 @@ private:
              .fields = rows::discussion_fields, .post = Post::pr_state, .headers = rows::accept},
             // Issues › Create an issue: the labels it starts with are the same request.
             {.op = Op::issue_create, .method = "POST", .path = "repos/{owner}/{repo}/issues",
-             .body_fields = rows::issue_create_fields, .body_arrays = rows::labels_array, .fields = rows::discussion_fields,
-             .post = Post::pr_state, .headers = rows::accept_json},
+             .fields = rows::discussion_fields, .post = Post::pr_state, .headers = rows::accept_json,
+             .body_fields = rows::issue_create_fields, .body_arrays = rows::labels_array},
             // Issues › Update an issue, with state closed.
             {.op = Op::issue_close, .method = "PATCH", .path = "repos/{owner}/{repo}/issues/{number}",
              .body = R"({{"state":"closed"}})", .fields = rows::discussion_fields, .post = Post::pr_state,
@@ -467,7 +467,7 @@ private:
              .query = "per_page={#limit}&page={#page}", .page = link_next, .items = "/workflows",
              .fields = rows::workflow_fields, .headers = rows::accept},
             {.op = Op::workflow_start, .method = "POST", .path = "repos/{owner}/{repo}/actions/workflows/{id}/dispatches",
-             .body_fields = rows::dispatch_fields, .body_pairs = rows::dispatch_inputs, .headers = rows::accept_json},
+             .headers = rows::accept_json, .body_fields = rows::dispatch_fields, .body_pairs = rows::dispatch_inputs},
         };
     }
 

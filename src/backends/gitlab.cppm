@@ -328,9 +328,9 @@ private:
             // Merge requests › Accept merge request: with --method squash the
             // request says so; with merge or nothing, it carries no body.
             {.op = Op::pr_merge, .method = "PUT", .path = "projects/{project}/merge_requests/{number}/merge",
-             .when = "method=squash", .body_fields = rows::squash_fields, .headers = rows::json_headers},
+             .headers = rows::json_headers, .when = "method=squash", .body_fields = rows::squash_fields},
             {.op = Op::pr_merge, .method = "PUT", .path = "projects/{project}/merge_requests/{number}/merge",
-             .when = "!method=squash", .headers = rows::json_headers},
+             .headers = rows::json_headers, .when = "!method=squash"},
             // Merge requests › Update merge request, with state_event close.
             {.op = Op::pr_close, .method = "PUT", .path = "projects/{project}/merge_requests/{number}",
              .body = R"({{"state_event":"close"}})", .fields = rows::discussion_fields, .post = Post::pr_state,
@@ -342,7 +342,7 @@ private:
             {.op = Op::issue_get, .method = "GET", .path = "projects/{project}/issues/{number}",
              .fields = rows::discussion_fields},
             {.op = Op::issue_create, .method = "POST", .path = "projects/{project}/issues",
-             .body_fields = rows::issue_create_fields, .fields = rows::discussion_fields, .headers = rows::json_headers},
+             .fields = rows::discussion_fields, .headers = rows::json_headers, .body_fields = rows::issue_create_fields},
             // Issues › Update issue, with state_event close.
             {.op = Op::issue_close, .method = "PUT", .path = "projects/{project}/issues/{number}",
              .body = R"({{"state_event":"close"}})", .fields = rows::discussion_fields, .headers = rows::json_headers},
