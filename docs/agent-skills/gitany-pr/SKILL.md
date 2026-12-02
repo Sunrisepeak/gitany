@@ -1,0 +1,57 @@
+---
+name: gitany-pr
+description: Open, read, discuss, label, merge, close and reopen pull requests (GitLab: merge requests). Use when a change is proposed, reviewed or merged on any platform; a branch is its head.
+license: Apache-2.0
+---
+
+# pr — pull requests (GitLab: merge requests)
+
+The noun is gitany's; GitLab's merge requests answer to it. A pull request needs a head and a
+base — both branches of the same repository — and a title. Git pushes the branch; gitany opens
+the request.
+
+## Start here
+
+```console
+$ gitany pr create --head feature/x --base main --title "x" --body "what changed" -R github.com/acme/my-tool --dry-run
+```
+
+| When you need | Add | Default |
+|---|---|---|
+| the text from a file (or stdin with `-`) | `--body-file notes.md` | `--body <text>`, or none |
+| closed or merged requests too | `--state open\|closed\|all` | `open` |
+| fewer requests, or a later page | `--limit N`, `--page N`, `--max-pages N` | every page, bounded |
+| one account for the request | `--account <name>` | the scope's default |
+
+## Heuristics
+
+- The head must be on the platform: `git push` first; [branch list](../gitany-branch/SKILL.md)
+  says whether it is.
+- `pr edit` takes `--title`, `--body`, `--body-file` — at least one; `pr comment` takes
+  `--body` or `--body-file`. Keep long prose out of argv: `--body-file -` reads stdin.
+- `pr labels N --labels a,b` adds labels; the labels themselves are [label](../gitany-label/SKILL.md)'s.
+- `pr merge` and `pr close` are destructive: `--yes` off a terminal. `pr reopen` is a write
+  that rehearses with `--dry-run`.
+- `pr comments N` reads the discussion; `pr get N` the request itself.
+
+## Scenarios
+
+| To | In order | See |
+|---|---|---|
+| propose a change | `issue create` → `branch create` → commits and `git push` → `pr create` → `pr labels` → `pr merge` | [issue](../gitany-issue/SKILL.md), [branch](../gitany-branch/SKILL.md) |
+| review a change | `commit compare --base main --head feature/x` → `pr get` → `pr comment` | [commit](../gitany-commit/SKILL.md) |
+| watch it land | `pr get N` → `run list` (the CI it triggered) | [run](../gitany-run/SKILL.md) |
+| contribute to gitany itself | the same, on the gitany repository | [contributing](../../../.agents/skills/gitany-contributing/SKILL.md) |
+
+## Reference
+
+- Shapes: `pr list` answers `pr[]`, `pr get` one `pr`, `pr comments` `comment[]`, the writes
+  `action` — `gitany schema pr.create`.
+- Exit codes: 2 usage (or `unsupported`: some platforms close no pull request through the API),
+  5 the platform refused, 7 not found, 8 a conflict.
+- Flags: `gitany pr <verb> --help`; the tree: `gitany schema pr`.
+
+## See also
+
+[issue](../gitany-issue/SKILL.md) — the same discussion verbs; [label](../gitany-label/SKILL.md) —
+what `pr labels` applies; [run](../gitany-run/SKILL.md) — the CI a request triggers.

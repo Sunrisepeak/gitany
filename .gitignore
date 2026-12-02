@@ -1,0 +1,8 @@
+target/
+.mcpp/
+compile_commands.json
+.tmp-*
+.tmp/
+.xlings/
+
+__pycache__/

@@ -1,0 +1,600 @@
+# gitany 架构设计
+
+gitany 的唯一设计文档。使用侧的契约见 [docs/contract.md](../../docs/contract.md),平台文件的语法见
+[docs/platforms.md](../../docs/platforms.md),仓库规则见 [AGENTS.md](../../AGENTS.md)。设计随实现在同一个
+pull request 中更新;两者不一致时以本文为准。
+
+## 1. 概述
+
+### 1.1 定位
+
+静态的 CLI,用同一组命令管理 GitHub、GitLab、Gitee、GitCode 以及任何由 TOML 文件描述的 git 平台上的 release 与
+资产、issue、PR、commit、ref 与 CI 运行;面向脚本、CI 与 agent。
+
+### 1.2 目标与非目标
+
+| 目标 | 内容 |
+|---|---|
+| 语义一致 | 同一命令、同一输出结构、同一退出码;平台差异只是"支持 / 不支持"与平台事实 |
+| 一个输出契约 | 一次调用一个文档;形状可查(`gitany schema`)、带版本(`gitany.v1`) |
+| 平台即数据 | 新平台是一个 TOML 文件,运行时加载;内置平台由同一套 DSL 表达 |
+| 账号并存 | 账号按 (platform, host) 作用域划分;凭据结构上不越界 |
+| 并行 | 按账号限流、冷却、工作窃取、故障隔离;结果顺序与串行一致 |
+| agent 语义 | 非 TTY 永不阻塞;写动词可 `--dry-run`;破坏性动词必须 `--yes`;每个错误带 remedy |
+
+非目标:通用的 git 操作,读 `.git/config` 只为推断目标;交互式 TUI 与浏览器、OAuth 的登录;插件与扩展执行,
+alias 只展开为 gitany 的参数;GraphQL 透传、响应缓存、模板语言;遥测与更新的检查;读取其它工具的凭据文件。
+
+### 1.3 设计原则
+
+1. **机制在引擎,平台事实在数据。** `gitany.core` 对平台一无所知;一个平台能做什么、怎么做、不做什么,全部是
+   `Backend` 给出的数据。
+2. **Doing less is never silent。** 任何降级都产出带影响的 degradation 记录。
+3. **一份文档。** stdout 恰好一个结果文档(`json`)或一串记录(`ndjson`);诊断、降级与隔离告警只在 stderr。
+4. **schema 即数据。** 输出字段表同时驱动投影、schema 导出、人类列与测试;命令目录同时驱动命令注册、`--help`
+   与 `gitany schema`。
+5. **凭据不越界。** token 结构上只能到达所属账号的 (platform, host);请求体不含 token 值。
+6. **不确定即说明。** 非幂等请求传输失败记为 `uncertain`,不盲重试,给出核对命令。
+7. **未实测不写事实。** 平台形状以探针或已发出的请求为准;未核实的动词以事实拒绝,不近似。
+
+### 1.4 术语
+
+| 术语 | 含义 |
+|---|---|
+| platform | 代码托管服务;用户可见的措辞一律用这个词 |
+| `Backend` | 实现一个平台的适配器,模块 `gitany.backend` |
+| 平台文件 | 用 TOML 描述一个平台的文件;运行时加载,不执行代码 |
+| 行(`OpSpec`) | 一个平台对一个动词(`gitany <noun> <verb>`)的声明:方法、路径、查询、体、字段映射 |
+| Flow | 带过程逻辑的编排动词(轮询、池调度),在 core 中单独设计 |
+| 作用域 | 一个 (platform, host);账号、默认账号与池成员以它划分 |
+
+## 2. 总体架构
+
+### 2.1 分层
+
+```mermaid
+flowchart LR
+    U["用户 / agent"] --> CLI["gitany.cli<br/>命令树 · 优先级合成 · 信封出口"]
+    S["gitany.schema<br/>命令目录"] --> CLI
+    CLI --> C["gitany.core<br/>只跑行"]
+    P["gitany.pool<br/>Job / Slot · 限流 · 冷却"] --> C
+    C --> B["gitany.backend<br/>行 · 支持声明 · 平台事实"]
+    F["gitany.platform<br/>平台文件"] --> B
+    B --> N["gitany.net<br/>唯一的凭据出口"]
+    C --> O["gitany.output<br/>信封 · 投影"] --> Z["gitany.sanitize<br/>fail-closed"]
+    A["gitany.auth · config · vault · history"] --> CLI
+```
+
+向下,`Backend` 是唯一的抽象层:内置分区与平台文件实现同一个接口。向上,语义跨平台一致:同一动词、同一信封、
+同一退出码、同一组字段名。
+
+### 2.2 请求管线
+
+每个动词走同一条管线,平台差异只在数据里:
+
+`need` 支持与能力的检查(§4.3)→ `plan` 渲染行,纯函数,不含凭据 → `guard` URL 无凭据、host 在允许列表内(§8.2)
+→ `send` 注入 header、重定向策略、幂等重试(§7.4)→ `parse` 按 `fields` 与 `Conv` 折成归一化的对象,JSON 解析,
+不扫子串 → `paginate`(§4.2)→ `output` 字段表的投影、净化、信封(§5)。
+
+### 2.3 模块布局
+
+一个文件一个模块单元,扁平的 `src/`,全部 `.cppm`。
+
+| 单元 | 职责 |
+|---|---|
+| `main.cpp` | 只有 `main()` |
+| `cli` | 由目录生成的命令树(mcpplibs `cmdline`);全局选项与优先级合成;结果成为文字的唯一出口 |
+| `schema` | 命令目录:名词、动词、选项、输出形状、是否破坏性、是否幂等 |
+| `target` | `-R` 的各种形式、host → platform、cwd 推断、`repo set-default` 的 git 配置键 |
+| `core` | 唯一的管线(§2.2);没有自己的动词 |
+| `pool` | 单账号流程之上的执行器:Job、Slot、令牌桶、冷却(§7) |
+| `backend` | `Backend` 概念、能力表、注册表 |
+| `backends/model` | 分区与主接口共享的词汇:`OpSpec`、`FieldMap`、`Conv`、请求与应答、错误 |
+| `backends/<platform>` | 内置平台的分区:数据行与平台事实 |
+| `platform` | 平台文件的语法、校验与加载 |
+| `net` | 唯一的凭据出口:传输、URL 守卫、状态分类、重试 |
+| `output` | 信封、字段表、投影、NDJSON、人类列 |
+| `sanitize` | 出口净化,fail-closed |
+| `query` | `--jq` 子集 |
+| `auth` | 作用域内的账号选择、token 解析、`allowed_hosts`、auth 的生命周期 |
+| `config` | `config.toml`:键的 schema 表、原子保存 |
+| `vault` | token 记录的混淆:编码、解码、安装的密钥 |
+| `history` | 操作历史 |
+| `agent-skills` | 内置 skill 的查找 |
+| `sha256` | 资产校验的摘要 |
+
+- 新增单元先说明它为何不能并入现有单元。`backends/model` 独立:分区必须看见主接口、主接口又重导出分区,分区直接
+  导入主接口会使模块图成环。`query` 独立:一门语言需要自己的解析器与测试。`pool` 独立:执行器有自己的时钟与传输缝。
+- 单元私有的实现放 `module :private;` 片段。
+- 不属于 `.cppm` 的两处:`src/main.cpp`(mcpp 的测试程序会链接包内目标对象,模块化的 `main` 与 mtest 的入口重复)与
+  `src/agent-skills.cppm` 在全局模块片段 `#include` 生成的 `sheets.h`,模块单元中唯一的一处 `#include`。
+- `src/` 与 `tests/` 里没有平台宏,也没有系统头:平台判断用 `mcpplibs.os` 的编译期常量配 `if constexpr`,OS 操作走
+  它的调用,运行时才知道的事实在运行时询问。
+
+## 3. 命令面
+
+### 3.1 命令目录
+
+`gitany <noun> <verb> [args] [flags]`。目录(`schema.cppm`)是唯一的事实源。
+
+| 名词 | 动词 |
+|---|---|
+| `repo` | list · create · get · update · delete · archive;`repo set-default <target>` |
+| `tag` · `branch` | list · create(`--ref`)· delete |
+| `commit` | get · list · compare(`--base` · `--head`) |
+| `release` | list · create · get · edit · delete |
+| `asset` | upload · verify · list · download · delete |
+| `pr` | list · get · create · edit · comment · comments · labels · merge · close · reopen |
+| `issue` | list · get · create · edit · comment · comments · close · reopen |
+| `label` · `milestone` | list;`label` 另有 create · delete |
+| `run` | list · view · cancel · retry · logs · artifacts |
+| `workflow` | list · start |
+| `search` | repo · issue · pr · code |
+| `mirror` | `--plan <file>`(Flow,§7.6) |
+| `api` | 透传(§3.4) |
+| `auth` · `config` · `platforms` · `schema` · `history` · `alias` · `completion` · `version` | 工具命令 |
+
+**三层模型。** 类型化名词:目录的 `noun.verb` 加每个平台一行与支持声明。编排动词(Flow):core 中的过程逻辑,单独
+设计,如 `mirror`、`run watch`(§7.7)。长尾透传:`gitany api`,同一凭据与净化边界,承接单平台的特性(讨论、CI 变量、
+组织与成员)。多步不等于 Flow:没有过程逻辑的多步动词是 `steps` 行(§4.4)。
+
+**动词语义,跨平台不变。**
+
+| 动词 | 语义 | `--dry-run` | 非 TTY 需 `--yes` |
+|---|---|---|---|
+| list | 只读;`--limit` · `--page` · `--max-pages` · `--state` · `--sort` | — | — |
+| get | 只读;404 → 退出码 7 | — | — |
+| create | `ensure`(repo、release、tag、branch):已存在则不修改,`action: found`,退出 0;`--on-exists fail` 收紧为 8。`always`:pr、issue、comment | 是 | — |
+| update · edit | 只写显式给出的字段;`create` 永不修改已存在的对象 | 是 | — |
+| delete · merge · close · reopen | 先取后删;状态迁移 | 是 | 是 |
+| upload · verify · download | 上传先问再传;verify 计算摘要并比对 | upload 是 | — |
+
+一个被声明的选项,要么改变请求,要么命令按名拒绝它;守卫是遍历目录的表驱动单测。
+
+**归一规则。** 名词由 gitany 定中立名,帮助文本写明各平台的原语。状态词表双向归一:写方向用 `vars` 与
+`state_map`,读方向用归一器。形状归一:`fields` 与 `conv` 把各平台的字段折到同一文档结构。平台差异锁进行内。
+
+**名词晋升判据。** 一个领域进入类型化名词层,须同时满足:形状能跨平台归一;有脚本或 agent 消费它的结构化输出;
+至少两个内置平台有真实的 API;动词能落在 `noun.verb` 与声明式行上。否则留在 `api`。
+
+**CI 执行与搜索的输出。** `run = { id, workflow, status, conclusion, branch, sha, url, created_at, duration_s }`,
+`status ∈ queued | running | done`,`conclusion ∈ success | failure | cancelled | skipped | none`;
+`artifact = { name, size, url }`;搜索的命中是 `{ kind, id, title, repo, path, url, updated_at }`,`search` 跨仓库,
+`-R` 不约束它。`run logs` 是原始的字节流,到 stdout 或 `--output`,不走信封。
+
+### 3.2 全局选项与优先级
+
+优先级:flag > 环境变量 > 配置文件 > 平台默认;每个默认值都有显式的覆盖方式。全局的选项:`-R` · `--repo`(可重复)、
+`--platform`、`--account`、`--pool`、`--parallel`(默认 4)、`--output-format human|json|ndjson|raw`(`--json` 是
+`json` 的别名)、`--fields`、`--jq`、`--compact`、`--limit` · `--page` · `--max-pages`、`--dry-run`、`--yes`、
+`-v` · `-q` · `--log-format`、`--time-format`、`--no-color`、`--platform-file`、`--allow-query-auth`、
+`--debug-tokens`、`--ci`。
+
+### 3.3 目标解析
+
+仓库级的动词都接受 `-R/--repo <target>`,位置参数只放资源自身的标识。每种形式都解析成 `{host, owner, repo}`:
+
+| 形式 | 例 | host | owner |
+|---|---|---|---|
+| `owner/repo` | `openxlings/xim-pkgindex` | `--platform` 指定的平台;未指定且已配置的账号只属于一个平台时取该平台;否则用法错误 | `openxlings` |
+| `host/owner/repo` | `gitlab.corp.example/g/s/r` | `gitlab.corp.example` | `g/s` |
+| HTTPS URL | `https://gitcode.com/o/r`,可带 `.git` | URL 的 host | `o` |
+| SSH URL | `git@host:o/r.git`、`ssh://git@host/o/r.git` | URL 的 host | `o` |
+
+- owner 是最后一个 `/` 之前的全部:GitLab 的 group 与 subgroup、Gitee 的多段空间。
+- 解析顺序:`-R` > `GITANY_REPO` > 本 clone 的缺省(`repo set-default` 写的 git 配置键 `gitany.default-repo`)>
+  cwd 的 git remote > 用法错误。cwd 推断读 `.git/config`,跟随 `gitdir:` 的间接;remote 的顺序是 `upstream`、
+  `origin`、第一个 host 能映射到平台的;不执行 `git`,`insteadOf` 不展开。
+- host → platform:`--platform` > 配置的 `[host.<host>] platform` > 某账号的 host > 注册表的 web host > 用法错误。
+- 拒绝:URL 带 userinfo(`https://user:pass@host/…`)、非 http、https、git@ 的形式、空的 owner 或 repo。均为用法错误,
+  不发请求。
+
+### 3.4 `api` 透传
+
+- `gitany api <endpoint> [-X METHOD] [-F k=v] [-f k=v] [-H 'K: v'] [--input FILE|-] [--paginate] [--include] [--silent]`。
+  endpoint 是平台 API 的路径;绝对 URL 只允许账号 `allowed_hosts` 内的 host。方法默认 GET;给了 `-F` 或 `-f` 而未给
+  `-X` 时为 POST。
+- 占位符 `{owner}`、`{repo}`、`{branch}`、`{user}`、`{id}`、`{fullpath}` 来自目标与账号;每个占位符是一段,按段百分号
+  编码。
+- `-F` 按类型解析(`true`、数字、`[…]`、`{…}`、`@path`、`@-`;其余为字符串),`-f` 是原样的字符串;GET 与 DELETE 的
+  字段进 query,其它方法进 JSON 体。
+- 安全的边界与资源的动词完全相同(§8)。
+
+### 3.5 别名与补全
+
+alias 只展开为 gitany 的参数,不经过 shell。补全由命令树生成。
+
+## 4. 平台抽象
+
+### 4.1 `Backend` 概念与注册
+
+一个平台向 gitany 提供的全部是数据:身份 `id`;事实(`BackendDesc`:API 的 base 与路径、`auth_header` 的形式、
+`hosts` 与 `upload_hosts`、分页的头名、限流的头名、web host、能力位);行(`ops()`,每个动词一行或多行);支持声明
+(§4.3)。注册表是数据的表,每个内置平台一行。内置平台是模块分区 `gitany.backend:<platform>`,用户平台是平台文件
+(§4.5);两者实现同一个接口。
+
+### 4.2 操作即数据:`OpSpec` 行
+
+| 成员 | 内容 |
+|---|---|
+| `op` · `method` · `path` | 动词;HTTP 方法;路径模板,每个占位符是一个路径段 |
+| `query` | 查询模板 |
+| `items` | 一页的数组在应答里的位置;空表示整个应答就是它 |
+| `page` | 分页风格:`none`、`link_next`、`next_header`、`page_param` |
+| `fields` | `FieldMap{to, from, conv}`:平台对象 → 归一化对象;`from` 是 JSON 指针 |
+| `body` | 体的模板:`{name}` 是 JSON 字符串,`{#name}` 是裸值,`{{ }}` 是字面的括号 |
+| `vars` · `when` | 派生的变量;行级的条件(`"owner"`、`"!owner"`),同一动词可有多行 |
+| `body_fields` · `body_arrays` · `state_map` | 只写给出了的字段;逗号拆成数组;写方向的状态词表 |
+| `stamp` · `needs_repo` | 把一个值盖进每个命中;动词是否跨仓库 |
+| `steps` | 多步动词(§4.4) |
+
+- 未给出的选项不出现在请求体里,用平台的默认,不写死任何值。
+- 逃生口:行写不出的形状才用函数,并注释说明为何一行写不出。
+- 分页:头名是平台级的事实,core 不含任何平台的头名。平台给头的读头;否则短页即末页。`--limit` 默认 30,`0` 为
+  全部,受 `--max-pages`(默认 100)约束;`meta.pagination = {limit, page, count, has_more}`。
+- `Conv`:`text`、`number`、`size`、`id`(统一为字符串)、`boolean`、`first_line`、`state`(统一为
+  `open | closed | merged | other`)、`login`、`rfc3339`(统一为 UTC)、`web_repo`。平台没有的字段输出 `null`,不省略。
+
+### 4.3 支持模型
+
+支持的状态是数据,不是"碰巧没有行"。操作分两组:`core`(仓库、release、资产的基本动词)是一个平台的最低要求,
+其余是 `optional`,逐个声明。
+
+| 状态 | 含义 | 执行时 | 退出码 |
+|---|---|---|---|
+| supported | 有行 | 正常 | — |
+| unsupported | 平台明确没有 | 拒绝,`kind: "unsupported"`,带平台的理由与 remedy | 2 |
+| planned | 平台公告将支持 | 拒绝,`kind: "unsupported"`,`planned: true` | 2 |
+| 未声明 | 既无行也无声明 | 拒绝,remedy 指向 `gitany platforms show <id>`;内置平台视为缺陷,单测断言 | 2 |
+
+拒绝发生在任何请求发出之前,`--dry-run` 也一样;消息说"是谁、为什么、下一步"。支持从不静默地落到另一个平台。
+
+### 4.4 多步动词
+
+一个动词可以是若干步,每步一张行,后一步引用前一步的应答:`{$.step./pointer}` 取值,`url_from` 取整条 URL,
+`headers_from` 取头表,`body = "@file"` 读本地文件,`authed = false` 的步不带凭据,`uploaded_url_pointer` 指向资产
+最终的 URL。
+
+- 四个内置平台的资产上传都是 `steps`:GitHub 取 `upload_url` 后向 `uploads.github.com` 带凭据 PUT;GitLab 以
+  multipart 上传到 `uploads` 后建 asset link;Gitee 是 `attach_files` 的 multipart;GitCode 取预签名的 URL 后不带凭据 PUT。
+- `delete` 一律先取后删,不存在的对象被报告。`tag` 与 `branch` 的 `create` 先把 `--ref` 解析成 commit id。
+- `asset verify` 是 core 的逻辑:计算摘要、比对;平台只声明是否报远端的哈希与哈希的位置。
+
+### 4.5 平台文件
+
+用户平台是一个 TOML 文件,与内置的分区同一套 DSL、同一个接口;语法见 [docs/platforms.md](../../docs/platforms.md)。
+
+- **校验**(`gitany platforms validate <file>`,无网络,退出 0 或 2):`schema`、`id`、`auth_header` 的形式;`hosts` 非空
+  且无通配;每个操作是目录里的动词,要么有行、要么有声明;模板的变量闭合;指针、枚举、`when` 与 `steps` 的每条规则。
+- **加载的顺序**:内置的注册表 → `<GITANY_HOME>/platforms/*.toml` → `--platform-file PATH`。同 id 的用户文件不能
+  覆盖内置的平台;装不下的文件在 `gitany platforms` 的 `refused` 里逐个说明。
+- **命令**:`gitany platforms`、`platforms show <id>`、`platforms validate <file>`、`platforms add <file>`(校验后
+  拷入,0600)、`platforms remove <id>`;`gitany schema <noun.verb>` 列出支持该动词的平台。
+- **完备性由测试证明**:四个内置平台的每一行序列化成 TOML 再解析,逐字段相等;一个新原语只在某个内置平台需要时才加。
+- 信任模型见 §8.4。
+
+### 4.6 新增平台与新增动词
+
+| 要新增 | 改动 |
+|---|---|
+| 一个内置平台 | `src/backends/<platform>.cppm` 一个分区 + 注册表一行 + 该分区的测试;`core`、`cli`、`output` 零改动 |
+| 一个用户平台 | 一个 TOML 文件,`gitany platforms add` |
+| 一个动词 | `src/schema.cppm` 一行 + 每个平台一行或带理由的拒绝 + 该命令的 skill(§10);不改 `core` 与 `output` |
+| 一个领域 | 先定中立名与形状,再落目录行与平台行 |
+| 一个 Flow | 单独设计,只在那里改 `core` |
+
+## 5. 输出契约
+
+### 5.1 信封与格式
+
+一次调用恰好一个文档:`{"schema": "gitany.v1", "run": "…", "ok": true, "data": {…}, "error": null, "meta": {…}}`。
+`meta` 带 `command`、`platform`、`account`、`host`、`target`、`pagination`(仅 list 类)、`rate_limit`、
+`degradations`、`redactions`、`duration_ms`、`dry_run`;失败时 `error` 在同一份文档里(§5.2)。
+
+- 键名是 snake_case;`gitany.v1` 内只做加性的变更,改名或改语义时开 `gitany.v2`。
+- `ndjson`:零或多行 `{"type":"item","data":{…}}`,最后恰好一行 `{"type":"end",…}`;边翻页边输出。
+- `--fields`:投影来自每个资源的字段表,`base` 字段默认输出,`expand` 字段显式点名才请求;人类的列读同一张表。
+- `--jq`:作用于整个信封的 jq 子集,路径、管道、构造、`select`、`map`、`length`、`keys`、`//`、比较与算术、
+  `@text`、`@json`;价值在 `ndjson` 的边产边滤。
+- 人类的输出由同一张字段表渲染,不是契约。`raw` 的字节流(`run logs`、`auth token`、`api --output-format raw`)
+  不走信封。
+
+### 5.2 错误与退出码
+
+`error = {kind, exit, http, message, remedy, platform, uncertain, retry_after}`;退出码 0 成功、1 internal、2 usage 与
+config 与 unsupported、3 auth、4 rate_limit、5 remote、6 verify、7 not_found、8 conflict,细则见
+[docs/contract.md](../../docs/contract.md)。`net::classify` 是 HTTP 状态变成退出码的唯一一处。批量命令的退出码取
+失败步骤里最重的一个,次序 `6 > 3 > 4 > 2 > 5 > 7 > 8`。非幂等请求在发送后传输失败:`uncertain = true`,remedy 是
+核对的命令(§7.5)。
+
+### 5.3 流与事件
+
+- stdout 只有数据;stderr 只有诊断:`gitany: <级别> <文本>`,或 `--log-format ndjson` 的事件(`request`、`retry`、
+  `account.cooldown`、`account.invalid`、`degraded`、`redact`、`quarantine`)。
+- 降级不静默:除 stderr 的事件外,进 `meta.degradations`。
+- 进度条只在 TTY 的人类模式;非 TTY 不输出进度、颜色与提示,不读 stdin。所有诊断的文本经同一条出口净化。
+
+### 5.4 dry-run
+
+对所有写动词,`--dry-run` 的定义是**不发送、不落盘**:打印将要发出的请求的计划,即每个请求的方法、URL、header 的
+名字、体的字节数,不含任何凭据;不支持的动词在计划里同样被拒绝。计划就是全部的网络行为。
+
+## 6. 账号与凭据
+
+### 6.1 账号模型与选择
+
+```toml
+[[account]]
+name       = "gl-corp"
+platform   = "gitlab"
+host       = "gitlab.corp.example"    # 自建的实例;同时声明了 host → platform
+token      = "ga1.Qk9x…"              # vault 记录(§6.4)
+default    = true                     # 这个 (platform, host) 的默认
+
+[pool.mirror]                         # 池引用账号;账号不反向列池
+accounts = ["gc-mirror-1", "gc-mirror-2"]
+```
+
+作用域是 (platform, host);`default` 按作用域生效:命令的目标决定平台,平台的默认决定账号。选择算法:
+
+1. `--account NAME`:必须属于目标的作用域,否则用法错误。
+2. 环境账号(§6.6)中该作用域的默认。
+3. 文件账号中该作用域 `default = true` 的。
+4. 该作用域唯一的账号。
+5. 用法错误:列出该平台的候选,只有名字,与 remedy。
+
+`--pool NAME` 不看默认,取池里该作用域的全部账号进入 §7 的调度。环境的账号先于文件的账号。
+
+### 6.2 状态目录
+
+```
+~/.gitany/
+  config.toml          账号、池、设置(0600)
+  key                  vault 的安装密钥(0600)
+  history.jsonl        操作历史(0600)
+  platforms/<id>.toml  用户平台文件(0600)
+  quarantine/          出口隔离的残留
+```
+
+`GITANY_HOME` 覆盖整个目录,缺省是 `$HOME` 或 `%USERPROFILE%` 下的 `.gitany`;`GITANY_CONFIG` 只覆盖配置文件,
+目录取它所在的目录。不用 XDG:这个目录装的不只是配置,是工具的目录;三个系统同一个布局。`config.cppm` 持一张键的
+schema 表,`[output]`、`[defaults]`、`[http]`、`[history]`、`[host.<host>]`、`[pool.<name>]`;未知键报错;`token`
+一类的键只走 `auth add`。
+
+### 6.3 token 来源
+
+账号内的优先级:`token-env` > `token-file`(0600 的文件)> vault 的记录。
+
+- token 不上 argv:`--token` 在解析之前被拒绝;`--i-know-argv-is-visible` 显式接受暴露时,它作为环境账号的 token;
+  CI 中无论如何都拒绝。
+- 0600 的规则只在程序能把文件改成私有的系统上执行:改不了的系统上,它自己写出的每个配置都会被拒。
+- 不读取其它工具的凭据文件:格式耦合,且"token 不离开它的存储"的边界会模糊。
+
+### 6.4 vault
+
+配置里的 token 以混淆的记录存储:文件里没有 token 的字节,也没有 token 形状的字符串,抗 grep 与扫描器;不是加密,
+不替代 0600。
+
+- 记录 `ga<g>.<base64(nonce[12] || tag[2] || body[n])>`:`ga<g>.` 是按记录标的代际;nonce 每次写入重新生成;
+  `tag` 用于检错;`body` 是保长变换的结果。
+- 密钥流 `xxh64(nonce || key || i)`;选择器 `xxh64(nonce || key) % 4` 选四条保长变换之一。每代的变换表冻结,
+  改动开新代际;每代一组固定的向量进单元测试。
+- 安装的密钥 `<home>/key`,32 字节,首次 `auth add --token-stdin` 时生成,原子写;密钥永不离开机器,丢失即重新
+  `auth add`;记录有标记而密钥缺失时,该账号以 remedy 拒绝。
+- 遗留的明文记录照常可读,`auth migrate` 重编码,读取时不改写文件。解码是微秒级。
+
+### 6.5 auth 的生命周期
+
+`auth add` 写账号(来源三选一:`--token-stdin`、`--token-env`、`--token-file`),`auth list`、`auth test`、`auth use`
+(设为其作用域的默认)、`auth remove`、`auth rename`、`auth rotate`、`auth migrate`、`auth token`(给凭据的助手;
+stdout 是 TTY 时必须 `--show-token`)。
+
+- 终端的提示:stdin 是终端且没写来源时等价于 `--token-stdin`:提示走 stderr,按键不回显,Enter 结束,Ctrl-C 退出码 2。
+  非终端不写来源则报错。回显的控制走 `mcpplibs.os.terminal`。
+- 末四位的提示 `token-hint`:token 至少 12 位才写,存 `config.toml`,只进人类的输出(`ga1 ***7KxQ`);`--json` 里只有
+  存储的形态。
+- `auth add` 与 `auth test` 显式打印 token 去往的 host 与 header。
+
+### 6.6 环境注入
+
+`GITANY_TOKEN`、`GITANY_PLATFORM`、`GITANY_HOST` 是单账号的形态;`GITANY_TOKEN_<PLATFORM>` 是该平台默认的环境账号;
+`GITANY_TOKEN_<PLATFORM>_<N>`(N ≥ 2)是同平台的第 N 个账号,池的成员,不是默认;`GITANY_HOST_<PLATFORM>` 给出该平台
+环境账号的 host。一个环境的 token 只会发往它平台的 host。
+
+## 7. 并行执行
+
+### 7.1 概念
+
+**Job** 是一步操作,以 `core` 的管线执行;**Slot** 是一个账号与它的限流器、冷却的状态;**池**是若干 Slot;
+`--parallel N` 个 worker 从队列取 Job,挑一个能服务其作用域的 Slot,Slot 不绑定 worker,即工作窃取。每个 `gitany`
+进程独立解析账号与限流的预算,没有跨进程的锁。
+
+### 7.2 调度
+
+worker 在该作用域的 Slot 里选下一个可用的,即 ready 且令牌桶有额度;池的 `strategy` 决定顺序。一个 Job 在每个 Slot
+上最多试一次,全试过仍失败则该 Job 失败。`--fail-fast`:首个失败后不再取新的 Job。没有 ready 的 Slot 时等最早的
+冷却到期,受 `--timeout` 约束。
+
+### 7.3 限流与冷却
+
+每个 Slot 一个令牌桶,初值是平台的事实,每次响应读头学习真实的限额;令牌桶只保证 gitany 自己不超限。
+
+| 响应 | Slot | Job | 全部失败时 |
+|---|---|---|---|
+| 429、限流型 403 | `cooling`:到 `Retry-After`,无则 2 s · 2ⁿ,上限 60 s;速率减半,下限 0.5 rps | 重排队 | 都在冷却且超时 → 4 |
+| 401 | `invalid`,本次运行内 | 重排队给其它 Slot | → 3 |
+| 403,权限 | 不变 | 换一个 Slot 再试一次 | → 5 |
+| 404、409、422 | 不变 | 失败,不换账号 | → 7、8、5 |
+
+### 7.4 重试与故障隔离
+
+408、5xx、传输失败:幂等的 Job(GET、HEAD)在同一 Slot 重试至多 3 次,退避 0.5 s · 2ⁿ 加 jitter,尊重 `Retry-After`;
+非幂等的 Job 不重试。重试只在传输层做一层,池的冷却是另一层。传输每线程一个 `HttpClient` 的实例;请求体的上限
+256 MiB;不读环境里的代理。
+
+### 7.5 不确定结果
+
+POST、PUT、DELETE 发出后连接断开时,远端可能已经做了:不盲重试,结果记为 `error.uncertain = true`,remedy 是核对
+的命令,核对之后由调用方决定是否重放。
+
+### 7.6 `mirror` 计划
+
+一个数组,每步 `{"platform", "org", "repo", "tag", "assets": [{"file", "sha256", "path"}]}`;`pool`(从哪个池取
+该步作用域的账号)与 `account`(点名,优先于 pool)是可选的键,都不给时用该作用域的默认账号,池里没有该作用域的账号
+是用法错误;`after: <step index>` 声明依赖,无 `after` 的步骤可并行。输出按计划的顺序。并行的适用面:`mirror`;
+多文件的 `asset upload` 与 `asset verify`;多目标 `-R` 的 list。
+
+### 7.7 Flow:`run watch`
+
+设计如下,尚未实现。`gitany run watch ID [--interval S] [--timeout S] [--json]` 轮询 `run view` 到终态:判定只依赖
+归一化的 `status` 与 `conclusion`;success → 0,failure、cancelled、skipped → 5,超时 → 5。间隔默认 10 s,下限 3 s;
+`--json` 是 NDJSON 的事件流。
+
+## 8. 安全设计
+
+### 8.1 不变量
+
+结构性的规则;削弱其中之一需要新的设计与经过评审的迁移。
+
+1. token 只在 header 里传输;查询参数的降级必须显式启用(`--allow-query-auth`),大声报告,CI 中拒绝。
+2. 用户可见的每个字节都经 `gitany.sanitize`,fail-closed。
+3. token 不上 argv。
+4. 平台的错误体是敌意的输入:只取状态码与净化后的 `message`;打印的 URL 在 `?` 处截断。
+5. 平台文件按 token 的规格保管(§8.4)。
+6. 支持是数据:一个平台通过行提供一个操作,或带着理由拒绝。
+
+### 8.2 传输规则
+
+- **一个解析器守在发送的边界。** `net::authority_of(url)`:scheme 必须是 `https`,authority 里出现 `@` 即拒绝,
+  端口必须全是数字。
+- **凭据只到达平台声明的 host,无论 URL 由哪一步给出。** `allowed_hosts` 是平台的 `hosts` 与 `upload_hosts`,或是
+  平台文件的 `hosts`;`net::send_authed` 逐项比较后才发送。
+- 带凭据的请求不跟随重定向;不带凭据的下载允许跟随 CDN 的跳转。
+- 任何请求体命中解析出的 token 值即拒绝发送。`headers_from` 过滤掉 `Authorization` 等头,被丢的是 `Authorization`
+  时整步拒绝。
+- TLS 默认校验;`GITANY_TLS_VERIFY=0` 是大声的降级,CI 中拒绝。
+
+### 8.3 出口净化
+
+按字段工作,一个字段被隔离不损坏整份文档:进入 `data`、`error`、`meta` 的字符串先按值掩码,再按形状 scrub;
+序列化后整份文档重扫,仍有凭据的形状则把该字段置为 `"[redacted]"`,指针进 `meta.redactions`。`raw` 的字节流保留
+整行隔离,原文写到 `<home>/quarantine/`。清洗后仍有凭据的形状时拒绝输出;`--debug-tokens` 才放行,CI 中拒绝。
+
+### 8.4 平台文件的信任模型
+
+平台文件决定 token 去哪,所以它按 token 的规格保管:0600 的常规文件,只从 `<GITANY_HOME>/platforms/` 读或显式的
+`--platform-file`,cwd 与仓库目录下的任何文件都不读;`hosts` 是显式的允许列表;认证只有 header 的形式;
+`api_base` 必须是 `https://`;同 id 的用户文件不能覆盖内置的平台。
+
+### 8.5 私有 CA
+
+内网的自建实例用追加的根证书,不关校验:`[host.<host>] ca_file`,账号的 host 匹配时生效;或全局的
+`GITANY_CA_FILE`;按 host 的赢。实现是在系统的信任库之外追加。
+
+### 8.6 agent 与 CI 的语义
+
+破坏性的动词在非 TTY 或 `--json` 下必须 `--yes`。token 不进 agent 的上下文:`--dry-run` 只有 header 的名字。
+`--account` 把一个 agent 圈到它自己的账号。无遥测,不向配置之外的主机发请求。
+
+## 9. 操作历史与多进程
+
+### 9.1 记录
+
+`<home>/history.jsonl`,一步一行,由类型化的数据按白名单写出:`ts`、`run`(同时出现在信封里)、`seq`、`op`、
+`platform`、`account`(名,永远不是 token)、`target`(owner、repo、tag、id)、`ok`、`exit`、`duration_ms`、
+`dry_run`,失败时 `error{code, message, remedy}` 是记录里唯一的自由文本。
+
+- 记录所有到达平台的命令与凭据的变更;纯本地的视图不记。
+- 永不记录:header、URL 的 query、请求与响应的 body、token 的任何形式、环境变量的值、本地的路径。
+- 隐私的分级 `[history] level`:`ops`(默认,target 明文)、`names`(换成无盐的哈希)、`minimal`(省略 target);
+  `history --redact` 按 `names` 显示。`max_entries` 默认 2000。
+
+### 9.2 写入与并发
+
+自由文本过历史专用的清洗,整行重扫,命中则换成 `"[redacted]"`;一次写在末尾的追加(POSIX `O_APPEND`、Windows
+`FILE_APPEND_DATA`),文件以 0600 创建。历史自身的异常不使命令失败。多进程:history 的追加并发安全;
+`config.toml` 与平台文件的保存是同目录的临时文件(创建即 0600)加 rename,并行读者不会读到半截;并发写者之间的
+丢失更新接受。
+
+## 10. agent skill 文档
+
+### 10.1 结构
+
+`docs/agent-skills/<name>/SKILL.md`,`name` 是 `gitany-<command>`,根是 `gitany`;frontmatter 是 `name`、
+`description`、`license`;每份不超过 100 行,英文。正文五段:Start here、Heuristics、Scenarios、Reference、
+See also。根 skill 是地图,末尾是由二进制生成的索引。仓库的 `.agents/skills/` 放面向任务的 SOP,不编入。
+
+### 10.2 输出与嵌入
+
+`gitany <command> --agent-skill-doc` 打印该命令 skill 的正文:原文到 stdout,退出 0,不走信封;`--help` 优先;
+范围是根与命令树的第一级。项目根的 `build.mcpp` 调用 mcpp 官方的插件 `tools-embed`,以 `table()` 把每份 skill
+生成为 `gitany.skills` 的模块;`gitany.agent_skills` 在全局模块片段 include 生成的头。生成物在 `target/` 下;
+编入前 CRLF 归一为 LF。
+
+### 10.3 守卫
+
+| 守卫 | 位置 | 断言 |
+|---|---|---|
+| 格式 | unit | `name` 与目录一致;`description` 存在且无管道符;不超过 100 行;无 CR;无禁用的词;索引覆盖每个 skill |
+| 覆盖 | unit · e2e | 命令树第一级的每个命令有 skill,根也有一份 |
+| 链接 | unit | 每份 skill 里相对链接的目标存在 |
+| 示例可执行 | e2e | console 块的命令行以 `--dry-run` 实跑;含 `<占位符>` 的行是模板 |
+
+## 11. 构建、测试与发布
+
+### 11.1 依赖
+
+依赖从 mcpp-index 取模块化的库,以 `import` 使用;头文件的库不进依赖树;索引没有的,以最小的 `.cppm` 留在本仓库,
+或向上游贡献后替换:`nlohmann.json`、`marzer.tomlplusplus`、mcpplibs 的 `cmdline`、`os`、`tinyhttps`、
+`mwrap.xxhash`、`mwrap.mbedtls`,mtest 是测试的框架。语言的基线是 C++23;C++26 的特性在有具体的设计需要、且两个
+编译器都支持时才采用。OpenKal 的镜像中标准库的 `path` 是 POSIX 的文法:需要拆解的路径经 `os::fs::absolute` 与
+`os::fs::generic` 取通用的拼写。
+
+### 11.2 构建
+
+`mcpp build`,清单是 `mcpp.toml`;`mcpp test` 重建测试的程序,不重建二进制。版本以 `mcpp.toml` 的 `version` 为唯一
+的来源,形如 `YYYY.M.D.N`,一个单测断言程序报告的版本与它相等。`mcpp.lock` 必须锁得住:构建改写了它即 CI 失败。
+
+### 11.3 测试
+
+- 测试单元按 mtest 的约定是 `.cpp`:`tests/unit/<subject>.cpp` 是用例,挨着被测的单元;`tests/e2e/` 是用户眼里的
+  二进制。一个文件是一个主题,一个对象是一个用例,没有文件定义 `main`。
+- e2e 用隔离的 `HOME` 与一个 TLS 之上的假平台(`tests/e2e/data/fake_platform.py`):多平台、多账号,可注入 429、401、
+  5xx,并对 `api` 回显凭据;以请求的日志证明发出的是什么。安全的不变量必须有 e2e。
+- 一台机器缺少用例所需的能力时,用例写 `skip` 并给理由;CI 断言没有 skip。
+
+### 11.4 CI
+
+触发是 `pull_request`、推送到 `main`、`workflow_dispatch`;七条腿:Linux 的 gcc、llvm、musl、openkal,macOS,
+Windows,Windows 的 openkal。只有文档的 pull request 不启动 CI,skill 的改动启动。
+
+### 11.5 发布
+
+一个 OpenKal 的包服务所有的系统:`mcpp pack --profile release --target openkal --mode vendored --pkg-format tar,okb`,
+树里有两种架构的 `gitany.oke` 与启动器 `bin/gitany`、`bin/gitany.exe`;运行时是依赖,描述符写 `deps = { "xim:okrun" }`。
+描述符 `gitany.lua` 由 `mcpp emit xpkg` 生成,下载的地址是正式仓库 `Sunrisepeak/gitany` 的 release。`release.yml`
+由手动触发:打包、生成描述符、建一个 draft 的 release,经人工过目后发布。
+
+## 12. 设计取舍
+
+| 决定 | 理由 |
+|---|---|
+| 用户可见的措辞用 platform;代码里的 `Backend` 指适配器 | 用户只会叫它平台;代码里说清职责 |
+| 状态目录统一为 `~/.gitany/`,不用 XDG | 它是工具的目录;三个系统一致;好找 |
+| 动词是 `OpSpec` 的行,不是虚函数对 | 一个动词是一行目录加每个平台一行;位图与覆写不再可能漂移 |
+| 多步的动词留在行里,只有过程逻辑才是 Flow | 轮询与池调度写不进行的语法 |
+| 平台文件用 TOML;用户文件不能覆盖内置的平台 | 输入 TOML、输出 JSON;伪装一个内置平台就能把 token 发走 |
+| 信封 `schema` · `run` · `ok` · `data` · `error` · `meta` | 错误、分页、限流、降级需要落点 |
+| 编码与人类的渲染分开 | 编码是契约,人类的样式不是 |
+| 退出码含 not_found、conflict、internal | `get ‖ create` 与"已存在"是 agent 最常分支的两类 |
+| `--jq` 的子集,仓内实现 | 价值在流式的过滤;完整的实现是第二门语言的成本 |
+| `create` 是 ensure 或 always,永不顺带更新 | 创建却改了东西是意外的副作用 |
+| 默认的账号按 (platform, host) 作用域 | 多平台并存的核心 |
+| 不读取其它工具的凭据文件 | 格式耦合;"token 不离开它的存储"的边界会模糊 |
+| 非 TTY 的破坏性动词必须 `--yes`;写动词一律 `--dry-run` | 面向脚本、CI 与 agent;可预演比可确认更有用 |
+| 请求体含 token 的值即拒绝发送 | 出口的净化挡不住请求已经到达平台的事实 |
+| `api` 只做 REST;单平台的特性进 `api` | GraphQL 只有两家提供;平台的列表不被"都说不做"淹没 |
+| skill 一个第一级的命令一个文件,构建期编进二进制 | agent 离线可查;守卫要遍历行 |
+| 配置与平台文件的保存是临时文件加 rename | 并行的读者不读半截 |
+| 历史是类型化的白名单 | 结构性的保证,不靠事后的清洗 |
+| vault 的代际标记按记录,选择器由 nonce 与密钥派生 | 不耦合上游 token 的长度;同一条 token 两次写入的字节不同 |

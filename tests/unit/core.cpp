@@ -1,0 +1,621 @@
+// core: the one pipeline over a fake transport — need → plan → send → parse →
+// paginate — and the flows that compose rows (an ensure, a fetch-then-delete,
+// an upload's two hops, a verification through a CDN hop). The cases state
+// both what the platform answered and what gitany did with it.
+import std;
+import mcpplibs.mtest;
+
+import nlohmann.json;
+import gitany.auth;
+import gitany.backend;
+import gitany.core;
+import gitany.net;
+import gitany.output;
+
+using namespace gitany::backend;
+// A `<<` operand is evaluated before expect() sees the condition, so a message
+// must not read `.error()` of a success: on a hardened libc++ (the openkal
+// image) that is a trap, not a blank message.
+template <class T, class E>
+std::string why(const std::expected<T, E>& r) {
+    return r ? std::string("<no error>") : r.error().message;
+}
+
+using namespace mcpplibs::mtest;
+
+namespace {
+
+// What the platform answers, in order; every request is kept.
+struct Fake final : gitany::net::Transport {
+    std::vector<Request>                               sent;
+    std::vector<Result<HttpResponseLike>>        script;
+    std::function<Result<HttpResponseLike>(const Request&)> on_send;
+
+    Result<HttpResponseLike> send(const Request& r) override {
+        sent.push_back(r);
+        if (on_send) return on_send(r);
+        if (script.empty()) return HttpResponseLike{200, "{}", true};
+        auto out = script.front();
+        script.erase(script.begin());
+        return out;
+    }
+};
+
+Result<HttpResponseLike> ok(std::string body, std::vector<std::pair<std::string, std::string>> headers = {}) {
+    return HttpResponseLike{200, std::move(body), true, std::move(headers), 1};
+}
+// A non-2xx answer, classified the way the real transport classifies it.
+Result<HttpResponseLike> fail(int status, std::string body, std::vector<std::pair<std::string, std::string>> headers = {}) {
+    return std::unexpected(gitany::net::classify(Request{}, HttpResponseLike{status, std::move(body), true, std::move(headers), 0}));
+}
+
+const std::string token = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+gitany::auth::ResolvedToken tok() {
+    gitany::auth::ResolvedToken t;
+    t.header_name   = "Authorization";
+    t.header_value  = "Bearer " + token;
+    t.secret        = token;
+    t.account       = "a";
+    t.backend       = "gitcode";
+    t.host          = "api.gitcode.com";
+    t.allowed_hosts = {"api.gitcode.com", "api.github.com", "gitlab.com", "gitee.com"};
+    return t;
+}
+
+void no_retries() {
+    gitany::net::retry_policy() = gitany::net::RetryPolicy{};
+    gitany::net::retry_policy().retries = 0;
+}
+
+Vars repo(std::initializer_list<std::pair<std::string, std::string>> extra = {}) {
+    Vars v{{"owner", "o"}, {"repo", "r"}};
+    for (const auto& [k, val] : extra) v[k] = val;
+    return v;
+}
+
+const std::string two_tags = R"([{"name":"v1","commit":{"sha":"bb"}},{"name":"v0","commit":{"sha":"cc"}}])";
+
+} // namespace
+
+UTest core_suite{"core", [] {
+    "a list verb renders its row, sends it with the credential, and maps the answer into the normalized object"_test = [] {
+        no_retries();
+        Fake t;
+        t.script = {ok(two_tags)};
+        auto b = gitany::backend::make("gitcode");
+        auto r = gitany::core::run_op(t, *b, tok(), Op::tags_list, repo({{"limit", "30"}, {"page", "1"}}));
+        expect(fatal(static_cast<bool>(r))) << why(r);
+        expect(eq(t.sent.size(), std::size_t{1}));
+        expect(eq(t.sent[0].method, std::string("GET")));
+        expect(eq(t.sent[0].url, std::string("https://api.gitcode.com/api/v5/repos/o/r/tags?per_page=100&page=1"))) << "a page-param list reads the platform's maximum page";
+        expect(eq(t.sent[0].headers.at("Authorization"), std::string("Bearer " + token)));
+        expect(eq(r->count, 2L));
+        expect(eq(r->data[0]["name"], std::string("v1")));
+        expect(eq(r->data[0]["sha"], std::string("bb")));
+        expect(eq(r->data[0]["protected"], nullptr)) << "the platform stated none: the key is present and null";
+        expect(eq(r->http, 200));
+    };
+
+    "a verb the platform says is coming is refused as unsupported with planned set; one nobody declared names the platform"_test = [] {
+        no_retries();
+        Fake t;
+        // a platform that declares compare planned and leaves milestone.list out
+        struct Half : gitany::backend::Backend {
+            std::string_view id() const override { return "half"; }
+            gitany::backend::Capabilities caps() const override { return {}; }
+            const std::string& base() const override { static const std::string b = "https://half.example"; return b; }
+            gitany::backend::SupportDecl decls[1] = {{Op::compare, gitany::backend::Support::planned, "announced for the 1.23 release"}};
+            std::span<const gitany::backend::SupportDecl> support() const override { return decls; }
+        } half;
+        auto r = gitany::core::run_op(t, half, tok(), Op::compare, repo({{"base", "a"}, {"head", "b"}}));
+        expect(fatal(!r));
+        expect(eq(r.error().code, ErrCode::Unsupported));
+        expect(eq(r.error().planned, true));
+        expect(r.error().message.find("half does not support commit.compare yet: announced for the 1.23 release") != std::string::npos) << r.error().message;
+        expect(eq(gitany::core::exit_code(r.error()), 2));
+        auto r2 = gitany::core::run_op(t, half, tok(), Op::milestones_list, repo({}));
+        expect(fatal(!r2));
+        expect(eq(r2.error().code, ErrCode::Unsupported));
+        expect(r2.error().message.find("half neither serves nor declares milestone.list") != std::string::npos) << r2.error().message;
+        expect(r2.error().remedy.find("gitany platforms show half") != std::string::npos) << r2.error().remedy;
+        expect(eq(t.sent.size(), std::size_t{0})) << "nothing was sent for either";
+    };
+
+    "a verb the platform declares it does not serve is refused before any request, as unsupported, with the platform's fact"_test = [] {
+        no_retries();
+        Fake t;
+        auto b = gitany::backend::make("gitcode");
+        auto r = gitany::core::run_op(t, *b, tok(), Op::compare, repo({{"base", "a"}, {"head", "b"}}));
+        expect(fatal(!r));
+        expect(eq(r.error().code, ErrCode::Unsupported));
+        expect(eq(r.error().planned, false));
+        expect(r.error().message.find("gitcode does not support commit.compare: gitcode publishes no compare endpoint") != std::string::npos)
+            << r.error().message;
+        expect(r.error().remedy.find("another platform") != std::string::npos) << r.error().remedy;
+        expect(eq(gitany::core::exit_code(r.error()), 2));
+        expect(eq(t.sent.size(), std::size_t{0}));
+    };
+
+    "a 404 is not_found (exit 7), a 409 conflict (8), a 401 auth (3), a 429 rate limit (4) with Retry-After"_test = [] {
+        no_retries();
+        for (const auto& [status, code, exit] : std::array<std::tuple<int, ErrCode, int>, 4>{{{404, ErrCode::NotFound, 7}, {409, ErrCode::Conflict, 8}, {401, ErrCode::Auth, 3}, {429, ErrCode::RateLimit, 4}}}) {
+            Fake t;
+            t.script = {fail(status, R"({"message":"nope"})", {{"Retry-After", "7"}})};
+            auto b = gitany::backend::make("gitcode");
+            auto r = gitany::core::run_op(t, *b, tok(), Op::commit_get, repo({{"ref", "main"}}));
+            expect(!r);
+            expect(eq(r.error().code, code));
+            expect(eq(r.error().http, status));
+            expect(eq(gitany::core::exit_code(r.error()), exit));
+            if (status == 429) expect(eq(r.error().retry_after.count(), 7L));
+        }
+    };
+
+    "a 403 with X-RateLimit-Remaining: 0 is a rate limit; another 403 is a permission problem"_test = [] {
+        no_retries();
+        {
+            Fake t;
+            t.script = {fail(403, "{}", {{"X-RateLimit-Remaining", "0"}})};
+            auto b = gitany::backend::make("github");
+            auto r = gitany::core::run_op(t, *b, tok(), Op::releases_list, repo());
+            expect(!r);
+            expect(eq(r.error().code, ErrCode::RateLimit));
+            expect(r.error().rate_limited);
+        }
+        {
+            Fake t;
+            t.script = {fail(403, "{}")};
+            auto b = gitany::backend::make("github");
+            auto r = gitany::core::run_op(t, *b, tok(), Op::releases_list, repo());
+            expect(!r);
+            expect(eq(r.error().code, ErrCode::Remote));
+            expect(!r.error().rate_limited);
+        }
+    };
+
+    "a non-idempotent request that fails in transport is uncertain: it may have been applied"_test = [] {
+        no_retries();
+        Fake t;
+        t.script = {fail(0, "")};
+        auto b = gitany::backend::make("gitcode");
+        auto r = gitany::core::run_op(t, *b, tok(), Op::pr_create, repo({{"title", "t"}, {"head", "h"}, {"base", "b"}, {"body", ""}}));
+        expect(!r);
+        expect(r.error().uncertain);
+        Fake t2;
+        t2.script = {fail(0, "")};
+        auto r2 = gitany::core::run_op(t2, *b, tok(), Op::tags_list, repo({{"limit", "5"}, {"page", "1"}}));
+        expect(!r2);
+        expect(!r2.error().uncertain) << "a GET that failed was not applied";
+    };
+
+    "an idempotent request is retried on 503 with the thread's policy; a POST is not"_test = [] {
+        gitany::net::retry_policy() = gitany::net::RetryPolicy{};
+        gitany::net::retry_policy().retries  = 2;
+        gitany::net::retry_policy().backoff  = std::chrono::milliseconds{1};
+        int seen = 0;
+        Fake t;
+        t.on_send = [&](const Request&) { return ++seen == 1 ? fail(503, "{}") : ok(two_tags); };
+        auto b = gitany::backend::make("gitcode");
+        auto r = gitany::core::run_op(t, *b, tok(), Op::tags_list, repo({{"limit", "5"}, {"page", "1"}}));
+        expect(static_cast<bool>(r));
+        expect(eq(seen, 2));
+        no_retries();
+        int posts = 0;
+        Fake t2;
+        t2.on_send = [&](const Request&) { ++posts; return fail(503, "{}"); };
+        auto r2 = gitany::core::run_op(t2, *b, tok(), Op::issue_create, repo({{"title", "t"}, {"body", ""}}));
+        expect(!r2);
+        expect(eq(posts, 1)) << "a POST is never repeated by the retry policy";
+    };
+
+    "the credential never reaches a host the account does not allow"_test = [] {
+        no_retries();
+        Fake t;
+        auto t2 = tok();
+        t2.allowed_hosts = {"api.gitcode.com"};
+        auto b = gitany::backend::make("github");
+        auto r = gitany::core::run_op(t, *b, t2, Op::releases_list, repo());
+        expect(!r);
+        expect(eq(r.error().code, ErrCode::Usage));
+        expect(eq(t.sent.size(), std::size_t{0}));
+    };
+
+    "a body carrying the token's value is refused before it is sent"_test = [] {
+        no_retries();
+        Fake t;
+        auto b = gitany::backend::make("gitcode");
+        auto r = gitany::core::run_op(t, *b, tok(), Op::issue_create, repo({{"title", "paste " + token + " here"}, {"body", ""}}));
+        expect(!r);
+        expect(eq(r.error().code, ErrCode::Usage));
+        expect(eq(t.sent.size(), std::size_t{0}));
+    };
+
+    "a truncated body is never parsed"_test = [] {
+        no_retries();
+        Fake t;
+        t.script = {HttpResponseLike{200, two_tags.substr(0, 10), false}};
+        auto b = gitany::backend::make("gitcode");
+        auto r = gitany::core::run_op(t, *b, tok(), Op::tags_list, repo({{"limit", "5"}, {"page", "1"}}));
+        expect(!r);
+        expect(eq(r.error().message, std::string("truncated response")));
+    };
+
+    "a Link-header list follows rel=next until the limit, and says whether more remain"_test = [] {
+        no_retries();
+        Fake t;
+        t.on_send = [&](const Request& r) {
+            const bool second = r.url.find("&page=2") != std::string::npos;
+            return ok(second ? R"([{"name":"v2","commit":{"sha":"dd"}}])" : two_tags,
+                      second ? std::vector<std::pair<std::string, std::string>>{} : std::vector<std::pair<std::string, std::string>>{{"Link", R"(<https://api.github.com/repos/o/r/tags?per_page=2&page=2>; rel="next")"}});
+        };
+        auto b = gitany::backend::make("github");
+        gitany::core::Page page{0, 1, 10};
+        auto r = gitany::core::run_op(t, *b, tok(), Op::tags_list, repo(), page);
+        expect(fatal(static_cast<bool>(r))) << why(r);
+        expect(eq(t.sent.size(), std::size_t{2}));
+        expect(eq(t.sent[1].url, std::string("https://api.github.com/repos/o/r/tags?per_page=2&page=2")));
+        expect(eq(r->count, 3L));
+        expect(!r->has_more) << "the second page had no next";
+        Fake t2;
+        t2.on_send = t.on_send;
+        gitany::core::Page small{2, 1, 10};
+        auto r2 = gitany::core::run_op(t2, *b, tok(), Op::tags_list, repo(), small);
+        expect(static_cast<bool>(r2));
+        expect(eq(t2.sent.size(), std::size_t{1})) << "the limit was reached on the first page";
+        expect(r2->has_more) << "and the platform said there is more";
+        expect(eq(r2->count, 2L));
+    };
+
+    "a page-param list reads fixed 100-sized pages and stops on a short page; the limit trims locally"_test = [] {
+        no_retries();
+        Fake t;
+        t.on_send = [&](const Request&) { return ok(two_tags); };
+        auto b = gitany::backend::make("gitcode");
+        auto r = gitany::core::run_op(t, *b, tok(), Op::tags_list, repo(), gitany::core::Page{1, 1, 10});
+        expect(static_cast<bool>(r));
+        expect(eq(t.sent.size(), std::size_t{1})) << "two items of a 100-sized page: the last page";
+        expect(t.sent[0].url.ends_with("tags?per_page=100&page=1"));
+        expect(eq(r->count, 1L)) << "trimmed to the limit";
+        expect(!r->has_more);
+    };
+
+    "X-Next-Page drives a next-header list"_test = [] {
+        no_retries();
+        Fake t;
+        t.on_send = [&](const Request& r) {
+            const bool second = r.url.find("&page=2") != std::string::npos;
+            return ok(second ? R"([{"tag_name":"b"}])" : R"([{"tag_name":"a"}])",
+                      {{"X-Next-Page", second ? "" : "2"}, {"X-Total-Pages", "2"}, {"X-Page", second ? "2" : "1"}});
+        };
+        auto b = gitany::backend::make("gitlab");
+        auto r = gitany::core::run_op(t, *b, tok(), Op::releases_list, repo(), gitany::core::Page{0, 1, 10});
+        expect(fatal(static_cast<bool>(r))) << why(r);
+        expect(eq(r->count, 2L));
+        expect(eq(t.sent.size(), std::size_t{2}));
+        expect(t.sent[0].url.find("projects/o%2Fr/releases?per_page=100") != std::string::npos) << t.sent[0].url;
+    };
+
+    "github's issues feed drops the items that are pull requests"_test = [] {
+        no_retries();
+        Fake t;
+        t.script = {ok(R"([{"number":12,"title":"pr","pull_request":{"url":"u"}},{"number":7,"title":"issue","state":"open"}])")};
+        auto b = gitany::backend::make("github");
+        auto r = gitany::core::run_op(t, *b, tok(), Op::issue_list, repo({{"state", "open"}}));
+        expect(fatal(static_cast<bool>(r))) << why(r);
+        expect(eq(r->count, 1L));
+        expect(eq(r->data[0]["number"], std::string("7"))) << "a number is a string: 64-bit ids never lose digits";
+        expect(eq(r->data[0]["state"], std::string("open")));
+        expect(t.sent[0].url.find("state=open") != std::string::npos);
+    };
+
+    "dates become UTC RFC 3339 and state words become open | closed | merged"_test = [] {
+        no_retries();
+        Fake t;
+        t.script = {ok(R"([{"iid":5,"title":"MR","state":"opened","author":{"username":"ada"},"source_branch":"dev","target_branch":"main","created_at":"2026-12-01T05:40:12.000Z"}])")};
+        auto b = gitany::backend::make("gitlab");
+        auto r = gitany::core::run_op(t, *b, tok(), Op::pr_list, repo({{"state", "open"}}));
+        expect(fatal(static_cast<bool>(r))) << why(r);
+        expect(eq(r->data[0]["state"], std::string("open")));
+        expect(eq(r->data[0]["number"], std::string("5")));
+        expect(eq(r->data[0]["user"], std::string("ada")));
+        expect(eq(r->data[0]["created_at"], std::string("2026-12-01T05:40:12Z")));
+        expect(eq(r->data[0]["head"], std::string("dev")));
+        Fake t2;
+        t2.script = {ok(R"({"number":11,"state":"closed","merged_at":"2026-11-01T00:00:00Z"})")};
+        auto b2 = gitany::backend::make("github");
+        auto r2 = gitany::core::run_op(t2, *b2, tok(), Op::pr_get, repo({{"number", "11"}}));
+        expect(fatal(static_cast<bool>(r2))) << why(r2);
+        expect(eq(r2->data["state"], std::string("merged"))) << "merged_at makes the state merged";
+        expect(eq(r2->data["merged"], true));
+    };
+
+    "--dry-run answers the requests with header names and body sizes, and sends nothing"_test = [] {
+        no_retries();
+        Fake t;
+        auto b = gitany::backend::make("gitcode");
+        auto r = gitany::core::run_op(t, *b, tok(), Op::pr_create, repo({{"title", "Add \"x\""}, {"head", "feat"}, {"base", "main"}, {"body", ""}}), {}, true);
+        expect(static_cast<bool>(r));
+        expect(eq(t.sent.size(), std::size_t{0}));
+        expect(r->data.is_array());
+        expect(eq(r->data[0]["method"], std::string("POST")));
+        expect(eq(r->data[0]["url"], std::string("https://api.gitcode.com/api/v5/repos/o/r/pulls")));
+        expect(eq(r->data[0]["header_names"], nlohmann::json({"Accept", "Content-Type", "Authorization"})));
+        expect(r->data.dump().find(token) == std::string::npos);
+        expect(eq(r->data[0]["body_bytes"], static_cast<long>(std::string(R"({"title":"Add \"x\"","head":"feat","base":"main","body":""})").size())));
+    };
+
+    "release create is ensured: a found release is reported, never recreated"_test = [] {
+        no_retries();
+        Fake t;
+        t.script = {ok(R"({"tag_name":"v1","id":"77","name":"v1"})")};
+        auto b = gitany::backend::make("gitcode");
+        auto r = gitany::core::release_create(t, *b, tok(), "o", "r", "v1", {});
+        expect(static_cast<bool>(r));
+        expect(eq(t.sent.size(), std::size_t{1})) << "only the read";
+        expect(eq(r->data["action"], std::string("found")));
+        expect(eq(r->data["id"], std::string("77")));
+        Fake t2;
+        t2.script = {fail(404, R"({"message":"Not Found Release"})"), ok(R"({"tag_name":"v2","id":"78","name":"v2","body":""})")};
+        auto r2 = gitany::core::release_create(t2, *b, tok(), "o", "r", "v2", {{"title", "One"}, {"body", "the notes"}});
+        expect(static_cast<bool>(r2));
+        expect(eq(t2.sent.size(), std::size_t{2}));
+        expect(eq(t2.sent[1].method, std::string("POST")));
+        // what the user asked the release to be reaches the platform (it was dropped on the way)
+        expect(eq(t2.sent[1].body, std::string(R"({"body":"the notes","name":"One","tag_name":"v2"})"))) << t2.sent[1].body;
+        expect(eq(r2->data["action"], std::string("created")));
+    };
+
+    "release delete reads first and deletes by the id it read; a missing one is not_found"_test = [] {
+        no_retries();
+        Fake t;
+        t.script = {ok(R"({"tag_name":"v1","id":"77"})")};
+        auto b = gitany::backend::make("github");
+        auto r = gitany::core::release_delete(t, *b, tok(), "o", "r", "v1");
+        expect(static_cast<bool>(r));
+        expect(eq(t.sent.size(), std::size_t{2}));
+        expect(eq(t.sent[1].url, std::string("https://api.github.com/repos/o/r/releases/77")));
+        expect(eq(t.sent[1].method, std::string("DELETE")));
+        Fake t2;
+        t2.script = {fail(404, "{}")};
+        auto r2 = gitany::core::release_delete(t2, *b, tok(), "o", "r", "nope");
+        expect(!r2);
+        expect(eq(r2.error().code, ErrCode::NotFound));
+        expect(eq(t2.sent.size(), std::size_t{1})) << "nothing deleted on a name alone";
+        auto gc = gitany::backend::make("gitcode");
+        auto r3 = gitany::core::release_delete(t, *gc, tok(), "o", "r", "v1");
+        expect(!r3);
+        expect(eq(r3.error().code, ErrCode::Unsupported)) << "gitcode publishes no release delete: refused with the fact";
+    };
+
+    "a tag is created at a resolved commit: a branch name is looked up first"_test = [] {
+        no_retries();
+        Fake t;
+        t.script = {ok(R"({"sha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","commit":{"message":"m"}})"), ok(R"({"name":"v9","commit":{"sha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}})")};
+        auto b = gitany::backend::make("gitcode");
+        auto r = gitany::core::ref_create(t, *b, tok(), "o", "r", "v9", "main", true);
+        expect(static_cast<bool>(r));
+        expect(eq(t.sent.size(), std::size_t{2}));
+        expect(eq(t.sent[0].url, std::string("https://api.gitcode.com/api/v5/repos/o/r/commits/main")));
+        expect(eq(t.sent[1].url, std::string("https://api.gitcode.com/api/v5/repos/o/r/tags")));
+        expect(eq(r->data["sha"], std::string("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")));
+        expect(eq(r->data["action"], std::string("created")));
+        Fake t2;
+        auto r2 = gitany::core::ref_create(t2, *b, tok(), "o", "r", "v9", "cccccccccccccccccccccccccccccccccccccccc", false);
+        expect(static_cast<bool>(r2));
+        expect(eq(t2.sent.size(), std::size_t{1})) << "a commit id needs no lookup";
+    };
+
+    "asset delete lists, finds by name, then deletes with the ids the row names"_test = [] {
+        no_retries();
+        Fake t;
+        t.script = {ok(R"({"tag_name":"v1","id":"77","assets":[{"id":"9","name":"a.tar.gz"}]})"), ok(R"({"tag_name":"v1","id":"77"})"), HttpResponseLike{204, "", true}};
+        auto b = gitany::backend::make("github");
+        auto r = gitany::core::asset_delete(t, *b, tok(), "o", "r", "v1", "a.tar.gz");
+        expect(static_cast<bool>(r));
+        expect(eq(t.sent.back().url, std::string("https://api.github.com/repos/o/r/releases/assets/9")));
+        Fake t2;
+        t2.script = {ok(R"({"tag_name":"v1","id":"77","assets":[{"id":"9","name":"a.tar.gz"}]})")};
+        auto r2 = gitany::core::asset_delete(t2, *b, tok(), "o", "r", "v1", "nope.bin");
+        expect(!r2);
+        expect(eq(r2.error().code, ErrCode::NotFound));
+        Fake t3;
+        t3.script = {ok(R"({"tag_name":"v1","id":"77","assets":[{"id":"9","name":"a.tar.gz"}]})"), ok(R"({"tag_name":"v1","id":"77"})"), HttpResponseLike{204, "", true}};
+        auto gc = gitany::backend::make("gitee");
+        auto r3 = gitany::core::asset_delete(t3, *gc, tok(), "o", "r", "v1", "a.tar.gz");
+        expect(static_cast<bool>(r3));
+        expect(eq(t3.sent.back().url, std::string("https://gitee.com/api/v5/repos/o/r/releases/77/attach_files/9"))) << t3.sent.back().url;
+    };
+
+    "upload asks where the bytes go, then PUTs them there without the credential"_test = [] {
+        no_retries();
+        Fake t;
+        t.script = {ok(R"({"url":"https://obs.example.com/put/a.tar.gz?Signature=abc","headers":{"x-obs-acl":"public-read"}})"), ok(""), ok(R"({"tag_name":"v1","id":"77","assets":[{"name":"a.tar.gz","browser_download_url":"https://dl.example.com/a.tar.gz"}]})")};
+        auto b = gitany::backend::make("gitcode");
+        std::filesystem::path dir  = std::filesystem::temp_directory_path() / "gitany-core-upload-test";
+        std::filesystem::create_directories(dir);
+        std::filesystem::path file = dir / "a.tar.gz"; // the asset's name is the file's
+        { std::ofstream out(file, std::ios::binary); out << "the bytes"; }
+        auto up = gitany::core::asset_upload(t, *b, tok(), "o", "r", "v1", file);
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+        expect(fatal(static_cast<bool>(up))) << why(up);
+        expect(eq(t.sent.size(), std::size_t{3}));
+        expect(eq(t.sent[1].url, std::string("https://obs.example.com/put/a.tar.gz?Signature=abc")));
+        expect(!t.sent[1].headers.count("Authorization")) << "the pre-signed hop carries no credential";
+        expect(eq(t.sent[1].headers.at("x-obs-acl"), std::string("public-read")));
+        expect(eq(t.sent[1].body, std::string("the bytes")));
+        expect(eq(up->url, std::string("https://dl.example.com/a.tar.gz")));
+    };
+
+    "headers an answer names are taken by name through a filter; an Authorization among them refuses the step"_test = [] {
+        no_retries();
+        namespace fs = std::filesystem;
+        const fs::path dir = fs::temp_directory_path() / "gitany-core-upload-test";
+        fs::create_directories(dir);
+        const fs::path file = dir / "a.tar.gz";
+        { std::ofstream out(file, std::ios::binary); out << "the bytes"; }
+        auto b = gitany::backend::make("gitcode");
+        // droppable names go, the rest stay (case-insensitively): the framing is
+        // the request's own, a name that is not a header name is not a header
+        {
+            Fake t;
+            t.script = {ok(R"({"url":"https://obs.example.com/put","headers":{"x-obs-acl":"public-read","Host":"evil.example","content-length":"1","Transfer-Encoding":"chunked","Connection":"close","Cookie":"a=b","Bad Name":"v","X-Ok":"1"}})"),
+                        ok(""), ok(R"({"tag_name":"v1","id":"77","assets":[]})")};
+            auto up = gitany::core::asset_upload(t, *b, tok(), "o", "r", "v1", file);
+            expect(fatal(static_cast<bool>(up))) << why(up);
+            expect(fatal(eq(t.sent.size(), std::size_t{3})));
+            const auto& put = t.sent[1].headers;
+            expect(eq(put.at("x-obs-acl"), std::string("public-read")));
+            expect(eq(put.at("X-Ok"), std::string("1")));
+            for (const std::string name : {"host", "content-length", "transfer-encoding", "connection", "cookie", "Bad Name"})
+                expect(eq(put.count(name), std::size_t{0})) << name;
+            expect(eq(put.size(), std::size_t{3})) << "the two the answer named and the content type; the framing is the request's own";
+        }
+        {
+            // a platform answer that names the credential header is hostile: the step is refused, nothing is sent
+            Fake t;
+            t.script = {ok(R"({"url":"https://obs.example.com/put","headers":{"Authorization":"Bearer someone-elses"}})")};
+            auto up = gitany::core::asset_upload(t, *b, tok(), "o", "r", "v1", file);
+            expect(fatal(!up)) << "the step is refused";
+            expect(eq(up.error().code, ErrCode::Remote)) << up.error().message;
+            expect(up.error().message.find("Authorization") != std::string::npos) << up.error().message;
+            expect(eq(t.sent.size(), std::size_t{1})) << "the prepare request alone was sent";
+        }
+        {
+            // a line break in an answer-named header's value would start a header of
+            // the answer's choosing on the credential-free hop
+            Fake t;
+            t.script = {ok(R"({"url":"https://obs.example.com/put","headers":{"X-Ok":"1\r\nAuthorization: Bearer x"}})")};
+            auto up = gitany::core::asset_upload(t, *b, tok(), "o", "r", "v1", file);
+            expect(fatal(!up)) << "the step is refused";
+            expect(up.error().message.find("line break") != std::string::npos) << up.error().message;
+            expect(eq(t.sent.size(), std::size_t{1})) << "the prepare request alone was sent";
+        }
+        // an asset past what a send holds is refused before a byte is read
+        {
+            Fake t;
+            const fs::path big = dir / "big.bin";
+            { std::ofstream out(big, std::ios::binary); }
+            std::error_code ec;
+            fs::resize_file(big, static_cast<std::uintmax_t>(gitany::net::max_body_bytes) + 1, ec);
+            if (ec) skip("this volume cannot make a sparse file that large");
+            auto up = gitany::core::asset_upload(t, *b, tok(), "o", "r", "v1", big);
+            expect(fatal(!up));
+            expect(eq(up.error().code, ErrCode::Usage)) << up.error().message;
+            expect(up.error().message.find("bytes") != std::string::npos) << up.error().message;
+            expect(eq(t.sent.size(), std::size_t{0}));
+        }
+        std::error_code ec;
+        fs::remove_all(dir, ec);
+    };
+
+    "gitlab's upload makes the file a release asset: the bytes to the uploads endpoint, then a link whose url is the upload's path behind the origin"_test = [] {
+        no_retries();
+        namespace fs = std::filesystem;
+        const fs::path dir = fs::temp_directory_path() / "gitany-core-upload-test";
+        fs::create_directories(dir);
+        const fs::path file = dir / "a.tar.gz";
+        { std::ofstream out(file, std::ios::binary); out << "the bytes"; }
+        auto t = gitany::auth::ResolvedToken{};
+        t.header_name  = "PRIVATE-TOKEN";
+        t.header_value = token;
+        t.secret       = token;
+        t.allowed_hosts = {"gitlab.com"};
+        Fake fake;
+        fake.script = {ok(R"({"id":7,"url":"/uploads/3f2a91c0/a.tar.gz","full_path":"/-/project/5/uploads/3f2a91c0/a.tar.gz"})"),
+                       ok(R"({"id":3,"name":"a.tar.gz","url":"https://gitlab.com/-/project/5/uploads/3f2a91c0/a.tar.gz"})")};
+        auto b  = gitany::backend::make("gitlab");
+        auto up = gitany::core::asset_upload(fake, *b, t, "o", "r", "v1", file);
+        std::error_code ec;
+        fs::remove_all(dir, ec);
+        expect(fatal(static_cast<bool>(up))) << why(up);
+        expect(eq(fake.sent.size(), std::size_t{2})) << "the bytes, then the link";
+        expect(eq(fake.sent[0].url, std::string("https://gitlab.com/api/v4/projects/o%2Fr/uploads")));
+        expect(eq(fake.sent[1].url, std::string("https://gitlab.com/api/v4/projects/o%2Fr/releases/v1/assets/links")));
+        expect(eq(fake.sent[1].headers.at("PRIVATE-TOKEN"), token)) << "the link is made with the credential";
+        expect(eq(fake.sent[1].body, std::string(R"({"name":"a.tar.gz","url":"https://gitlab.com/-/project/5/uploads/3f2a91c0/a.tar.gz"})"))) << fake.sent[1].body;
+        expect(eq(up->url, std::string("https://gitlab.com/-/project/5/uploads/3f2a91c0/a.tar.gz"))) << "the link's answer names the asset";
+    };
+
+    "the link's url is the origin and the answer's path inside one JSON string, whatever the path holds"_test = [] {
+        no_retries();
+        namespace fs = std::filesystem;
+        const fs::path dir = fs::temp_directory_path() / "gitany-core-upload-poison-test";
+        fs::create_directories(dir);
+        const fs::path file = dir / "a.tar.gz";
+        { std::ofstream out(file, std::ios::binary); out << "the bytes"; }
+        auto t = gitany::auth::ResolvedToken{};
+        t.header_name  = "PRIVATE-TOKEN";
+        t.header_value = token;
+        t.secret       = token;
+        t.allowed_hosts = {"gitlab.com"};
+        Fake fake;
+        // the answer's path closes the string and opens a member: raw, it would have made the body the answer's
+        fake.script = {ok(R"({"url":"/uploads/x","full_path":"/-/project/5/uploads/x\",\"admin\":\"1","path":""})"),
+                       ok(R"({"id":3,"name":"a.tar.gz","url":"https://gitlab.com/x"})")};
+        auto b  = gitany::backend::make("gitlab");
+        auto up = gitany::core::asset_upload(fake, *b, t, "o", "r", "v1", file);
+        std::error_code ec;
+        fs::remove_all(dir, ec);
+        expect(fatal(static_cast<bool>(up))) << why(up);
+        expect(fatal(eq(fake.sent.size(), std::size_t{2}))) << "the bytes, then the link";
+        const auto link = nlohmann::json::parse(fake.sent[1].body);
+        expect(eq(link.at("url").get<std::string>(), std::string(R"j(https://gitlab.com/-/project/5/uploads/x","admin":"1)j"))) << fake.sent[1].body;
+        expect(eq(link.size(), std::size_t{2})) << fake.sent[1].body << ": the answer opened no member";
+    };
+
+    "verify downloads through the CDN hop without a credential and compares the digest"_test = [] {
+        no_retries();
+        Fake t;
+        t.on_send = [&](const Request& r) {
+            if (r.url.starts_with("https://dl.example.com/")) return ok(std::string("the asset's bytes, as the release publishes them\n"));
+            return ok(R"({"tag_name":"v1","id":"77","assets":[{"name":"a.tar.gz","browser_download_url":"https://dl.example.com/a.tar.gz"}]})");
+        };
+        auto b = gitany::backend::make("gitcode");
+        const std::string sha = "a02dd99766552a66f1bcbd6c7536ee89426415d07708ff0059925cdf14536e87";
+        std::array<gitany::core::ManifestEntry, 1> manifest{{{std::string("a.tar.gz"), sha, ""}}};
+        auto v = gitany::core::asset_verify(t, *b, tok(), "o", "r", "v1", manifest);
+        expect(static_cast<bool>(v));
+        expect(v->all_match());
+        expect(eq(t.sent.size(), std::size_t{2}));
+        expect(!t.sent[1].headers.count("Authorization")) << "a public download carries no credential";
+        expect(t.sent[1].follow_redirects);
+        std::array<gitany::core::ManifestEntry, 1> wrong{{{std::string("a.tar.gz"), std::string(64, '0'), ""}}};
+        auto v2 = gitany::core::asset_verify(t, *b, tok(), "o", "r", "v1", wrong);
+        expect(static_cast<bool>(v2));
+        expect(!v2->all_match());
+        expect(eq(v2->json()["rows"][0]["match"], false));
+    };
+
+    "the mirror plan parses entries and assets, and the v1.1 keys"_test = [] {
+        auto steps = gitany::core::parse_plan(R"([{"platform":"gitcode","org":"o","repo":"r","tag":"v1","pool":"mirror","assets":[{"file":"a.tar.gz","sha256":"x","path":"dist/a.tar.gz"},{"file":"b.tar.gz","sha256":"y"}]},{"platform":"github","org":"o","repo":"r","tag":"v1","account":"gh","after":0}])");
+        expect(fatal(static_cast<bool>(steps))) << why(steps);
+        expect(eq(steps->size(), std::size_t{3}));
+        expect(eq((*steps)[0].file, std::string("a.tar.gz")));
+        expect(eq((*steps)[0].local_path, std::string("dist/a.tar.gz")));
+        expect(eq((*steps)[0].pool, std::string("mirror")));
+        expect(eq((*steps)[0].after, -1L)) << "no dependency: it starts at once";
+        expect(eq((*steps)[1].local_path, std::string(""))) << "verified only";
+        expect(eq((*steps)[2].account, std::string("gh")));
+        expect(eq((*steps)[2].after, 0L)) << "and waits for the first step";
+        auto bad = gitany::core::parse_plan(R"({"platform":"gitcode"})");
+        expect(!bad);
+        auto missing = gitany::core::parse_plan(R"([{"platform":"gitcode","org":"o"}])");
+        expect(!missing);
+        auto itself = gitany::core::parse_plan(R"([{"platform":"gitcode","org":"o","repo":"r","tag":"v1","after":0}])");
+        expect(fatal(!itself)) << "a step that waits for itself never starts";
+        expect(eq(itself.error().code, ErrCode::Usage));
+        expect(eq(itself.error().message.find("follows itself") != std::string::npos, true)) << itself.error().message;
+    };
+
+    "the rate limit of an answer is read from the platform's headers"_test = [] {
+        HttpResponseLike resp;
+        resp.headers = {{"X-RateLimit-Remaining", "4321"}, {"X-RateLimit-Reset", "1796097127"}, {"X-RateLimit-Limit", "5000"}};
+        auto rl = gitany::net::rate_limit_state(*gitany::backend::find("github"), resp);
+        expect(eq(rl.remaining, std::optional<long>{4321}));
+        expect(eq(rl.limit, std::optional<long>{5000}));
+        expect(eq(rl.reset_epoch, std::optional<long long>{1796097127}));
+        auto none = gitany::net::rate_limit_state(*gitany::backend::find("gitcode"), resp);
+        expect(!none.remaining) << "gitcode states none in the registry";
+    };
+}};

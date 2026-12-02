@@ -1,0 +1,1140 @@
+// gitany.backend.model — the shared vocabulary of the backend layer.
+//
+// It is its own module for one structural reason (design §2.3, recorded there):
+// a module partition must see the primary interface, and the primary must
+// re-export its partitions — an explicit import in that pair reads as a cycle
+// to a module-graph builder. Partitions therefore import THIS module, the
+// primary re-exports it, and the dependency graph stays a tree:
+//
+//   gitany.backend.model  <-  gitany.backend:github|gitcode|gitee|gitlab
+//                         <-  gitany.backend (primary, re-exports all)
+//
+// Plans carry no credentials: a Request leaving a partition must not contain
+// the account's token — auth headers are injected by gitany.net from the
+// resolved account, which keeps "token only in headers" enforceable in ONE
+// place (design §8.2). The platform facts (URL shapes, field names, which platform
+// can delete a release) are DATA inside each partition; nothing here knows a
+// platform.
+//
+// (design §4.2): a platform states its verbs as OpSpec ROWS — method,
+// path template, query template, page style, and the field map from its JSON
+// to gitany's normalized object. gitany.core renders, sends and maps through one
+// flow; a shape a row cannot state keeps a function in the partition.
+
+export module gitany.backend.model;
+
+import std;
+// The index has nlohmann.json as a C++23 module (design §11.1: use what the
+// index has), so platform answers are parsed, not scanned for substrings.
+import nlohmann.json;
+import gitany.sanitize;
+
+export namespace gitany::backend {
+
+enum class ErrCode { Auth, RateLimit, Remote, Verify, Config, Usage, NotFound, Conflict, Internal, Unsupported };
+
+// A failure: its class, what happened, what to do next, and the facts an agent
+// branches on. `http` is the status the platform answered (0: no response),
+// `rate_limited` a 403/429 that the platform's limiter produced, `uncertain`
+// a non-idempotent request that may have been applied before the transport
+// failed (design §7.5), `retry_after` what the platform asked for.
+struct Error {
+    ErrCode                  code = ErrCode::Remote;
+    std::string              message;
+    std::string              remedy; // what the user does next; empty = none
+    int                      http = 0;
+    bool                     rate_limited = false;
+    bool                     uncertain = false;
+    // The verb is one the platform says it will serve (design §4.3): the
+    // refusal carries the announcement instead of a workaround.
+    bool                     planned = false;
+    std::chrono::seconds     retry_after{0};
+};
+
+template <typename T>
+using Result = std::expected<T, Error>;
+
+// What a platform can do. A false flag is a fact about the platform's API, and the
+// command that needs it is refused with the fact, never approximated.
+struct Capabilities {
+    bool create_repo;
+    bool delete_repo;
+    bool release_delete;     // false: the platform publishes no API to delete a release (gitcode)
+    bool immutable_release;
+    bool asset_sha256_remote; // whether the platform states hashes itself
+    bool header_auth;         // false = the header form is UNVERIFIED (design §8.1)
+    std::string_view auth_header;
+    // The general surface (design §3.1): the resource × verb bits the platform serves.
+    // verbs still reached through a plan_*/parse_* pair carry their bit
+    // here; verbs stated as OpSpec rows add theirs through Backend::verbs().
+    std::uint64_t verbs = 0;
+};
+
+// The resources gitany speaks of, and what can be done to each (design §3.1).
+// One bit per verb; a platform's partition states its bits, and a verb the platform
+// lacks is refused with the fact before any request.
+enum class Op : std::uint64_t {
+    none           = 0,
+    tags_list      = 1u << 0,
+    tag_create     = 1u << 1,
+    tag_delete     = 1u << 2,
+    branches_list  = 1u << 3,
+    branch_create  = 1u << 4,
+    branch_delete  = 1u << 5,
+    commit_get     = 1u << 6,
+    commits_list   = 1u << 7,
+    compare        = 1u << 8,
+    releases_list  = 1u << 9,
+    assets_list    = 1u << 10,
+    asset_delete   = 1u << 11,
+    pr_list        = 1u << 12,
+    pr_get         = 1u << 13,
+    pr_create      = 1u << 14,
+    pr_merge       = 1u << 15,
+    pr_close       = 1u << 16,
+    issue_list     = 1u << 17,
+    issue_get      = 1u << 18,
+    issue_create   = 1u << 19,
+    issue_close    = 1u << 20,
+    // the second tier (design §3.1)
+    repo_list       = 1u << 21,
+    repo_update     = 1u << 22,
+    repo_archive    = 1u << 23,
+    release_edit    = 1u << 24,
+    pr_edit         = 1u << 25,
+    pr_reopen       = 1ull << 26,
+    pr_comment      = 1ull << 27,
+    pr_comments     = 1ull << 28,
+    pr_labels       = 1ull << 29,
+    issue_edit      = 1ull << 30,
+    issue_reopen    = 1ull << 31,
+    issue_comment   = 1ull << 32,
+    issue_comments  = 1ull << 33,
+    labels_list     = 1ull << 34,
+    label_create    = 1ull << 35,
+    label_delete    = 1ull << 36,
+    milestones_list = 1ull << 37,
+    // a release's own get and create were reached through the pure
+    // plan_release_* functions only; as rows they join the table, the functions
+    // stay for the upload and verify flows that read a release's assets.
+    release_create  = 1ull << 38,
+    release_get     = 1ull << 39,
+    // the flow verbs as rows (design §4.4) — a repository's create, get
+    // and delete; a release's delete (by the id the get read, or by the tag);
+    // an asset's upload, in steps.
+    repo_create     = 1ull << 40,
+    repo_get        = 1ull << 41,
+    repo_delete     = 1ull << 42,
+    release_delete  = 1ull << 43,
+    asset_upload    = 1ull << 44,
+    // search (design §3.1) — the platform's own search API as typed verbs,
+    // one shape across kinds; the kind is stamped into every item.
+    search_repos    = 1ull << 45,
+    search_issues   = 1ull << 46,
+    search_prs      = 1ull << 47,
+    search_code     = 1ull << 48,
+    // CI executions (design §3.1) — `run` is one execution, `workflow` the
+    // definition and its trigger. `run` stays at the execution's own grain:
+    // jobs/stages are `api` (design §3.1 的粒度裁剪).
+    run_list        = 1ull << 49,
+    run_get         = 1ull << 50,
+    run_cancel      = 1ull << 51,
+    run_retry       = 1ull << 52,
+    run_logs        = 1ull << 53,
+    run_artifacts   = 1ull << 54,
+    workflow_list   = 1ull << 55,
+    workflow_start  = 1ull << 56,
+};
+
+// Every op of the table, bit 0 to bit 39: what a platform's rows and its
+// declarations together must cover (design §4.3) — the built-ins are
+// asserted against it, a platform file is validated against it.
+inline constexpr std::array<Op, 57> ops_all{{
+    Op::tags_list,
+    Op::tag_create,
+    Op::tag_delete,
+    Op::branches_list,
+    Op::branch_create,
+    Op::branch_delete,
+    Op::commit_get,
+    Op::commits_list,
+    Op::compare,
+    Op::releases_list,
+    Op::assets_list,
+    Op::asset_delete,
+    Op::pr_list,
+    Op::pr_get,
+    Op::pr_create,
+    Op::pr_merge,
+    Op::pr_close,
+    Op::issue_list,
+    Op::issue_get,
+    Op::issue_create,
+    Op::issue_close,
+    Op::repo_list,
+    Op::repo_update,
+    Op::repo_archive,
+    Op::release_edit,
+    Op::pr_edit,
+    Op::pr_reopen,
+    Op::pr_comment,
+    Op::pr_comments,
+    Op::pr_labels,
+    Op::issue_edit,
+    Op::issue_reopen,
+    Op::issue_comment,
+    Op::issue_comments,
+    Op::labels_list,
+    Op::label_create,
+    Op::label_delete,
+    Op::milestones_list,
+    Op::release_create,
+    Op::release_get,
+    Op::repo_create,
+    Op::repo_get,
+    Op::repo_delete,
+    Op::release_delete,
+    Op::asset_upload,
+    Op::search_repos,
+    Op::search_issues,
+    Op::search_prs,
+    Op::search_code,
+    Op::run_list,
+    Op::run_get,
+    Op::run_cancel,
+    Op::run_retry,
+    Op::run_logs,
+    Op::run_artifacts,
+    Op::workflow_list,
+    Op::workflow_start,
+}};
+
+constexpr Op  operator|(Op a, Op b) { return static_cast<Op>(static_cast<std::uint64_t>(a) | static_cast<std::uint64_t>(b)); }
+constexpr bool has(std::uint64_t verbs, Op op) { return (verbs & static_cast<std::uint64_t>(op)) != 0; }
+
+// The name the CLI and the history use: "tag.list", "pr.merge", ...
+inline std::string to_string(Op op) {
+    switch (op) {
+    case Op::run_list:       return "run.list";
+    case Op::run_get:        return "run.view";
+    case Op::run_cancel:     return "run.cancel";
+    case Op::run_retry:      return "run.retry";
+    case Op::run_logs:       return "run.logs";
+    case Op::run_artifacts:  return "run.artifacts";
+    case Op::workflow_list:  return "workflow.list";
+    case Op::workflow_start: return "workflow.start";
+    case Op::search_repos:  return "search.repo";
+    case Op::search_issues: return "search.issue";
+    case Op::search_prs:    return "search.pr";
+    case Op::search_code:   return "search.code";
+    case Op::tags_list:      return "tag.list";
+    case Op::tag_create:     return "tag.create";
+    case Op::tag_delete:     return "tag.delete";
+    case Op::branches_list:  return "branch.list";
+    case Op::branch_create:  return "branch.create";
+    case Op::branch_delete:  return "branch.delete";
+    case Op::commit_get:     return "commit.get";
+    case Op::commits_list:   return "commit.list";
+    case Op::compare:        return "commit.compare";
+    case Op::releases_list:  return "release.list";
+    case Op::assets_list:    return "asset.list";
+    case Op::asset_delete:   return "asset.delete";
+    case Op::pr_list:        return "pr.list";
+    case Op::pr_get:         return "pr.get";
+    case Op::pr_create:      return "pr.create";
+    case Op::pr_merge:       return "pr.merge";
+    case Op::pr_close:       return "pr.close";
+    case Op::issue_list:     return "issue.list";
+    case Op::issue_get:      return "issue.get";
+    case Op::issue_create:   return "issue.create";
+    case Op::issue_close:    return "issue.close";
+    case Op::repo_list:      return "repo.list";
+    case Op::repo_update:    return "repo.update";
+    case Op::repo_archive:   return "repo.archive";
+    case Op::release_edit:   return "release.edit";
+    case Op::pr_edit:        return "pr.edit";
+    case Op::pr_reopen:      return "pr.reopen";
+    case Op::pr_comment:     return "pr.comment";
+    case Op::pr_comments:    return "pr.comments";
+    case Op::pr_labels:      return "pr.labels";
+    case Op::issue_edit:     return "issue.edit";
+    case Op::issue_reopen:   return "issue.reopen";
+    case Op::issue_comment:  return "issue.comment";
+    case Op::issue_comments: return "issue.comments";
+    case Op::labels_list:    return "label.list";
+    case Op::label_create:   return "label.create";
+    case Op::label_delete:   return "label.delete";
+    case Op::milestones_list: return "milestone.list";
+    case Op::repo_create:     return "repo.create";
+    case Op::repo_get:        return "repo.get";
+    case Op::repo_delete:     return "repo.delete";
+    case Op::release_delete:  return "release.delete";
+    case Op::asset_upload:    return "asset.upload";
+    case Op::release_create:  return "release.create";
+    case Op::release_get:     return "release.get";
+    case Op::none:           return "none";
+    }
+    return "none";
+}
+
+// --- the operation table (design §4.2) ---------------------------------------------
+
+// How a list says "there is another page" (design §4.2).
+enum class PageStyle : std::uint8_t {
+    none,        // not a list
+    link_next,   // Link: <...>; rel="next" (github)
+    next_header, // X-Next-Page / X-Total-Pages (gitlab)
+    page_param,  // nothing states the end: a short page (or an empty one) ends it
+};
+
+// What a platform's JSON value becomes in gitany's normalized object (design §4.2).
+enum class Conv : std::uint8_t {
+    text,      // a string as is; a number or bool as its spelling; absent -> null
+    id,        // a number or a string -> a string (64-bit ids never lose digits)
+    number,    // a number (or a numeric string) -> a number
+    boolean,   // a bool, "true"/"false", or a number -> a bool
+    first_line,// a multi-line text -> its first line
+    state,     // the platform's vocabulary -> open | closed | merged | other
+    rfc3339,   // the platform's ISO 8601 text -> UTC "YYYY-MM-DDTHH:MM:SSZ"
+    size,      // a number of bytes (number or numeric string) -> a number
+    present,   // non-null and non-empty -> true
+    base_name, // a path's last segment ("o/r" -> "r"; no slash -> the text)
+    dir_name,  // a path's leading segments ("a/b/r" -> "a/b"; no slash -> the text)
+    web_repo,  // a web URL's owner/repository ("…/o/r/-/issues/1" -> "o/r", "…/o/r/blob/x" -> "o/r")
+};
+
+struct FieldMap {
+    std::string_view to;     // the normalized key ("tag")
+    std::string_view from;   // a JSON pointer into the platform's object ("/tag_name"); several separated by `|`: the first that names something
+    Conv            conv = Conv::text;
+};
+
+// Shapes a row states after the mapping: a pull request's `merged` makes its
+// state "merged" whatever the platform's state word says.
+enum class Post : std::uint8_t { none, pr_state, run_state };
+
+// The primitives (design §4.2): what v0.2's plan closures stated in code.
+// A derived variable rendered before the templates, through a vocabulary when
+// it has one (xgit's word -> the platform's; a word with no entry passes as is).
+struct Var {
+    std::string_view name; // "ref", "state"
+    std::string_view tmpl; // "refs/tags/{name}", "{state}": text, {x} replaced raw
+    std::span<const std::pair<std::string_view, std::string_view>> map = {};
+};
+// A body member written only when its variable is given.
+struct BodyField {
+    std::string_view name;         // the platform's member: "private"
+    std::string_view from;         // the variable: "visibility"
+    std::string_view type;         // "" | "string" | "bool" (true iff the variable equals `truth`) | "number"
+    std::string_view truth;        // for "bool"
+    bool            required = false; // the verb refuses when the variable is not given
+};
+// A body member that is an array of a variable's parts.
+struct BodyArray {
+    std::string_view name;  // "labels"
+    std::string_view from;  // "labels"
+    std::string_view split; // ","
+};
+
+// A request header a row sends with every request.
+struct Header {
+    std::string_view name;
+    std::string_view value;
+};
+
+// One request of a multi-step verb (design §4.4): an asset's upload asks where
+// the bytes go (a prepare step), then sends them there. A step is a row's
+// method/path/query/body/headers plus where a later step's url and headers
+// come from — an earlier step's answer, read by a JSON pointer.
+struct Step {
+    std::string_view name;         // "prepare" | "put": what later steps refer to
+    std::string_view method;
+    std::string_view path;         // relative to the base; "" when `url_from` names the url
+    std::string_view query;        // rendered and appended: "name={file}"
+    std::string_view body;         // a template, or "@file" for the asset's bytes
+    std::string_view content_type; // of the bytes; "" = a one-field multipart "file"
+    std::span<const Header> headers;
+    std::string_view url_from;     // "prepare./upload_url": the step, then a pointer into its answer
+    std::string_view url_cut;      // a uri-template suffix cut from that url ("{")
+    std::string_view headers_from; // "prepare./headers": an object of headers the answer names
+    bool            authed = true; // false: the bytes go without the credential (another host)
+};
+
+// What a platform states about a verb (design §4.3). A row says supported;
+// a declaration says why a verb is not; nothing at all is undeclared — a defect
+// in a built-in, an error in a platform file. Refused before any request.
+enum class Support : std::uint8_t { supported, unsupported, planned, undeclared };
+
+struct SupportDecl {
+    Op               op;
+    Support          state;  // unsupported | planned
+    std::string_view reason; // the platform's own fact, said to the user
+};
+
+inline constexpr std::string_view to_string(Support s) {
+    switch (s) {
+    case Support::supported:   return "supported";
+    case Support::unsupported: return "unsupported";
+    case Support::planned:     return "planned";
+    case Support::undeclared:  return "undeclared";
+    }
+    return "undeclared";
+}
+
+using Vars = std::map<std::string, std::string, std::less<>>;
+
+// --- template rendering and field mapping: the mechanism, platform-free ------------
+
+// Percent-encoding of one path segment or query value (RFC 3986 unreserved
+// characters kept). A tag with a slash, a project path used as a GitLab id,
+// a file name with a space: each is ONE segment.
+inline std::string url_encode(std::string_view text) {
+    static constexpr char hex[] = "0123456789ABCDEF";
+    std::string out;
+    out.reserve(text.size() * 3);
+    for (unsigned char c : text) {
+        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' ||
+            c == '_' || c == '.' || c == '~')
+            out.push_back(static_cast<char>(c));
+        else {
+            out.push_back('%');
+            out.push_back(hex[c >> 4]);
+            out.push_back(hex[c & 15]);
+        }
+    }
+    return out;
+}
+
+// The parts of a URL a send decides by: the scheme, the host (lowercase; an
+// address in brackets keeps them) and the port text ("" when none). Parsed
+// the one way every send path reads a URL, because two readers that read one
+// URL differently are a way past the allow-list: tinyhttps takes
+// the text before the first ':' of the authority as the host and counts only
+// digits as the port, so `https://127.0.0.1:8443@api.github.com/user` was host
+// api.github.com to gitany's check and host 127.0.0.1:8443 to the transport,
+// and the credential went to the loopback listener. So the authority — from
+// `://` to the first `/`, `?` or `#` — may carry no `@` (an API URL has no
+// use for userinfo), its port is digits only, and the scheme is a scheme.
+struct UrlAuthority {
+    std::string scheme;
+    std::string host;
+    std::string port;
+};
+inline std::expected<UrlAuthority, std::string> url_authority(std::string_view url) {
+    const auto sep = url.find("://");
+    if (sep == std::string_view::npos) return std::unexpected("no scheme (an API URL is https://…)");
+    auto lower = [](std::string s) {
+        std::ranges::transform(s, s.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        return s;
+    };
+    UrlAuthority a;
+    a.scheme = lower(std::string(url.substr(0, sep)));
+    if (a.scheme.empty() || !std::isalpha(static_cast<unsigned char>(a.scheme.front())) ||
+        a.scheme.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789+-.") != std::string::npos)
+        return std::unexpected("the scheme is not a URL scheme");
+    const auto rest       = url.substr(sep + 3);
+    const auto authority  = rest.substr(0, rest.find_first_of("/?#"));
+    std::string_view tail = authority;
+    if (authority.empty()) return std::unexpected("no host");
+    if (authority.find('@') != std::string_view::npos) return std::unexpected("the URL carries userinfo ('user@host'), which an API URL never does");
+    if (authority.front() == '[') { // an IP address: the host runs to the closing bracket
+        const auto close = authority.find(']');
+        if (close == std::string_view::npos) return std::unexpected("an address in brackets is not closed");
+        a.host = lower(std::string(authority.substr(0, close + 1)));
+        tail   = authority.substr(close + 1);
+    } else {
+        const auto colon = authority.find(':');
+        a.host = lower(std::string(authority.substr(0, colon)));
+        tail   = colon == std::string_view::npos ? std::string_view{} : authority.substr(colon);
+    }
+    if (a.host.empty()) return std::unexpected("no host");
+    if (!tail.empty()) {
+        if (tail.front() != ':') return std::unexpected("text after the host that is not a port");
+        a.port = std::string(tail.substr(1));
+        if (a.port.empty() || a.port.find_first_not_of("0123456789") != std::string::npos) return std::unexpected("the port is not a number");
+    }
+    return a;
+}
+
+inline bool is_raw_number(std::string_view name) { return !name.empty() && name.front() == '#'; }
+
+// {name} -> encoded segment / value; {#name} -> raw; {project} -> "owner%2Frepo".
+// {=name} -> in a body, the value as the inside of a string literal (escaped,
+// unquoted): the way two values join inside one literal. Raw text there let an
+// answer's quote close the string and open a member of its own.
+// `{{` and `}}` are a literal brace: a JSON body is written once, with its
+// own braces doubled (R"({{"tag_name":{tag}}})").
+// A name the vars lack is an internal error (a row and a flow disagree: a bug).
+inline std::expected<std::string, Error> render(std::string_view text, const Vars& vars, int kind /* 0 path, 1 query, 2 body */) {
+    std::string out;
+    out.reserve(text.size() + 32);
+    for (std::size_t i = 0; i < text.size();) {
+        const char c = text[i];
+        if (c != '{' && c != '}') { // a literal run, up to the next brace
+            const auto next = text.find_first_of("{}", i);
+            const auto stop = next == std::string_view::npos ? text.size() : next;
+            out.append(text.substr(i, stop - i));
+            i = stop;
+            continue;
+        }
+        if (c == '}') { // `}}` is a literal closing brace; a single one is a stray, kept
+            out.push_back('}');
+            i += (i + 1 < text.size() && text[i + 1] == '}') ? 2 : 1;
+            continue;
+        }
+        if (i + 1 < text.size() && text[i + 1] == '{') { // `{{` opens a JSON object literally
+            out.push_back('{');
+            i += 2;
+            continue;
+        }
+        const auto close = text.find('}', i + 1);
+        if (close == std::string_view::npos)
+            return std::unexpected(Error{ErrCode::Internal, std::format("template '{}' has an unterminated placeholder", text),
+                                         "this is a bug in an OpSpec row"});
+        std::string name(text.substr(i + 1, close - i - 1));
+        const bool raw = is_raw_number(name);
+        const bool inner = !raw && !name.empty() && name.front() == '=';
+        if (raw || inner) name.erase(name.begin());
+        if (name == "project") {
+            const auto o = vars.find("owner"), r = vars.find("repo");
+            if (o == vars.end() || r == vars.end())
+                return std::unexpected(Error{ErrCode::Internal, "template uses {project} without owner/repo", "this is a bug in a flow"});
+            out.append(url_encode(o->second + "/" + r->second)); // already one segment
+            i = close + 1;
+            continue;
+        }
+        const auto it = vars.find(name);
+        if (it == vars.end())
+            return std::unexpected(Error{ErrCode::Internal, std::format("template '{}' wants {{{}}}, which the flow did not give", text, name),
+                                     "this is a bug in an OpSpec row or its flow"});
+        if (raw) out.append(it->second);
+        else if (inner) {
+            if (kind != 2)
+                return std::unexpected(Error{ErrCode::Internal, std::format("template '{}' uses {{={}}} outside a body", text, name),
+                                         "this is a bug in an OpSpec row"});
+            const auto literal = nlohmann::json(it->second).dump();
+            out.append(std::string_view(literal).substr(1, literal.size() - 2)); // the quotes go, the escapes stay
+        } else if (kind == 2) out.append(nlohmann::json(it->second).dump());
+        else out.append(url_encode(it->second));
+        i = close + 1;
+    }
+    return out;
+}
+
+// A derived variable's template (Var::tmpl): text, {x} replaced by the value raw
+// ("" when the vars lack it) — a ref is spelled "refs/tags/" around a name, a
+// template of JSON values cannot say that.
+inline std::string render_text(std::string_view text, const Vars& vars) {
+    std::string out;
+    out.reserve(text.size() + 16);
+    for (std::size_t i = 0; i < text.size();) {
+        if (text[i] != '{') {
+            out.push_back(text[i++]);
+            continue;
+        }
+        const auto close = text.find('}', i + 1);
+        if (close == std::string_view::npos) {
+            out.append(text.substr(i));
+            break;
+        }
+        const auto it = vars.find(text.substr(i + 1, close - i - 1));
+        if (it != vars.end()) out.append(it->second);
+        i = close + 1;
+    }
+    return out;
+}
+
+// A JSON pointer ("/commit/message") read without exceptions: absent or
+// mistyped -> null.
+inline const nlohmann::json& at_pointer(const nlohmann::json& j, std::string_view pointer) {
+    static const nlohmann::json nil = nlohmann::json(nullptr);
+    const nlohmann::json* cur = &j;
+    std::size_t             i = 0;
+    while (i < pointer.size()) {
+        if (pointer[i] != '/' || !cur->is_object()) return nil;
+        const auto slash = pointer.find('/', ++i);
+        const auto token = pointer.substr(i, slash == std::string_view::npos ? std::string_view::npos : slash - i);
+        std::string key; // ~1 is '/', ~0 is '~'
+        for (std::size_t k = 0; k < token.size(); ++k) {
+            if (token[k] == '~' && k + 1 < token.size() && token[k + 1] == '0') { key += '~'; ++k; }
+            else if (token[k] == '~' && k + 1 < token.size() && token[k + 1] == '1') { key += '/'; ++k; }
+            else key += token[k];
+        }
+        const auto found = cur->find(key);
+        if (found == cur->end()) return nil;
+        cur = &*found;
+        if (slash == std::string_view::npos) break;
+        i = slash; // the next token opens with that slash
+    }
+    return *cur;
+}
+
+// Seconds since the epoch -> UTC "YYYY-MM-DDTHH:MM:SSZ" (Howard Hinnant's
+// civil-from-days; floor division, so dates before 1970 read too).
+inline std::string format_epoch(long long secs) {
+    long long days = secs / 86400;
+    long long rem  = secs % 86400;
+    if (rem < 0) { rem += 86400; --days; }
+    const long long z = days + 719468;
+    const long long era = (z >= 0 ? z : z - 146096) / 146097;
+    const unsigned doe = static_cast<unsigned>(z - era * 146097);
+    const unsigned yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    const long long yy = static_cast<long long>(yoe) + era * 400;
+    const unsigned doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    const unsigned mp = (5 * doy + 2) / 153;
+    const unsigned dd = doy - (153 * mp + 2) / 5 + 1;
+    const unsigned mm = mp < 10 ? mp + 3 : mp - 9;
+    return std::format("{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z", yy + (mm <= 2 ? 1 : 0), mm, dd, rem / 3600, (rem % 3600) / 60, rem % 60);
+}
+
+// ISO 8601 with an optional fraction and offset -> seconds since the epoch,
+// UTC. Nothing when the text does not read as a date.
+inline std::optional<long long> epoch_seconds(std::string_view text) {
+    auto digits = [&](std::size_t pos, int n) {
+        int v = 0;
+        for (std::size_t k = 0; k < static_cast<std::size_t>(n); ++k) {
+            if (pos + k >= text.size() || !std::isdigit(static_cast<unsigned char>(text[pos + k]))) return -1;
+            v = v * 10 + (text[pos + k] - '0');
+        }
+        return v;
+    };
+    auto fixed = [&](std::size_t pos, char c) { return pos < text.size() && text[pos] == c; };
+    const int y = digits(0, 4);
+    if (y < 0 || !fixed(4, '-')) return std::nullopt;
+    const int mo = digits(5, 2), d = digits(8, 2);
+    if (mo < 1 || mo > 12 || !fixed(7, '-') || d < 1 || d > 31) return std::nullopt;
+    int h = 0, mi = 0, s = 0, off = 0;
+    std::size_t pos = 10;
+    if (pos < text.size() && (text[pos] == 'T' || text[pos] == ' ' || text[pos] == 't')) {
+        h = digits(pos + 1, 2);
+        mi = digits(pos + 4, 2);
+        if (h < 0 || !fixed(pos + 3, ':') || mi < 0) return std::nullopt;
+        pos += 6;
+        if (fixed(pos, ':')) {
+            s = digits(pos + 1, 2);
+            if (s < 0) return std::nullopt;
+            pos += 3;
+        }
+        if (fixed(pos, '.')) { // the fraction is dropped
+            std::size_t k = pos + 1;
+            while (k < text.size() && std::isdigit(static_cast<unsigned char>(text[k]))) ++k;
+            pos = k;
+        }
+        if (pos < text.size() && (text[pos] == 'Z' || text[pos] == 'z')) ++pos;
+        else if (pos < text.size() && (text[pos] == '+' || text[pos] == '-')) {
+            const char sign = text[pos];
+            const int oh = digits(pos + 1, 2);
+            int om = 0;
+            std::size_t after = pos + 3;
+            if (fixed(after, ':')) { om = digits(after + 1, 2); after += 3; } else om = digits(pos + 3, 2);
+            if (oh < 0 || om < 0) return std::nullopt;
+            off = oh * 3600 + om * 60;
+            if (sign == '-') off = -off;
+            pos = after;
+        }
+    }
+    const bool leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+    static constexpr int cum[] = {0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334};
+    // `days` counts from 0000-01-01; the epoch is 719527 days later (measured:
+    // 1970*365 + 477 leap days among 1..1969).
+    const long long days = static_cast<long long>(y) * 365 + (y - 1) / 4 - (y - 1) / 100 + (y - 1) / 400 + cum[mo - 1] +
+                           (mo > 2 && leap ? 1 : 0) + d - 1 - 719527; // days since 1970-01-01: the civil count starts at year 0
+    return days * 86400 + h * 3600 + mi * 60 + s - off;
+}
+
+// The platform's ISO 8601 text -> UTC "YYYY-MM-DDTHH:MM:SSZ". Unparseable text
+// is returned as is: a platform's spelling is never dropped, only normalized
+// when it reads.
+inline std::string rfc3339(std::string_view text) {
+    const auto secs = epoch_seconds(text);
+    return secs ? format_epoch(*secs) : std::string(text);
+}
+
+inline std::string first_line(std::string_view text) {
+    const auto nl = text.find_first_of("\r\n");
+    return std::string(nl == std::string_view::npos ? text : text.substr(0, nl));
+}
+
+// One value through one conversion; the result is null when the platform
+// states nothing for it.
+inline nlohmann::json convert(const nlohmann::json& v, Conv c) {
+    if (v.is_null()) return nullptr;
+    switch (c) {
+    case Conv::text:
+        if (v.is_string()) return v.get<std::string>();
+        if (v.is_number() || v.is_boolean()) return v.dump();
+        return nullptr;
+    case Conv::id:
+        if (v.is_string()) return v.get<std::string>();
+        if (v.is_number()) return v.dump();
+        return nullptr;
+    case Conv::number:
+    case Conv::size: {
+        if (v.is_number()) return v;
+        if (v.is_string()) {
+            const auto& s = v.get_ref<const std::string&>();
+            if (s.empty()) return nullptr;
+            auto parsed = nlohmann::json::parse(s, nullptr, false);
+            if (parsed.is_number()) return parsed;
+        }
+        return nullptr;
+    }
+    case Conv::boolean:
+        if (v.is_boolean()) return v.get<bool>();
+        if (v.is_number()) return v.get<double>() != 0.0;
+        if (v.is_string()) {
+            const auto& s = v.get_ref<const std::string&>();
+            if (s == "true") return true;
+            if (s == "false") return false;
+        }
+        return nullptr;
+    case Conv::first_line:
+        if (v.is_string()) return first_line(v.get_ref<const std::string&>());
+        return nullptr;
+    case Conv::state: {
+        if (!v.is_string()) return nullptr;
+        std::string s = v.get<std::string>();
+        std::ranges::transform(s, s.begin(), [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+        if (s == "opened" || s == "open") return "open";
+        if (s == "closed") return "closed";
+        if (s == "merged") return "merged";
+        return "other";
+    }
+    case Conv::rfc3339:
+        if (v.is_string()) return rfc3339(v.get_ref<const std::string&>());
+        return nullptr;
+    case Conv::present:
+        if (v.is_string()) return !v.get_ref<const std::string&>().empty();
+        if (v.is_array() || v.is_object()) return !v.empty();
+        return true;
+    case Conv::base_name:
+    case Conv::dir_name: {
+        if (!v.is_string()) return nullptr;
+        const auto& s    = v.get_ref<const std::string&>();
+        const auto  slash = s.rfind('/');
+        if (c == Conv::base_name) return slash == std::string::npos ? s : s.substr(slash + 1);
+        return slash == std::string::npos ? s : s.substr(0, slash);
+    }
+    case Conv::web_repo: {
+        // From a web URL, owner/repository: the path up to "/-/" (GitLab spells
+        // its sub-pages there), else the first two segments (github, gitee,
+        // gitcode). The scheme+host is dropped first; a URL without a path
+        // names no repository.
+        if (!v.is_string()) return nullptr;
+        const auto& s      = v.get_ref<const std::string&>();
+        const auto  scheme = s.find("://");
+        const auto  slash  = s.find('/', scheme == std::string::npos ? 0 : scheme + 3);
+        if (scheme == std::string::npos || slash == std::string::npos) return nullptr;
+        auto       path = std::string_view(s).substr(slash + 1);
+        const auto sub  = path.find("/-/");
+        if (sub != std::string_view::npos) path = path.substr(0, sub);
+        const auto first  = path.find('/');
+        const auto owner  = path.substr(0, first);
+        const auto second = first == std::string_view::npos ? std::string_view::npos : path.find('/', first + 1);
+        const auto name   = second == std::string_view::npos ? path.substr(first + 1) : path.substr(first + 1, second - first - 1);
+        if (owner.empty() || name.empty()) return nullptr;
+        return nlohmann::json(std::string(owner) + "/" + std::string(name));
+    }
+    }
+    return nullptr;
+}
+
+// A platform object through a field map: the normalized object, every `to`
+// key present (null when the platform states nothing — an empty pointer says
+// the platform has no such field at all, so the key stays and reads null).
+inline nlohmann::json map_fields(const nlohmann::json& item, std::span<const FieldMap> fields, Post post = Post::none) {
+    nlohmann::json out = nlohmann::json::object();
+    for (const auto& f : fields) {
+        nlohmann::json v = nullptr; // the first of `from`'s pointers that names something
+        for (std::size_t at = 0; !f.from.empty() && at <= f.from.size();) {
+            const auto bar = f.from.find('|', at);
+            const auto one = f.from.substr(at, (bar == std::string_view::npos ? f.from.size() : bar) - at);
+            if (one.empty()) break;
+            v = at_pointer(item, one);
+            if (!v.is_null()) break;
+            at = bar == std::string_view::npos ? f.from.size() + 1 : bar + 1;
+        }
+        out[std::string(f.to)] = convert(v, f.conv);
+    }
+    // A merged pull request is stated either way: by a merged-at time (GitHub,
+    // Gitee) or by the state word (GitLab). `merged` is null for an issue or an
+    // open pull request, so value() would throw on it; nothing here throws (an
+    // answer is data, never an exception).
+    if (post == Post::pr_state) {
+        const auto m = out.find("merged");
+        if (m != out.end() && m->is_boolean() && m->get<bool>()) out["state"] = "merged";
+        else if (out["state"] == "merged") out["merged"] = true;
+    }
+    // The execution words both ways (design §3.1): the platform's status
+    // folds to queued | running | done, and the conclusion follows where the
+    // platform states it in the same word (gitlab) or beside it (github).
+    if (post == Post::run_state) {
+        static constexpr std::pair<std::string_view, std::pair<std::string_view, std::string_view>> words[]{
+            {"queued", {"queued", "none"}},      {"in_progress", {"running", "none"}}, {"completed", {"done", ""}},
+            {"success", {"done", "success"}},    {"failure", {"done", "failure"}},     {"cancelled", {"done", "cancelled"}},
+            {"canceled", {"done", "cancelled"}}, {"skipped", {"done", "skipped"}},
+            {"created", {"queued", "none"}},     {"pending", {"queued", "none"}},      {"waiting_for_resource", {"queued", "none"}},
+            {"preparing", {"queued", "none"}},   {"running", {"running", "none"}},     {"manual", {"queued", "none"}},
+            {"scheduled", {"queued", "none"}},   {"failed", {"done", "failure"}},
+        };
+        const auto w = out.find("status");
+        if (w != out.end() && w->is_string()) {
+            const auto& word = w->get_ref<const std::string&>();
+            for (const auto& [raw, to] : words)
+                if (raw == word) {
+                    w->get_ref<std::string&>() = std::string(to.first);
+                    if (!to.second.empty()) out["conclusion"] = std::string(to.second);
+                    break;
+                }
+        }
+        const auto c = out.find("conclusion");
+        if (c != out.end() && c->is_null()) *c = "none";
+    }
+    return out;
+}
+
+// The value a flow gave, "" when it gave none: a closure assembling a body
+// from the flags that were given reads the optional ones through this.
+inline std::string_view var(const Vars& vars, std::string_view key) {
+    const auto it = vars.find(key);
+    return it == vars.end() ? std::string_view{} : std::string_view(it->second);
+}
+
+// One registry row = one platform: default base, the API path a self-managed
+// host keeps, the auth header form, the capability flags, the status an
+// authentication failure answers (403 on github is rate limiting too).
+struct RateLimitFacts {
+    std::string_view remaining_header; // "" when the platform states none
+    std::string_view reset_header;
+    std::string_view limit_header;
+    double          default_rps = 2.0; // the token bucket until a response teaches better
+    double          burst       = 5.0;
+};
+
+// What a page states itself by when the style is PageStyle::next_header: the header naming
+// the next page, the one naming the last, the one naming the current (the names
+// lived in the core, and they were one platform's).
+struct PagingFacts {
+    std::string_view next_header;
+    std::string_view total_header;
+    std::string_view page_header;
+};
+
+struct BackendDesc {
+    std::string_view id;
+    std::string_view api_base;
+    std::string_view api_path;
+    std::string_view auth_header;
+    Capabilities     caps;
+    std::string_view web_host;    // the platform's own site: github.com, gitlab.com, …
+    RateLimitFacts   rate_limit;
+    // a platform file's allow-list, the hosts its tokens may reach
+    // (design §4.2); empty for a built-in, whose token goes to its api_base's host.
+    std::span<const std::string_view> hosts;
+    // Where a built-in's assets are uploaded, as a prefix of the site's host
+    // (github's "uploads." makes uploads.github.com, and
+    // uploads.<instance> for a self-managed one. The token may reach that
+    // host beside the API's; the upload step needs it there ("you'll still
+    // need to pass your authentication to be able to upload an asset", GitHub
+    // docs). Empty: the platform's assets go to its API host alone.
+    std::string_view upload_host_prefix;
+    PagingFacts      paging;
+};
+
+// The measured table (design §3.1). "measured" means a request was sent and
+// the status read; everything else is marked so, and a flag that says
+// "unverified" makes the adapter demand the explicit --allow-query-auth
+// acknowledgement instead of silently sending a token the wrong way.
+// The resource × verb bits (design §3.1): every general verb is an
+// OpSpec row in its partition and reaches `Backend::verbs()` through `ops()`;
+// a verb still reached through a function would carry its bit here (none of
+// the general ones after the conversion), so all three masks are none.
+inline constexpr std::uint64_t ops_github = static_cast<std::uint64_t>(Op::none);
+inline constexpr std::uint64_t ops_gitlab = ops_github;
+// gitee and gitcode publish no compare endpoint, and nothing verified says a
+// pull request can be closed through the API: both have no row, and a verb
+// with no row is refused.
+inline constexpr std::uint64_t ops_gitee_like = static_cast<std::uint64_t>(Op::none);
+inline const std::span<const BackendDesc> builtins() {
+    static const std::array<BackendDesc, 4> rows = {{
+        // header form measured (gtc, api.github.com); release delete by id.
+        // 5000/h per token (X-RateLimit-*); the bucket takes a tenth as its
+        // steady rate until the headers teach the real one (design §7.3).
+        // Release assets are uploaded to uploads.github.com with the same
+        // credential (GitHub docs on uploads): the prefix below says so.
+        {"github", "https://api.github.com", "/api/v3", "Authorization: Bearer",
+         {true, true, true, false, false, true, "Authorization: Bearer", ops_github},
+         "github.com", {"X-RateLimit-Remaining", "X-RateLimit-Reset", "X-RateLimit-Limit", 1.0, 10.0},
+         {}, "uploads."},
+        // header form measured against api.gitcode.com (GET /user): Bearer -> 200.
+        // No release-delete endpoint in the published API reference (2026-12).
+        // The limit is not published: a 429 teaches the bucket (design §7.3).
+        {"gitcode", "https://api.gitcode.com/api/v5", "/api/v5", "Authorization: Bearer",
+         {true, true, false, false, false, true, "Authorization: Bearer", ops_gitee_like},
+         "gitcode.com", {"", "", "", 2.0, 5.0}},
+        // header form UNVERIFIED (design §8.1): the documented alternative is
+        // "Authorization: token <access_token>"; nothing has been measured.
+        // X-RateLimit-* names are the v5 swagger's; not yet read from a response.
+        {"gitee", "https://gitee.com/api/v5", "/api/v5", "Authorization: token",
+         {true, true, true, false, false, false, "Authorization: token", ops_gitee_like},
+         "gitee.com", {"X-RateLimit-Remaining", "X-RateLimit-Reset", "X-RateLimit-Limit", 2.0, 5.0}},
+        // header form per GitLab docs (PRIVATE-TOKEN); release delete by tag.
+        // RateLimit-* headers come with a 429; the steady limit is not published.
+        {"gitlab", "https://gitlab.com/api/v4", "/api/v4", "PRIVATE-TOKEN",
+         {true, true, true, false, false, true, "PRIVATE-TOKEN", ops_gitlab},
+         "gitlab.com", {"RateLimit-Remaining", "RateLimit-Reset", "RateLimit-Limit", 2.0, 5.0}, {}, {},
+         {"X-Next-Page", "X-Total-Pages", "X-Page"}},
+    }};
+    return rows;
+}
+// A built-in by id; nullptr for any other (a file's platform is found through
+// the primary interface's `find`).
+inline const BackendDesc* find_builtin(std::string_view id) {
+    for (const auto& r : builtins())
+        if (r.id == id) return &r;
+    return nullptr;
+}
+
+
+// The platform's site host (or the account's own host) as a target spells it.
+inline std::string web_host(const BackendDesc& desc, std::string_view host_override = {}) {
+    return host_override.empty() ? std::string(desc.web_host) : std::string(host_override);
+}
+
+struct Request {
+    std::string                        method = "GET";
+    std::string                        url;
+    std::map<std::string, std::string> headers;
+    std::string                        body;
+    // A redirect re-sends every header, a credential included, to whatever
+    // host the Location names (tinyhttps copies the request). So it is off
+    // unless the request carries no credential and a CDN hop is normal
+    // (release asset downloads).
+    bool follow_redirects = false;
+    // A raw-byte stream (run logs, design §3.1) wants the platform's 3xx
+    // back as the answer — the authed hop never follows it (the credential
+    // stays on the platform's host); core fetches the Location itself.
+    bool expect_redirect = false;
+    // A PEM file of roots to trust beside the system's own (design §8.5):
+    // the account's host rule or GITANY_CA_FILE, for a private CA. Empty = none.
+    std::string ca_file;
+    // GET/HEAD/PUT/DELETE are idempotent (RFC 9110 §9.2.2); POST and PATCH
+    // are not, and a transport failure after sending them leaves the remote
+    // state unknown (design §7.5).
+    bool idempotent() const { return method != "POST" && method != "PATCH"; }
+};
+
+// The transport's answer in this module's own vocabulary — what a plan's
+// parse_* consumes. `body_complete=false` means a truncated read: the status
+// was the server's, the body was not (tinyhttps states this; a fake must too).
+// Headers are the platform's, as received; pagination and the rate limiter
+// read them (Link, X-Next-Page, X-RateLimit-*, Retry-After).
+struct HttpResponseLike {
+    int                                              status = 0;
+    std::string                                      body;
+    bool                                             body_complete = true;
+    std::vector<std::pair<std::string, std::string>> headers;
+    long                                             elapsed_ms = 0;
+
+    // The last header of that name, whatever its case; "" when absent.
+    std::string header(std::string_view name) const {
+        auto lower = [](std::string s) {
+            std::ranges::transform(s, s.begin(), [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+            return s;
+        };
+        const std::string wanted = lower(std::string(name));
+        std::string out;
+        for (const auto& [k, v] : headers)
+            if (lower(k) == wanted) out = v;
+        return out;
+    }
+};
+
+// A tag or a branch: a name pointing at a commit.
+struct Ref {
+    std::string name;
+    std::string sha;
+    bool        protected_ = false;
+};
+
+struct Commit {
+    std::string sha;
+    std::string summary;   // the message's first line
+    std::string author;    // a name, as the platform states it
+    std::string date;      // the platform's ISO 8601 text, as is
+    std::string html_url;
+};
+
+struct Compare {
+    std::string  status; // "ahead" | "behind" | "identical" | "diverged" (github's words; others mapped)
+    long         ahead = 0;
+    long         behind = 0;
+    std::vector<Commit> commits; // the ones `head` adds
+};
+
+// An asset of a release, as the platform lists it.
+struct Asset {
+    std::string    name;
+    std::string    id;         // the platform's asset id, "" when it names assets by name only
+    std::string    release_id; // gitee-like platforms: the release an attachment hangs under
+    std::string    url;        // the download url the platform states, "" when none
+    std::uint64_t  size = 0;
+};
+
+// A pull request (GitLab: a merge request) or an issue, in one shape: `id` is
+// the platform's own id, `number` what its web UI puts in the path.
+struct Discussion {
+    std::string id;
+    std::string number;
+    std::string title;
+    std::string state;     // open | closed | merged, in the platform's words
+    std::string user;
+    std::string head;      // pr only: the source branch
+    std::string base;      // pr only: the target branch
+    bool        merged = false;
+    std::string html_url;
+};
+
+// One row = one request shape + how its answer is read. Templates: in `path`
+// every {name} is ONE percent-encoded segment; in `query` {name} is an encoded
+// value and {#name} a raw one (a number); in `body` {name} is a JSON string
+// literal and {#name} a raw token. `{{` and `}}` are literal braces. The
+// special name {project} is the repository as one segment with its slash
+// encoded ("owner%2Frepo": GitLab's project id).
+//
+// The vars a flow gives: owner, repo, tag, sha, ref, number, name, file, id;
+// limit and page (numbers); state, title, body, head, base, description,
+// visibility, color, labels. A row asks for the ones it needs by name.
+//
+// The escape hatch (design §4.2): a shape a row's templates cannot state — an
+// upload's pre-signed hop, a repository created under a numeric namespace, a
+// body assembled from the flags that were given — keeps a function in `plan`
+// or `parse`. A row carrying one states in a comment why no template can.
+struct Request;
+// A header every request of the row carries: the platform's Accept and API
+// version, the Content-Type a JSON body needs. The credential is never here.
+struct OpSpec {
+    Op                        op;
+    std::string_view          method;
+    std::string_view          path;
+    std::string_view          query;     // "" | "per_page={#limit}&page={#page}"
+    std::string_view          body;      // "" | R"({{"tag_name":{tag}}})"
+    PageStyle                 page = PageStyle::none;
+    std::string_view          items;     // "" = the answer IS the array/object | "/items" = where it sits
+    std::span<const FieldMap> fields;    // platform object -> normalized object
+    Post                      post = Post::none;
+    // An item that has this pointer (GitHub's issues feed marks pull requests
+    // with a `pull_request` object) is skipped by a list.
+    std::string_view          skip_when_present;
+    // An array of objects inside the item ("commits" of a compare, "assets" of
+    // a release) mapped item by item with its own field map.
+    std::string_view          nested_to;
+    std::string_view          nested_from;
+    std::span<const FieldMap> nested_fields;
+    std::span<const Header>   headers;    // sent with every request of the row
+    // the primitives (design §4.2). `when` picks the row among those of
+    // one op: "owner" applies when the variable is given, "!owner" when it is
+    // not. `vars` are derived before the templates render; `body_fields` and
+    // `body_arrays` assemble the body from what was given, instead of `body`.
+    std::string_view          when;
+    std::span<const Var>      vars;
+    std::span<const BodyField> body_fields;
+    std::span<const BodyArray> body_arrays;
+    // a multi-step verb (asset.upload) states its steps instead of
+    // method/path; `uploaded_url_pointer` is where the last step's answer names
+    // the asset's url ("" = the platform states none: the file's name is reported).
+    std::span<const Step>     steps;
+    std::string_view          uploaded_url_pointer;
+    // a search row stamps this value into every item's "kind" — one
+    // shape across kinds, the item carries which it is (design §3.1).
+    std::string_view          stamp;
+};
+
+// The interface the core drives. Plans are pure: they build requests and
+// parse responses, no I/O — which is what makes the partitions testable
+// against fakes without a network.
+class Backend {
+public:
+    virtual ~Backend() = default;
+    virtual std::string_view id() const   = 0;
+    virtual Capabilities     caps() const = 0;
+    // The API base every row's path is relative to (the platform's own, or an
+    // account's host): what gitany.core prefixes a rendered path with.
+    virtual const std::string& base() const = 0;
+
+    // --- the operation table (design §4.2). A partition states its
+    // verbs as rows; the core finds a row by op and renders it. A verb with
+    // no row falls back to the plan_*/parse_* pair below while a partition
+    // is being converted; when all four are rows, the pairs go.
+    virtual std::span<const OpSpec> ops() const { return {}; }
+    // The row of an op whose `when` holds for these variables; the first one.
+    const OpSpec* row(Op op, const Vars& vars = {}) const {
+        for (const auto& r : ops()) {
+            if (r.op != op || !holds(r.when, vars)) continue;
+            return &r;
+        }
+        return nullptr;
+    }
+    // "" always; "x" when x is given; "!x" when x is not.
+    static bool holds(std::string_view when, const Vars& vars) {
+        if (when.empty()) return true;
+        const bool negated = when.front() == '!';
+        const auto  name   = std::string_view(when).substr(negated ? 1 : 0);
+        const auto  it     = vars.find(name);
+        const bool  given  = it != vars.end() && !it->second.empty();
+        return negated ? !given : given;
+    }
+    // The verbs the platform declares it does not serve, with the fact
+    // (design §4.3). Every op of the catalog is a row or a declaration.
+    virtual std::span<const SupportDecl> support() const { return {}; }
+    // The names a next-header page states itself by (PagingFacts); none where no row pages so.
+    virtual PagingFacts paging() const { return {}; }
+    std::pair<Support, std::string_view> support_of(Op op) const {
+        if (row(op)) return {Support::supported, std::string_view{}};
+        for (const auto& d : support())
+            if (d.op == op) return {d.state, d.reason};
+        return {Support::undeclared, std::string_view{}};
+    }
+    // Every verb the platform serves: the registry's bits (function-backed
+    // verbs) plus the rows' ops. One place, no second list to drift.
+    virtual std::uint64_t verbs() const {
+        std::uint64_t bits = caps().verbs;
+        for (const auto& r : ops()) bits |= static_cast<std::uint64_t>(r.op);
+        return bits;
+    }
+
+    // A JSON string literal: titles and bodies come from the user, and may
+    // carry quotes and newlines.
+    static std::string quote(std::string_view text) { return nlohmann::json(text).dump(); }
+
+};
+
+// --- JSON helpers (not platform knowledge: just reading) ----------------------
+
+// Parses without exceptions; unreadable text answers a discarded value, and
+// every jstr/jfind below treats "absent" and "wrong type" alike.
+inline nlohmann::json parse_json(std::string_view body) {
+    return nlohmann::json::parse(body, nullptr, /*allow_exceptions=*/false, /*ignore_comments=*/true);
+}
+
+// A nested object by key, or a null value when absent or not an object: for
+// reading "commit.sha" without an assertion on a const json.
+inline const nlohmann::json& jsub(const nlohmann::json& j, std::string_view key) {
+    static const nlohmann::json nil = nlohmann::json(nullptr);
+    if (!j.is_object()) return nil;
+    const auto it = j.find(key);
+    return it != j.end() && it->is_object() ? *it : nil;
+}
+
+// A field as text: a string as itself, a number or bool as its JSON spelling
+// (an id may be either), anything else — or absent — as "".
+inline std::string jstr(const nlohmann::json& j, std::string_view key) {
+    if (!j.is_object()) return {};
+    const auto it = j.find(key);
+    if (it == j.end()) return {};
+    if (it->is_string()) return it->get<std::string>();
+    if (it->is_number() || it->is_boolean()) return it->dump();
+    return {};
+}
+
+} // namespace gitany::backend

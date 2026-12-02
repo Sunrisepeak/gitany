@@ -1,0 +1,436 @@
+// gitany.schema — the command catalog (design §3.1): the one table the
+// command tree is generated from, `--help` describes, `gitany schema` prints and
+// the completion offers. A verb is one row: its op, its output shape, whether
+// it is destructive (needs --yes off a terminal) and whether it can be
+// rehearsed (--dry-run). Adding a verb is a row here plus the platform rows
+// in the partitions (design §4.2) — gitany.core and gitany.output do not change.
+
+export module gitany.schema;
+
+import std;
+import mcpplibs.cmdline;
+import nlohmann.json;
+import gitany.backend;
+import gitany.output;
+
+namespace cl = mcpplibs::cmdline;
+
+export namespace gitany::schema {
+
+struct Arg {
+    std::string_view name;
+    std::string_view help;
+    bool             required   = true;
+    bool             repeatable = false;
+};
+
+struct Opt {
+    std::string_view                name;
+    char                            short_name = '\0';
+    std::string_view                value_name;
+    std::string_view                help;
+    std::span<const std::string_view> values;  // a closed set, when it has one
+    bool                            required = false; // refused before any request when missing
+};
+
+// How a verb's flow is run: "op" is the generic pipeline on the verb's op; the
+// others are the flows gitany.core composes (an ensure, a fetch-then-delete, an
+// upload's two hops).
+enum class Flow : std::uint8_t { op, repo_create, repo_get, repo_delete, repo_set_default, ref_create, asset_upload, asset_verify,
+                                 asset_download, asset_delete, release_create, release_get, release_edit, release_delete };
+
+struct Verb {
+    std::string_view name;
+    backend::Op      op = backend::Op::none;
+    std::string_view doc;
+    std::string_view shape;   // "release[]" | "release" | "action" | "requests" | "upload" | "verify" | "steps" | "raw" | "none"
+    Flow             flow = Flow::op;
+    bool             destructive = false; // --yes when stdin is not a terminal
+    bool             dry_run     = false; // a write verb: the plan is the answer
+    bool             needs_repo  = true;  // -R applies
+    std::span<const Arg> args;
+    std::span<const Opt> opts;
+};
+
+struct Noun {
+    std::string_view      name;
+    std::string_view      doc;
+    std::span<const Verb> verbs;
+};
+
+namespace rows {
+
+inline constexpr std::string_view state_values[] = {"open", "closed", "all"};
+inline constexpr std::string_view on_exists_values[] = {"skip", "fail"};
+inline constexpr std::string_view visibility_values[] = {"public", "private"};
+inline constexpr std::string_view bool_values[] = {"true", "false"};
+
+inline constexpr Opt state_opt{"state", '\0', "open|closed|all", "what a list shows (default open)", state_values};
+inline constexpr Opt limit_opt{"limit", 'L', "N", "the most items a list shows (0 = every page, bounded by --max-pages)", {}};
+inline constexpr Opt page_opt{"page", '\0', "N", "the first page a list reads", {}};
+inline constexpr Opt max_pages_opt{"max-pages", '\0', "N", "the most pages a list reads (default 100)", {}};
+inline constexpr Opt ref_opt{"ref", '\0', "branch|sha", "what the new tag or branch points at", {}};
+inline constexpr Opt org_opt{"org", '\0', "owner", "the organization to list or create in (default: the account's own)", {}};
+inline constexpr Opt on_exists_opt{"on-exists", '\0', "skip|fail", "what `create` does when the object exists: reuse it (skip, default) or fail (8)", on_exists_values};
+inline constexpr Opt title_opt{"title", 't', "text", "the title", {}};
+inline constexpr Opt body_opt{"body", 'b', "text", "the text (markdown)", {}};
+inline constexpr Opt body_file_opt{"body-file", 'F', "FILE|-", "the text from a file, or stdin", {}};
+inline constexpr Opt labels_opt{"labels", 'l', "a,b", "the labels to add (required)", {}, true}; // without them the verb has nothing to write
+inline constexpr Opt tag_opt{"tag", 'T', "tag", "the release's tag", {}};
+inline constexpr Opt manifest_opt{"manifest", 'm', "FILE", "the manifest: JSON lines or an array of {file, sha256|xxh64}", {}};
+inline constexpr Opt out_opt{"out", 'o', "PATH", "where the download lands (default: the file's name)", {}};
+inline constexpr Opt description_opt{"description", 'd', "text", "the description", {}};
+inline constexpr Opt visibility_opt{"visibility", '\0', "public|private", "who can see it", visibility_values};
+inline constexpr Opt name_opt{"name", 'n', "text", "the new name", {}};
+inline constexpr Opt color_opt{"color", 'c', "RRGGBB", "the label's color", {}};
+inline constexpr Opt draft_opt{"draft", '\0', "true|false", "whether the release is a draft", bool_values};
+inline constexpr Opt prerelease_opt{"prerelease", 'p', "true|false", "whether the release is a prerelease", bool_values};
+
+// The options a verb cannot run without: refused before any request, named.
+inline constexpr Opt title_req_opt{"title", 't', "text", "the title", {}, true};
+inline constexpr Opt head_req_opt{"head", 'H', "branch", "the source branch", {}, true};
+inline constexpr Opt base_req_opt{"base", 'B', "branch", "the target branch", {}, true};
+inline constexpr Opt base_only_req_opt{"base", '\0', "ref", "the base of the comparison", {}, true};
+inline constexpr Opt ref_req_opt{"ref", '\0', "branch|sha", "what the new tag or branch points at", {}, true}; // a create at nothing is no create
+inline constexpr Opt head_only_req_opt{"head", '\0', "ref", "the head of the comparison", {}, true};
+inline constexpr Opt tag_req_opt{"tag", 'T', "tag", "the release's tag", {}, true};
+inline constexpr Opt manifest_req_opt{"manifest", 'm', "FILE", "the manifest: JSON lines or an array of {file, sha256|xxh64}", {}, true};
+
+inline constexpr Arg name_arg{"name", "the name"};
+inline constexpr Arg tag_arg{"tag", "the tag"};
+inline constexpr Arg number_arg{"number", "the pull request's or issue's number"};
+inline constexpr Arg sha_arg{"sha", "the commit id"};
+inline constexpr Arg file_arg{"file", "an asset's name"};
+inline constexpr Arg files_arg{"file", "the files to upload", false, true};
+inline constexpr Arg target_arg{"target", "owner/repo, host/owner/repo or a URL"};
+
+inline constexpr std::span<const Opt> none_opt{};
+inline constexpr std::span<const Arg> none_arg{};
+
+
+inline constexpr std::array list_opts{limit_opt, page_opt};
+inline constexpr std::array state_list_opts{state_opt, limit_opt, page_opt};
+inline constexpr std::array ref_list_opts{ref_opt, limit_opt, page_opt};
+inline constexpr std::array compare_opts{base_only_req_opt, head_only_req_opt};
+inline constexpr std::array repo_list_opts{org_opt, limit_opt, page_opt};
+inline constexpr std::array repo_create_opts{org_opt, on_exists_opt, description_opt, visibility_opt};
+inline constexpr std::array repo_update_opts{description_opt, visibility_opt, name_opt};
+inline constexpr std::array ref_create_opts{ref_req_opt};
+inline constexpr std::array name_arg_only{name_arg};
+inline constexpr std::array tag_arg_only{tag_arg};
+inline constexpr std::array number_arg_only{number_arg};
+inline constexpr std::array sha_arg_only{sha_arg};
+inline constexpr std::array file_arg_only{file_arg};
+inline constexpr std::array files_arg_only{files_arg};
+inline constexpr std::array target_arg_only{target_arg};
+inline constexpr std::array release_create_opts{on_exists_opt, name_opt, body_opt, body_file_opt, draft_opt, prerelease_opt};
+inline constexpr std::array release_edit_opts{name_opt, body_opt, body_file_opt, draft_opt, prerelease_opt};
+inline constexpr std::array tag_opt_only{tag_req_opt};
+inline constexpr std::array asset_verify_opts{tag_req_opt, manifest_req_opt};
+inline constexpr std::array asset_download_opts{tag_req_opt, out_opt};
+inline constexpr std::array pr_create_opts{title_req_opt, body_opt, body_file_opt, head_req_opt, base_req_opt};
+inline constexpr std::array issue_create_opts{title_req_opt, body_opt, body_file_opt};
+inline constexpr std::array edit_opts{title_opt, body_opt, body_file_opt};
+inline constexpr std::array comment_opts{body_opt, body_file_opt};
+inline constexpr std::array labels_opt_only{labels_opt};
+inline constexpr std::array label_create_opts{color_opt, description_opt};
+inline constexpr std::array max_pages_opt_only{max_pages_opt};
+
+inline constexpr std::array repo_verbs{
+    Verb{"list", backend::Op::repo_list, "list the account's repositories, or an organization's", "repo[]", Flow::op, false, false, false, none_arg, repo_list_opts},
+    Verb{"create", backend::Op::none, "create a repository (ensured: an existing one is reported, never modified)", "action", Flow::repo_create,
+         false, true, false, name_arg_only, repo_create_opts},
+    Verb{"get", backend::Op::none, "the repository", "repo", Flow::repo_get, false, false, true, none_arg, none_opt},
+    Verb{"update", backend::Op::repo_update, "change a repository's description, visibility or name", "action", Flow::op, false, true, true, none_arg, repo_update_opts},
+    Verb{"delete", backend::Op::none, "delete the repository (read first: a missing one is reported)", "action", Flow::repo_delete, true, true, true, none_arg, none_opt},
+    Verb{"archive", backend::Op::repo_archive, "archive the repository on the platform", "action", Flow::op, true, true, true, none_arg, none_opt},
+    Verb{"set-default", backend::Op::none, "make <target> the repository commands act on from this checkout", "none", Flow::repo_set_default,
+         false, false, false, target_arg_only, none_opt},
+};
+
+inline constexpr std::array tag_verbs{
+    Verb{"list", backend::Op::tags_list, "the tags", "ref[]", Flow::op, false, false, true, none_arg, list_opts},
+    Verb{"create", backend::Op::tag_create, "create the tag at --ref (a branch, a tag or a commit id)", "action", Flow::ref_create, false, true, true,
+         name_arg_only, ref_create_opts},
+    Verb{"delete", backend::Op::tag_delete, "delete the tag", "action", Flow::op, true, true, true, name_arg_only, none_opt},
+};
+
+inline constexpr std::array branch_verbs{
+    Verb{"list", backend::Op::branches_list, "the branches", "ref[]", Flow::op, false, false, true, none_arg, list_opts},
+    Verb{"create", backend::Op::branch_create, "create the branch at --ref", "action", Flow::ref_create, false, true, true, name_arg_only, ref_create_opts},
+    Verb{"delete", backend::Op::branch_delete, "delete the branch", "action", Flow::op, true, true, true, name_arg_only, none_opt},
+};
+
+inline constexpr std::array commit_verbs{
+    Verb{"get", backend::Op::commit_get, "the commit", "commit", Flow::op, false, false, true, sha_arg_only, none_opt},
+    Verb{"list", backend::Op::commits_list, "the commits of --ref (default: the platform's default branch)", "commit[]", Flow::op, false, false, true, none_arg, ref_list_opts},
+    Verb{"compare", backend::Op::compare, "what --head adds to --base, and the reverse", "compare", Flow::op, false, false, true, none_arg, compare_opts},
+};
+
+inline constexpr std::array release_verbs{
+    Verb{"list", backend::Op::releases_list, "the releases, newest first", "release[]", Flow::op, false, false, true, none_arg, list_opts},
+    Verb{"create", backend::Op::none, "create the release at <tag> (ensured: an existing one is reported, never modified)", "action", Flow::release_create,
+         false, true, true, tag_arg_only, release_create_opts},
+    Verb{"get", backend::Op::none, "the release at <tag>", "release", Flow::release_get, false, false, true, tag_arg_only, none_opt},
+    Verb{"edit", backend::Op::release_edit, "change the release's name, notes, draft or prerelease flags", "action", Flow::release_edit, false, true, true,
+         tag_arg_only, release_edit_opts},
+    Verb{"delete", backend::Op::none, "delete the release (read first: a missing one is reported)", "action", Flow::release_delete, true, true, true,
+         tag_arg_only, none_opt},
+};
+
+inline constexpr std::array asset_verbs{
+    Verb{"upload", backend::Op::none, "upload files to the release at --tag", "upload", Flow::asset_upload, false, true, true, files_arg_only, tag_opt_only},
+    Verb{"verify", backend::Op::none, "download the release's assets and compare them with --manifest", "verify", Flow::asset_verify, false, false, true, none_arg, asset_verify_opts},
+    Verb{"list", backend::Op::assets_list, "the release's assets", "asset[]", Flow::op, false, false, true, none_arg, tag_opt_only},
+    Verb{"download", backend::Op::none, "download <file> of the release (no credential on the download)", "action", Flow::asset_download, false, false, true,
+         file_arg_only, asset_download_opts},
+    Verb{"delete", backend::Op::none, "delete <file> from the release (listed first: a missing one is reported)", "action", Flow::asset_delete, true, true, true,
+         file_arg_only, tag_opt_only},
+};
+
+inline constexpr std::array pr_verbs{
+    Verb{"list", backend::Op::pr_list, "the pull requests", "pr[]", Flow::op, false, false, true, none_arg, state_list_opts},
+    Verb{"get", backend::Op::pr_get, "the pull request by its number", "pr", Flow::op, false, false, true, number_arg_only, none_opt},
+    Verb{"create", backend::Op::pr_create, "open a pull request --head → --base", "action", Flow::op, false, true, true, none_arg, pr_create_opts},
+    Verb{"edit", backend::Op::pr_edit, "change the title or the text", "action", Flow::op, false, true, true, number_arg_only, edit_opts},
+    Verb{"comment", backend::Op::pr_comment, "comment (--body or --body-file)", "action", Flow::op, false, true, true, number_arg_only, comment_opts},
+    Verb{"comments", backend::Op::pr_comments, "the comments", "comment[]", Flow::op, false, false, true, number_arg_only, list_opts},
+    Verb{"labels", backend::Op::pr_labels, "add the labels (--labels a,b)", "action", Flow::op, false, true, true, number_arg_only, labels_opt_only},
+    Verb{"merge", backend::Op::pr_merge, "merge the pull request", "action", Flow::op, true, true, true, number_arg_only, none_opt},
+    Verb{"close", backend::Op::pr_close, "close the pull request", "action", Flow::op, true, true, true, number_arg_only, none_opt},
+    Verb{"reopen", backend::Op::pr_reopen, "reopen the pull request", "action", Flow::op, false, true, true, number_arg_only, none_opt},
+};
+
+inline constexpr std::array issue_verbs{
+    Verb{"list", backend::Op::issue_list, "the issues", "issue[]", Flow::op, false, false, true, none_arg, state_list_opts},
+    Verb{"get", backend::Op::issue_get, "the issue by its number", "issue", Flow::op, false, false, true, number_arg_only, none_opt},
+    Verb{"create", backend::Op::issue_create, "open an issue", "action", Flow::op, false, true, true, none_arg, issue_create_opts},
+    Verb{"edit", backend::Op::issue_edit, "change the title or the text", "action", Flow::op, false, true, true, number_arg_only, edit_opts},
+    Verb{"comment", backend::Op::issue_comment, "comment (--body or --body-file)", "action", Flow::op, false, true, true, number_arg_only, comment_opts},
+    Verb{"comments", backend::Op::issue_comments, "the comments", "comment[]", Flow::op, false, false, true, number_arg_only, list_opts},
+    Verb{"close", backend::Op::issue_close, "close the issue", "action", Flow::op, true, true, true, number_arg_only, none_opt},
+    Verb{"reopen", backend::Op::issue_reopen, "reopen the issue", "action", Flow::op, false, true, true, number_arg_only, none_opt},
+};
+
+inline constexpr std::array label_verbs{
+    Verb{"list", backend::Op::labels_list, "the labels", "label[]", Flow::op, false, false, true, none_arg, list_opts},
+    Verb{"create", backend::Op::label_create, "create a label", "action", Flow::op, false, true, true, name_arg_only, label_create_opts},
+    Verb{"delete", backend::Op::label_delete, "delete the label", "action", Flow::op, true, true, true, name_arg_only, none_opt},
+};
+
+inline constexpr std::array milestone_verbs{
+    Verb{"list", backend::Op::milestones_list, "the milestones", "milestone[]", Flow::op, false, false, true, none_arg, state_list_opts},
+};
+
+// (design §3.1): search — the platform's own search API as typed verbs; the
+// query travels as the platform's search box takes it (its operators, its
+// language). Cross-repository by nature: `-R` does not apply. A kind a
+// platform does not serve is declared with the reason (design §3.1).
+inline constexpr Arg query_arg{"query", "the search text"};
+inline constexpr std::array query_arg_only{query_arg};
+inline constexpr std::array search_verbs{
+    Verb{"repo", backend::Op::search_repos, "search repositories", "search_result[]", Flow::op, false, false, false, query_arg_only, none_opt},
+    Verb{"issue", backend::Op::search_issues, "search issues", "search_result[]", Flow::op, false, false, false, query_arg_only, none_opt},
+    Verb{"pr", backend::Op::search_prs, "search pull requests", "search_result[]", Flow::op, false, false, false, query_arg_only, none_opt},
+    Verb{"code", backend::Op::search_code, "search code", "search_result[]", Flow::op, false, false, false, query_arg_only, none_opt},
+};
+
+// (design §3.1): CI executions — `run` at the execution's own grain (jobs
+// and stages stay with `api`), `workflow` for the definition and its trigger.
+// The status folds both ways: queued | running | done, with the conclusion.
+inline constexpr Arg id_arg{"id", "the execution's id, as the platform names it"};
+inline constexpr Opt ref_branch_req_opt{"ref", '\0', "branch", "the branch the workflow runs on", {}, true};
+inline constexpr std::array id_arg_only{id_arg};
+inline constexpr std::array workflow_start_opts{ref_branch_req_opt};
+inline constexpr std::array run_verbs{
+    Verb{"list", backend::Op::run_list, "the runs, newest first", "run[]", Flow::op, false, false, true, none_arg, list_opts},
+    Verb{"view", backend::Op::run_get, "one run", "run", Flow::op, false, false, true, id_arg_only, none_opt},
+    Verb{"cancel", backend::Op::run_cancel, "cancel a run", "action", Flow::op, true, true, true, id_arg_only, none_opt},
+    Verb{"retry", backend::Op::run_retry, "run it again", "action", Flow::op, false, true, true, id_arg_only, none_opt},
+    Verb{"logs", backend::Op::run_logs, "the run's log, raw bytes (no envelope)", "raw", Flow::op, false, false, true, id_arg_only, none_opt},
+    Verb{"artifacts", backend::Op::run_artifacts, "the run's artifacts", "artifact[]", Flow::op, false, false, true, id_arg_only, none_opt},
+};
+inline constexpr std::array workflow_verbs{
+    Verb{"list", backend::Op::workflow_list, "the workflows", "workflow[]", Flow::op, false, false, true, none_arg, list_opts},
+    Verb{"start", backend::Op::workflow_start, "dispatch a workflow (github: workflow_dispatch)", "action", Flow::op, true, true, true, id_arg_only, workflow_start_opts},
+};
+
+} // namespace rows
+
+inline constexpr Noun catalog[] = {
+    {"repo", "repositories", rows::repo_verbs},
+    {"tag", "tags", rows::tag_verbs},
+    {"branch", "branches", rows::branch_verbs},
+    {"commit", "commits", rows::commit_verbs},
+    {"release", "releases and their notes", rows::release_verbs},
+    {"asset", "the assets of a release", rows::asset_verbs},
+    {"pr", "pull requests (GitLab: merge requests)", rows::pr_verbs},
+    {"issue", "issues", rows::issue_verbs},
+    {"label", "labels", rows::label_verbs},
+    {"milestone", "milestones", rows::milestone_verbs},
+    {"search", "the platform's search (repositories, issues, pull requests, code)", rows::search_verbs},
+    {"run", "CI executions (github: workflow runs; gitlab: pipelines)", rows::run_verbs},
+    {"workflow", "CI definitions and their triggers", rows::workflow_verbs},
+};
+
+// The variables a flow hands a row beyond the verb's own arguments and options:
+// resolved from them (a ref to its commit id) or read from the platform first
+// (an id). What a platform file's templates may name for the op (design §4.5).
+inline constexpr std::pair<backend::Op, std::string_view> flow_vars[] = {
+    {backend::Op::tag_create, "sha"},    {backend::Op::branch_create, "sha"}, // --ref, resolved to a commit id
+    {backend::Op::commit_get, "ref"},                                          // the sha argument, as the platform's path spells it
+    {backend::Op::release_create, "title"},                                     // --name; a create with no --name is named after its tag
+    {backend::Op::release_edit, "title"}, {backend::Op::release_edit, "id"},   // --name; the release's id, read first
+    {backend::Op::asset_delete, "release_id"}, {backend::Op::asset_delete, "asset_id"}, // both read first
+    {backend::Op::release_delete, "id"},                                          // the release's id, read first ("" when the platform deletes by tag)
+    {backend::Op::asset_upload, "file"},                                          // the file's name
+    {backend::Op::asset_upload, "origin"},                                        // the instance's origin: the API base's scheme, host and port
+    {backend::Op::repo_create, "name"},                                           // -R's repository name, as the body's member
+};
+
+// The verb that runs an op: the verb whose `op` it is, else the flow verb that
+// reaches it as a step (a release's get and create, an asset's delete).
+// The op bits behind the multi-step verbs (design §4.4): a flow verb's
+// catalog row names its flow; its op is derived here, one place.
+inline backend::Op op_of(Flow flow) {
+    switch (flow) {
+    case Flow::repo_create:    return backend::Op::repo_create;
+    case Flow::repo_get:       return backend::Op::repo_get;
+    case Flow::repo_delete:    return backend::Op::repo_delete;
+    case Flow::release_delete: return backend::Op::release_delete;
+    case Flow::asset_upload:   return backend::Op::asset_upload;
+    default:                   return backend::Op::none;
+    }
+}
+
+inline const Verb* verb_of(backend::Op op) {
+    for (const auto& n : catalog)
+        for (const auto& v : n.verbs)
+            if (v.op == op && op != backend::Op::none) return &v;
+    Flow flow = Flow::op;
+    switch (op) {
+    case backend::Op::release_create: flow = Flow::release_create; break;
+    case backend::Op::release_get:    flow = Flow::release_get;    break;
+    case backend::Op::release_delete: flow = Flow::release_delete; break;
+    case backend::Op::asset_delete:   flow = Flow::asset_delete;   break;
+    case backend::Op::asset_upload:   flow = Flow::asset_upload;   break;
+    case backend::Op::repo_create:    flow = Flow::repo_create;    break;
+    case backend::Op::repo_get:       flow = Flow::repo_get;       break;
+    case backend::Op::repo_delete:    flow = Flow::repo_delete;    break;
+    default: return nullptr;
+    }
+    for (const auto& n : catalog)
+        for (const auto& v : n.verbs)
+            if (v.flow == flow) return &v;
+    return nullptr;
+}
+
+inline const Noun* noun(std::string_view name) {
+    for (const auto& n : catalog)
+        if (n.name == name) return &n;
+    return nullptr;
+}
+
+inline const Verb* verb(std::string_view noun_name, std::string_view verb_name) {
+    const auto* n = noun(noun_name);
+    if (!n) return nullptr;
+    for (const auto& v : n->verbs)
+        if (v.name == verb_name) return &v;
+    return nullptr;
+}
+
+// "release.list": what the history records and `meta.command` states.
+inline std::string command_name(std::string_view noun_name, std::string_view verb_name) {
+    return std::format("{}.{}", noun_name, verb_name);
+}
+
+// The resource a shape names ("release[]" -> "release"); "" for special shapes.
+inline std::string_view shape_resource(std::string_view shape) {
+    if (shape.ends_with("[]")) shape = shape.substr(0, shape.size() - 2);
+    return output::resource(shape) ? shape : std::string_view{};
+}
+
+// --- `gitany schema`: the tree as cmdline declares it, annotated ------------------------------
+
+// The envelope schema of a command by its path ("release.list"); nothing for
+// commands whose data is free-form.
+inline nlohmann::json output_schema(std::string_view command) {
+    const auto dot = command.find('.');
+    if (dot == std::string_view::npos) return nlohmann::json();
+    const auto* v = verb(command.substr(0, dot), command.substr(dot + 1));
+    if (!v) return nlohmann::json();
+    return output::envelope_schema(v->shape);
+}
+
+namespace detail {
+
+inline nlohmann::json arg_json(const cl::Arg& a) {
+    nlohmann::json j;
+    j["name"]     = a.name;
+    j["help"]     = a.help_;
+    j["required"] = a.required_;
+    if (a.repeatable_) j["repeatable"] = true;
+    if (!a.values_.empty()) j["values"] = a.values_;
+    return j;
+}
+
+inline nlohmann::json option_json(const cl::Option& o) {
+    nlohmann::json j;
+    j["name"] = o.long_name;
+    if (o.short_) j["short"] = std::string(1, o.short_);
+    j["help"] = o.help_;
+    if (o.takes_value_) {
+        j["takes_value"] = true;
+        if (!o.value_name_.empty()) j["value"] = o.value_name_;
+        if (!o.values_.empty()) j["values"] = o.values_;
+    }
+    if (o.global_) j["global"] = true;
+    return j;
+}
+
+inline nlohmann::json tree_json(const cl::completions::Command& c) {
+    nlohmann::json j;
+    j["name"]        = c.name;
+    if (!c.description.empty()) j["description"] = c.description;
+    if (!c.version.empty()) j["version"] = c.version;
+    nlohmann::json args = nlohmann::json::array(), opts = nlohmann::json::array();
+    for (const auto& a : c.args) args.push_back(arg_json(a));
+    for (const auto& o : c.options) opts.push_back(option_json(o));
+    j["args"]    = std::move(args);
+    j["options"] = std::move(opts);
+    nlohmann::json subs = nlohmann::json::array();
+    for (const auto& s : c.subcommands) subs.push_back(tree_json(s));
+    j["subcommands"] = std::move(subs);
+    return j;
+}
+
+} // namespace detail
+
+// The command tree with each resource verb annotated from the catalog:
+// `gitany schema` prints this. `root` is the App as built (cmdline's snapshot).
+inline nlohmann::json command_tree(const cl::App& root, std::string_view version) {
+    nlohmann::json j;
+    j["gitany"]    = std::string(version);
+    j["schema"]  = output::schema_version;
+    j["tree"]    = detail::tree_json(cl::snapshot(root));
+    // annotations, keyed by "noun.verb"
+    nlohmann::json verbs = nlohmann::json::object();
+    for (const auto& n : catalog)
+        for (const auto& v : n.verbs) {
+            nlohmann::json a;
+            a["op"]            = backend::to_string(v.op);
+            a["shape"]         = v.shape;
+            a["destructive"]   = v.destructive;
+            a["dry_run"]       = v.dry_run;
+            a["needs_repo"]    = v.needs_repo;
+            // the options a request cannot do without: refused before any request when missing
+            a["required_options"] = std::ranges::to<std::vector<std::string_view>>(
+                v.opts | std::views::filter([](const Opt& o) { return o.required; }) | std::views::transform(&Opt::name));
+            a["output_schema"] = output::envelope_schema(v.shape);
+            verbs[command_name(n.name, v.name)] = std::move(a);
+        }
+    j["verbs"] = std::move(verbs);
+    return j;
+}
+
+} // namespace gitany::schema
