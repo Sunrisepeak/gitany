@@ -27,7 +27,7 @@ except ImportError:
     sys.exit(0)
 
 
-def main():
+def run():
     with open(sys.argv[1], encoding="utf-8") as f:
         spec = json.load(f)
     env = dict(os.environ)
@@ -92,6 +92,14 @@ def main():
         restored = True
     print(json.dumps({"transcript": out.decode("utf-8", "replace"), "marks": marks,
                       "status": os.waitstatus_to_exitcode(status), "restored": restored, "met": met}))
+
+
+def main():
+    # The test reads this document; a failure the driver can name is one it can report.
+    try:
+        run()
+    except Exception as e:  # noqa: BLE001 - the test prints this
+        print(json.dumps({"error": "%s: %s" % (type(e).__name__, e)}))
 
 
 if __name__ == "__main__":

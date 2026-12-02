@@ -889,29 +889,48 @@ E2E cli{"cli", [] {
         const auto script = std::filesystem::absolute(__FILE__).parent_path() / "data" / "pty_run.py";
         const std::string token = std::string(36, 'T') + "7KxQ";
         const auto has          = [](std::string_view text, std::string_view needle) { return text.find(needle) != std::string_view::npos; };
-        // What the terminal showed, from a spec of steps (data/pty_run.py); the child inherits this
-        // run's environment: the isolated HOME and config.
-        const auto shown = [&](const nlohmann::json& spec) {
+        // The child inherits this run's environment; PATH and MCPP_BIN_GITANY are named again for a
+        // launcher — an ok image is started by its loader, which PATH must name.
+        auto child_env = env;
+        if (const char* path = std::getenv("PATH")) child_env.push_back({"PATH", std::string(path)});
+        if (const char* bin = std::getenv("MCPP_BIN_GITANY")) child_env.push_back({"MCPP_BIN_GITANY", std::string(bin)});
+        // What the terminal showed, from a spec of steps (data/pty_run.py)
+        struct Driven {
+            nlohmann::json answer;
+            e2e::outcome   raw;
+        };
+        const auto shown = [&](const nlohmann::json& spec) -> Driven {
             { std::ofstream f(dir / "pty.json"); f << spec.dump(); }
-            auto r = e2e::run({.argv = {python, script.string(), (dir / "pty.json").string()}, .cwd = dir, .env = env, .timeout = std::chrono::seconds{60}});
-            expect(fatal(e2e::succeeded(r))) << show(r);
-            return nlohmann::json::parse(r.out, nullptr, false);
+            auto r = e2e::run({.argv = {python, script.string(), (dir / "pty.json").string()}, .cwd = dir, .env = child_env, .timeout = std::chrono::seconds{60}});
+            return {nlohmann::json::parse(r.out, nullptr, false), std::move(r)};
+        };
+        // The driver's own answer before any field of it is trusted: a discarded document's fields
+        // are not read (the first CI run of this test read one and said nothing useful).
+        const auto checked = [&](const Driven& d, std::string_view what) {
+            expect(fatal(e2e::succeeded(d.raw))) << what << show(d.raw);
+            expect(fatal(!d.answer.is_discarded() && d.answer.is_object())) << what << ": the driver answered no document" << show(d.raw);
+            if (d.answer.contains("skipped")) skip(d.answer["skipped"].get<std::string>());
+            // The message is built even when the check passes: nothing may index a key the driver
+            // did not write (nlohmann's const operator[] asserts on a missing key).
+            const auto failure = d.answer.contains("error") ? d.answer["error"].dump() : std::string("<none>");
+            expect(fatal(!d.answer.contains("error"))) << what << ": the driver failed: " << failure << show(d.raw);
+            expect(fatal(d.answer.contains("transcript") && d.answer.contains("status"))) << what << show(d.raw) << d.answer.dump();
         };
         const auto program = e2e::program("gitany");
         // A paste lands on the screen as its shadow; Enter stores the account
-        auto first = shown({
+        const auto first = shown({
             {"argv", {program, "auth", "add", "work", "--platform", "github"}},
             {"cwd", dir.string()},
             {"steps", {{{"expect", "paste, then Enter"}}, {{"send", token}}, {{"expect", R"(\*\*\*7KxQ)"}}, {{"send", "\r"}}, {{"eof", true}}}}});
-        expect(fatal(!first.is_discarded() && first.contains("transcript"))) << "the driver answers a transcript";
-        const std::string screen = first["transcript"];
+        checked(first, "the first scenario");
+        const std::string screen = first.answer["transcript"];
         expect(has(screen, "***7KxQ")) << screen << " — the last four, as `auth list` shows them";
         expect(eq(has(screen, token.substr(0, token.size() - 4)), false)) << screen << " — the token itself never reaches the terminal";
-        expect(eq(first["status"], 0)) << screen;
-        expect(eq(first["restored"], true)) << "Enter leaves the terminal's mode as it was";
+        expect(eq(first.answer["status"], 0)) << screen << show(first.raw);
+        expect(eq(first.answer["restored"], true)) << "Enter leaves the terminal's mode as it was" << show(first.raw);
         expect(mentions(run({"auth", "list"}, env), "***7KxQ")) << "the stored account carries the same hint";
         // Backspace under twelve characters takes the hint back; Ctrl-C leaves, and the mode is restored
-        auto second = shown({
+        const auto second = shown({
             {"argv", {program, "auth", "add", "again", "--platform", "github"}},
             {"cwd", dir.string()},
             {"steps", {{{"expect", "paste, then Enter"}},
@@ -924,13 +943,15 @@ E2E cli{"cli", [] {
                        {{"send", "\x03"}},
                        {{"expect", "interrupted"}},
                        {{"eof", true}}}}});
-        expect(fatal(!second.is_discarded() && second.contains("marks"))) << second.dump();
-        const auto text = std::string(second["transcript"]);
-        const auto part = text.substr(second["marks"]["hinted"].get<std::size_t>(),
-                                      second["marks"]["shortened"].get<std::size_t>() - second["marks"]["hinted"].get<std::size_t>());
+        checked(second, "the second scenario");
+        expect(fatal(second.answer.contains("marks") && second.answer["marks"].contains("hinted") && second.answer["marks"].contains("shortened")))
+            << second.answer.dump() << show(second.raw);
+        const auto text = std::string(second.answer["transcript"]);
+        const auto part = text.substr(second.answer["marks"]["hinted"].get<std::size_t>(),
+                                      second.answer["marks"]["shortened"].get<std::size_t>() - second.answer["marks"]["hinted"].get<std::size_t>());
         const auto frame = part.substr(part.rfind('\r'));
-        expect(frame.starts_with("\r***") && std::string_view(frame).substr(4).find_first_not_of(' ') == std::string_view::npos) << part << " — the shadow after the backspaces";
-        expect(eq(second["status"], 2)) << text;
-        expect(eq(second["restored"], true)) << "Ctrl-C leaves the terminal's mode as it was";
+        expect(frame.starts_with("\r***") && std::string_view(frame).substr(4).find_first_not_of(' ') == std::string_view::npos) << part << " — the shadow after backspaces";
+        expect(eq(second.answer["status"], 2)) << text << show(second.raw);
+        expect(eq(second.answer["restored"], true)) << "Ctrl-C leaves the terminal's mode as it was" << show(second.raw);
     };
 }};
