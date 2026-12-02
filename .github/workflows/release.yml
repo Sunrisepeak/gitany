@@ -1,0 +1,247 @@
+name: Release
+
+# Manual release (design §11.5): one OpenKal package for every system, the way
+# mcpp-ide is distributed — the ok images of both architectures with the .okso
+# they link, and launchers for POSIX and Windows — plus the .okb of the images
+# alone, and the xim-pkgindex descriptor mcpp writes from the package. The
+# runner is not in the package: the descriptor depends on xim:okrun, which
+# xlings installs once and every such package reuses. Nothing is published
+# anywhere until the draft release is reviewed by hand.
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "version to pack and name the release (default: mcpp.toml's)"
+        required: false
+      draft_release:
+        description: "create a draft GitHub release with every artifact"
+        type: boolean
+        default: true
+  # The pipeline is checked before anyone runs it by hand. `pull_request.paths`
+  # would look at the whole pull request, which adds this file, so it would run
+  # on every push; the `changes` job looks at this push alone instead. Nothing
+  # publishes on that event, where `inputs.draft_release` is empty and the
+  # publish job is skipped.
+  pull_request:
+
+# Read everywhere: a pull request runs the jobs before `publish`, and a job
+# that packs and uploads artifacts writes nothing to the repository. The
+# release job raises this to write (below). The actions are pinned to the
+# commit their major tag names, the version beside it.
+permissions:
+  contents: read
+
+# The xlings installer prompts on /dev/tty unless told not to; every job installs it
+env:
+  XLINGS_NON_INTERACTIVE: 1
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  changes:
+    name: did this push touch the workflow
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      workflow: ${{ steps.c.outputs.workflow }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+      - name: Changed files between this push's before and after
+        id: c
+        run: |
+          # the branch tip, not the merge commit: base changes are not this push's
+          before="${{ github.event.before }}"
+          after="${{ github.event.pull_request.head.sha || github.sha }}"
+          # a new branch, or a force push, has no usable "before": run
+          if [ -z "$before" ] || ! git rev-parse --verify -q "$before^{commit}" >/dev/null; then
+            echo "workflow=true" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          if git diff --name-only "$before" "$after" | grep -qx ".github/workflows/release.yml"; then
+            echo "workflow=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "workflow=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  pack:
+    name: universal package (ok images of both architectures, the .okb; okrun by dependency)
+    needs: changes
+    if: needs.changes.outputs.workflow == 'true'
+    # One Linux job: the OpenKal tree is one package for every system (mcpp-ide's
+    # model, the reference in xim-pkgindex `pkgs/m/mcpp-ide.lua`). The images are
+    # built here for both architectures and the launchers for POSIX and Windows
+    # are generated. Vendored, not self-contained: the tree carries the .okso
+    # the images link but not okrun, which `mcpp emit xpkg` names as a
+    # dependency (`xim:okrun`) — one runner on the machine for every package.
+    # The .okb holds the images alone. The native legs (musl, macOS, Windows)
+    # are built and tested by CI, not shipped: xlings installs this one package.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12"
+
+      # GitHub throttles release downloads now and then (HTTP 429): every step
+      # that fetches from it retries, with time between attempts
+      - name: Install Xlings
+        run: |
+          set -o pipefail
+          for attempt in 1 2 3 4 5 6; do
+            if curl -fsSL https://raw.githubusercontent.com/openxlings/xlings/refs/heads/main/tools/other/quick_install.sh | bash; then break; fi
+            [ "$attempt" = 6 ] && exit 1
+            sleep 45
+          done
+          echo "$HOME/.xlings/subos/current/bin" >> "$GITHUB_PATH"
+
+      - name: Install project tools (.xlings.json)
+        run: |
+          for attempt in 1 2 3 4 5 6; do
+            xlings update > /dev/null 2>&1 || true
+            if xlings install; then break; fi
+            [ "$attempt" = 6 ] && exit 1
+            sleep 45
+          done
+          mcpp --version
+
+      - name: Select the toolchain
+        run: |
+          mcpp toolchain install llvm 23.1.3
+          mcpp toolchain default llvm@23.1.3
+
+      # the leg this host can start; aarch64 is packed, not run, on x86_64
+      - name: Test the x86_64 OpenKal image
+        run: mcpp test --target x86_64-openkal
+
+      - name: Pack the universal package and the .okb
+        run: mcpp pack --profile release --target openkal --mode vendored --pkg-format tar,okb -o target/dist/
+
+      - name: What was packed
+        run: |
+          ls -la target/dist/
+          find target/dist -name "*.oke" -o -name "*.okso" | sort
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: dist
+          # `mcpp pack` leaves the unpacked tree beside the archives; only the
+          # archives are released, and a checksum step cannot hash a directory
+          path: |
+            target/dist/*.tar.gz
+            target/dist/*.okb
+          if-no-files-found: error
+
+
+  descriptor:
+    name: xim-pkgindex descriptor
+    needs: pack
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Version
+        id: v
+        run: |
+          version="${{ inputs.version }}"
+          [ -n "$version" ] || version="$(sed -nE 's/^version *= *"([^"]+)".*/\1/p' mcpp.toml | head -1)"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "packing $version"
+
+      # Two steps: $GITHUB_PATH takes effect from the next step on, so
+      # `xlings install` cannot share the step that installs xlings
+      - name: Install Xlings
+        run: |
+          set -o pipefail
+          for attempt in 1 2 3 4 5 6; do
+            if curl -fsSL https://raw.githubusercontent.com/openxlings/xlings/refs/heads/main/tools/other/quick_install.sh | bash; then break; fi
+            [ "$attempt" = 6 ] && exit 1
+            sleep 45
+          done
+          echo "$HOME/.xlings/subos/current/bin" >> "$GITHUB_PATH"
+
+      - name: Install project tools (.xlings.json)
+        run: |
+          for attempt in 1 2 3 4 5 6; do
+            xlings update > /dev/null 2>&1 || true
+            if xlings install; then break; fi
+            [ "$attempt" = 6 ] && exit 1
+            sleep 45
+          done
+          mcpp --version
+
+      # The descriptor of the one package: every system's block names the same
+      # archive, with a sha256 per architecture; the install/config hooks put
+      # `gitany` on the user's path through xvm, and the package carries okrun.
+      # The download address is the repository the releases are read from,
+      # Sunrisepeak/gitany — not `github.repository`: that is xgit, the
+      # development repository's temporary name, and the address baked into a
+      # descriptor outlives it.
+      - name: Emit the descriptor
+        env:
+          VERSION: ${{ steps.v.outputs.version }}
+          PREFIX: https://github.com/Sunrisepeak/gitany/releases/download/v${{ steps.v.outputs.version }}
+        run: |
+          mkdir -p xim
+          package="$(find dist -name "gitany-*-openkal*.tar.gz" | head -1)"
+          [ -n "$package" ] || { echo "no universal package under dist/"; ls -la dist; exit 1; }
+          mcpp emit xpkg -V "$VERSION" --url "$PREFIX" --package "$package" -o xim/gitany.lua
+          cat xim/gitany.lua
+
+      # Both files under one directory. An artifact's root is the least common
+      # ancestor of its files, and the publish job merges every artifact into
+      # dist/: beside xim/gitany.lua the root was the workspace, so the
+      # checksums landed at dist/dist/SHA256SUMS and gh refused the path
+      # (run 46907675206: "no matches found for dist/SHA256SUMS").
+      - name: Checksums
+        run: (cd dist && sha256sum gitany-*.tar.gz gitany-*.okb) > xim/SHA256SUMS
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: xim-descriptor
+          path: xim
+          if-no-files-found: error
+
+  publish:
+    name: draft release
+    needs: descriptor
+    if: ${{ inputs.draft_release }}
+    # The one job that writes to the repository: a draft release.
+    permissions:
+      contents: write
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Draft release v${{ needs.descriptor.outputs.version }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.descriptor.outputs.version }}
+        run: |
+          shopt -s nullglob
+          assets=(dist/gitany-*.tar.gz dist/gitany-*.okb dist/SHA256SUMS dist/gitany.lua)
+          for a in "${assets[@]}"; do echo "asset: $a"; done
+          if gh release view "v$VERSION" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "release v$VERSION exists; refusing to change its assets"; exit 1
+          fi
+          gh release create "v$VERSION" "${assets[@]}" --repo "$GITHUB_REPOSITORY" --draft \
+            --title "gitany $VERSION" \
+            --notes "One package for every system: the x86_64 and aarch64 OpenKal images of gitany with the .okso they link, and launchers for POSIX and Windows. The runner is a dependency — xlings installs xim:okrun once (the descriptor's deps) and every such package reuses it. The .okb holds the images alone. gitany.lua is the xim-pkgindex descriptor. Verify with SHA256SUMS."

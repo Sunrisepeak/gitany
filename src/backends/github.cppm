@@ -1,0 +1,467 @@
+// github adapter — REST v3, Bearer header (verified header-support class).
+// Shapes from docs.github.com/en/rest (each row cites its page). The shapes a
+// template cannot state stay functions:
+//   POST   /orgs/{org}/repos or /user/repos          create under an owner or the user
+//   POST   <release.upload_url minus {…}>?name=X    bytes as application/octet-stream
+//   DELETE /repos/{owner}/{repo}/releases/{id}       the id comes from the fetched release
+// Every other verb is an OpSpec row (design §4.2): method, path, query, body
+// templates, the page style, and the field map from GitHub's JSON to gitany's
+// normalized object. Plans are pure and credential-free: gitany.net injects the
+// auth header.
+
+export module gitany.backend:github;
+
+import std;
+import nlohmann.json;
+import gitany.backend.model;
+
+// The rows' tables. Not exported: the partition reaches them through ops().
+namespace gitany::backend::github::rows {
+
+using enum Conv;
+
+// Every request carries the Accept and API version GitHub documents (REST
+// reference › "API versions": 2022-11-28); a body also names its type.
+constexpr Header accept[]       = {{"Accept", "application/vnd.github+json"}, {"X-GitHub-Api-Version", "2022-11-28"}};
+constexpr Header accept_json[]   = {{"Accept", "application/vnd.github+json"}, {"X-GitHub-Api-Version", "2022-11-28"},
+                                    {"Content-Type", "application/json"}};
+constexpr std::string_view list_query = "per_page={#limit}&page={#page}";
+
+// the primitives (design §4.2): the shapes v0.2's plan closures stated in code.
+constexpr Var ref_tag[]{Var{.name = "ref", .tmpl = "refs/tags/{name}"}};   // a ref is spelled around the name
+constexpr Var ref_head[]{Var{.name = "ref", .tmpl = "refs/heads/{name}"}};
+constexpr BodyField repo_update_fields[]{{"name", "name", "string"}, {"description", "description", "string"},
+                                         {"private", "visibility", "bool", "private"}};   // xgit's --visibility private -> GitHub's `private: true`
+// A body assembled from what was given: a flag the user passed is a member, one
+// they did not pass is absent — the platform's default, never a value written here. The
+// release create used to answer `--draft true` with a body that carried no draft, and the
+// repository create answered `--visibility private` with `"private":false`.
+constexpr BodyField repo_create_fields[]{{"name", "name", "string", "", true}, {"description", "description", "string"},
+                                         {"private", "visibility", "bool", "private"}};
+constexpr BodyField release_create_fields[]{{"tag_name", "tag", "", "", true}, {"name", "title"}, {"body", "body"},
+                                            {"draft", "draft", "bool", "true"}, {"prerelease", "prerelease", "bool", "true"}};
+constexpr BodyField release_edit_fields[]{{"name", "title"}, {"body", "body"}, {"draft", "draft", "bool", "true"},
+                                          {"prerelease", "prerelease", "bool", "true"}};
+// An edit carries what was given and nothing else: a --body alone must not blank the title
+constexpr BodyField discussion_edit_fields[]{{"title", "title"}, {"body", "body"}};
+constexpr BodyArray labels_array[]{{"labels", "labels", ","}};
+constexpr BodyField label_create_fields[]{{"name", "name", "string", "", true}, {"color", "color", "string"}, {"description", "description", "string"}};
+// The upload: the release's upload_url names where the bytes go — uploads.github.com,
+// a host of the platform's own — and the credential travels with them there
+// ("you'll still need to pass your authentication to be able to upload an asset",
+// GitHub docs on uploads). The registry declares that host beside the
+// API's (upload_host_prefix), which is what lets the token reach it.
+constexpr Step upload_steps[]{
+    {.name = "prepare", .method = "GET", .path = "repos/{owner}/{repo}/releases/tags/{tag}", .headers = accept},
+    {.name = "put", .method = "POST", .query = "name={file}", .body = "@file", .content_type = "application/octet-stream",
+     .url_from = "prepare./upload_url", .url_cut = "{"},
+};
+
+// [{name, commit:{sha}, protected}] — tags and branches.
+constexpr FieldMap ref_fields[] = {
+    {"name", "/name", text},
+    {"sha", "/commit/sha", text},
+    {"protected", "/protected", boolean},
+};
+// A created ref answers the full ref ("refs/tags/v2"): the name is read off it.
+constexpr FieldMap ref_created_fields[] = {
+    {"name", "/ref", text},
+    {"sha", "/object/sha", text},
+    {"protected", "", text},
+};
+constexpr FieldMap commit_fields[] = {
+    {"sha", "/sha", text},
+    {"summary", "/commit/message", first_line},
+    {"author", "/commit/author/name", text},
+    {"date", "/commit/author/date", rfc3339},
+    {"url", "/html_url", text},
+};
+constexpr FieldMap release_fields[] = {
+    {"id", "/id", id},
+    {"tag", "/tag_name", text},
+    {"name", "/name", text},
+    {"draft", "/draft", boolean},
+    {"prerelease", "/prerelease", boolean},
+    {"created_at", "/created_at", rfc3339},
+    {"published_at", "/published_at", rfc3339},
+    {"url", "/html_url", text},
+    {"body", "/body", text},
+};
+constexpr FieldMap asset_fields[] = {
+    {"id", "/id", id},
+    {"name", "/name", text},
+    {"size", "/size", size},
+    {"url", "/browser_download_url", text},
+};
+// A pull request or an issue: one shape (REST › Pull requests / Issues).
+constexpr FieldMap discussion_fields[] = {
+    {"id", "/id", id},
+    {"number", "/number", id},
+    {"title", "/title", text},
+    {"state", "/state", state},
+    {"user", "/user/login", text},
+    {"head", "/head/ref", text},
+    {"base", "/base/ref", text},
+    {"merged", "/merged_at", present},
+    {"url", "/html_url", text},
+    {"created_at", "/created_at", rfc3339},
+    {"updated_at", "/updated_at", rfc3339},
+};
+constexpr FieldMap repo_fields[] = {
+    {"id", "/id", id},
+    {"name", "/full_name|/name", base_name},
+    {"owner", "/full_name|/owner/login", dir_name},
+    {"full_name", "/full_name", text},
+    {"visibility", "/visibility", text},
+    {"private", "/private", boolean},
+    {"description", "/description", text},
+    {"url", "/html_url", text},
+    {"archived", "/archived", boolean},
+    {"default_branch", "/default_branch", text},
+};
+constexpr FieldMap compare_fields[] = {
+    {"status", "/status", text},
+    {"ahead", "/ahead_by", number},
+    {"behind", "/behind_by", number},
+};
+constexpr FieldMap comment_fields[] = {
+    {"id", "/id", id},
+    {"body", "/body", text},
+    {"user", "/user/login", text},
+    {"created_at", "/created_at", rfc3339},
+    {"url", "/html_url", text},
+};
+constexpr FieldMap label_fields[] = {
+    {"id", "/id", id},
+    {"name", "/name", text},
+    {"color", "/color", text},
+    {"description", "/description", text},
+};
+constexpr FieldMap milestone_fields[] = {
+    {"id", "/id", id},
+    {"number", "/number", id},
+    {"title", "/title", text},
+    {"state", "/state", state},
+    {"due_on", "/due_on", rfc3339},
+};
+
+// (design §3.1): search — REST search v3; `q` takes the platform's own
+// operators (is:pr selects pull requests). Search has its own, smaller budget
+// (measured: limit 10/min unauthenticated, resource "search"); the shape drops
+// the score the API adds to every hit.
+constexpr FieldMap search_repo_fields[] = {
+    {"id", "/id", id},
+    {"title", "/full_name", text},
+    {"repo", "/full_name", text},
+    {"url", "/html_url", text},
+    {"updated_at", "/pushed_at|/updated_at", rfc3339},
+};
+constexpr FieldMap search_discussion_fields[] = {
+    {"id", "/id", id},
+    {"title", "/title", text},
+    {"repo", "/repository/full_name", text},
+    {"url", "/html_url", text},
+    {"updated_at", "/updated_at|/created_at", rfc3339},
+};
+constexpr FieldMap search_code_fields[] = {
+    {"path", "/path", text},
+    {"repo", "/html_url", web_repo},
+    {"url", "/html_url", text},
+};
+
+// (design §3.1): CI executions — the actions surface. `run` is the
+// workflow run; status and conclusion fold through Post::run_state; the
+// platform states no duration (it states the two timestamps instead).
+constexpr FieldMap run_fields[] = {
+    {"id", "/id", id},
+    {"workflow", "/name", text},
+    {"status", "/status", text},
+    {"conclusion", "/conclusion", text},
+    {"branch", "/head_branch", text},
+    {"sha", "/head_sha", text},
+    {"url", "/html_url", text},
+    {"created_at", "/created_at", rfc3339},
+};
+constexpr FieldMap artifact_fields[] = {
+    {"name", "/name", text},
+    {"size", "/size_in_bytes", number},
+    {"url", "/archive_download_url", text},
+};
+constexpr FieldMap workflow_fields[] = {
+    {"id", "/id", id},
+    {"name", "/name", text},
+    {"path", "/path", text},
+    {"state", "/state", text},
+    {"url", "/html_url", text},
+};
+
+} // namespace gitany::backend::github::rows
+
+export namespace gitany::backend::github {
+
+class GithubBackend final : public Backend {
+public:
+    explicit GithubBackend(std::string base) : base_(std::move(base)), rows_(build()) {}
+
+    std::string_view id() const override { return "github"; }
+    Capabilities     caps() const override { return find_builtin("github")->caps; }
+    const std::string& base() const override { return base_; }
+
+    // --- the operation table (design §4.2) ---------------------------------------------
+    // Not measured: the shapes are the reference's.
+    std::span<const OpSpec> ops() const override { return rows_; }
+    std::span<const backend::SupportDecl> support() const override { return unsupported_; }
+
+private:
+    // A GET to `path` (already encoded) with `query` rendered from the vars.
+    Result<Request> get(std::string path, std::string_view query, const Vars& vars) const {
+        Request r = request("GET", std::move(path), false);
+        if (query.empty()) return r;
+        auto q = render(query, vars, 1);
+        if (!q) return std::unexpected(q.error());
+        r.url += "?" + *q;
+        return r;
+    }
+
+    // The labels a flow gave as "a,b" -> a JSON array of names.
+    static nlohmann::json split_labels(std::string_view text) {
+        nlohmann::json out = nlohmann::json::array();
+        for (const auto part : std::views::split(text, ',')) {
+            std::string name(part.begin(), part.end());
+            if (!name.empty()) out.push_back(std::move(name));
+        }
+        return out;
+    }
+
+    static std::string repo_path(const Vars& v) {
+        return "/repos/" + std::string(url_encode(var(v, "owner"))) + "/" + std::string(url_encode(var(v, "repo")));
+    }
+
+    std::vector<OpSpec> build() const {
+        using enum PageStyle;
+        return {
+            // Repositories › List repository tags: GET /repos/{owner}/{repo}/tags.
+            {.op = Op::tags_list, .method = "GET", .path = "repos/{owner}/{repo}/tags", .query = rows::list_query,
+             .page = link_next, .fields = rows::ref_fields, .headers = rows::accept},
+            // Git database › Create a reference: POST /repos/{owner}/{repo}/git/refs with
+            // {"ref":"refs/tags/<name>","sha"}; the answer is the ref created.
+{.op = Op::tag_create, .method = "POST", .path = "repos/{owner}/{repo}/git/refs",
+                         .body = R"({{"ref":{ref},"sha":{sha}}})", .fields = rows::ref_created_fields, .headers = rows::accept_json, .vars = rows::ref_tag},
+            // Git database › Delete a reference: DELETE /repos/{owner}/{repo}/git/refs/tags/{ref}.
+            {.op = Op::tag_delete, .method = "DELETE", .path = "repos/{owner}/{repo}/git/refs/tags/{name}",
+             .headers = rows::accept},
+            // Branches › List branches.
+            {.op = Op::branches_list, .method = "GET", .path = "repos/{owner}/{repo}/branches",
+             .query = rows::list_query, .page = link_next, .fields = rows::ref_fields, .headers = rows::accept},
+            // Git database › Create a reference, for a head.
+{.op = Op::branch_create, .method = "POST", .path = "repos/{owner}/{repo}/git/refs",
+                         .body = R"({{"ref":{ref},"sha":{sha}}})", .fields = rows::ref_created_fields, .headers = rows::accept_json, .vars = rows::ref_head},
+            // Git database › Delete a reference, for a head.
+            {.op = Op::branch_delete, .method = "DELETE", .path = "repos/{owner}/{repo}/git/refs/heads/{name}",
+             .headers = rows::accept},
+            // Commits › Get a commit: GET /repos/{owner}/{repo}/commits/{ref}. The same
+            // row resolves a name to its commit: `ref` is a sha, a branch or a tag.
+            {.op = Op::commit_get, .method = "GET", .path = "repos/{owner}/{repo}/commits/{ref}",
+             .fields = rows::commit_fields, .headers = rows::accept},
+            // Commits › List commits: `sha` selects the branch (or commit) to walk; without
+            // --ref the platform walks its default branch, and the query names no sha.
+            {.op = Op::commits_list, .method = "GET", .path = "repos/{owner}/{repo}/commits",
+             .query = "per_page={#limit}&page={#page}&sha={ref}", .page = link_next, .fields = rows::commit_fields,
+             .headers = rows::accept, .when = "ref"},
+            {.op = Op::commits_list, .method = "GET", .path = "repos/{owner}/{repo}/commits",
+             .query = "per_page={#limit}&page={#page}", .page = link_next, .fields = rows::commit_fields,
+             .headers = rows::accept, .when = "!ref"},
+            // Commits › Compare two commits: GET /compare/{basehead}.
+            {.op = Op::compare, .method = "GET", .path = "repos/{owner}/{repo}/compare/{base}...{head}",
+             .fields = rows::compare_fields, .nested_to = "commits", .nested_from = "/commits",
+             .nested_fields = rows::commit_fields, .headers = rows::accept},
+            // Releases › List releases.
+            {.op = Op::releases_list, .method = "GET", .path = "repos/{owner}/{repo}/releases",
+             .query = rows::list_query, .page = link_next, .fields = rows::release_fields, .headers = rows::accept},
+            // Releases › Create a release: the answer is the release; the members are what was given.
+            {.op = Op::release_create, .method = "POST", .path = "repos/{owner}/{repo}/releases",
+             .fields = rows::release_fields, .headers = rows::accept_json, .body_fields = rows::release_create_fields},
+            // Releases › Get a release by tag name.
+            {.op = Op::release_get, .method = "GET", .path = "repos/{owner}/{repo}/releases/tags/{tag}",
+             .fields = rows::release_fields, .headers = rows::accept},
+            // Releases › Get a release by tag name: the assets are the release's `assets`.
+            {.op = Op::assets_list, .method = "GET", .path = "repos/{owner}/{repo}/releases/tags/{tag}",
+             .items = "/assets", .fields = rows::asset_fields, .headers = rows::accept},
+            // Release assets › Delete a release asset: DELETE /releases/assets/{id}.
+            {.op = Op::asset_delete, .method = "DELETE", .path = "repos/{owner}/{repo}/releases/assets/{asset_id}",
+             .headers = rows::accept},
+            // the flow verbs as rows (design §4.4). Repositories › Create a repository for
+            // the authenticated user (POST /user/repos) or for an organization (POST /orgs/{org}/repos):
+            // the row is picked by whether --org was given; the answer is the repository.
+            {.op = Op::repo_create, .method = "POST", .path = "user/repos", .fields = rows::repo_fields, .headers = rows::accept_json, .when = "!owner", .body_fields = rows::repo_create_fields},
+            {.op = Op::repo_create, .method = "POST", .path = "orgs/{owner}/repos", .fields = rows::repo_fields, .headers = rows::accept_json, .when = "owner", .body_fields = rows::repo_create_fields},
+            {.op = Op::repo_get, .method = "GET", .path = "repos/{owner}/{repo}", .fields = rows::repo_fields, .headers = rows::accept},
+            {.op = Op::repo_delete, .method = "DELETE", .path = "repos/{owner}/{repo}", .headers = rows::accept},
+            // Releases › Delete a release: by the id the get read.
+            {.op = Op::release_delete, .method = "DELETE", .path = "repos/{owner}/{repo}/releases/{id}", .headers = rows::accept},
+            // Release assets › Upload: the release object names the asset endpoint as a uri
+            // template (".../assets{?name,label}"); the bytes go there, to another host,
+            // without the credential (rows::upload_steps).
+            {.op = Op::asset_upload, .steps = rows::upload_steps, .uploaded_url_pointer = "/browser_download_url"},
+            // Pull requests › List pull requests; `state` is open | closed | all.
+            {.op = Op::pr_list, .method = "GET", .path = "repos/{owner}/{repo}/pulls",
+             .query = "per_page={#limit}&page={#page}&state={state}", .page = link_next,
+             .fields = rows::discussion_fields, .post = Post::pr_state, .headers = rows::accept},
+            // Pull requests › Get a pull request.
+            {.op = Op::pr_get, .method = "GET", .path = "repos/{owner}/{repo}/pulls/{number}",
+             .fields = rows::discussion_fields, .post = Post::pr_state, .headers = rows::accept},
+            // Pull requests › Create a pull request.
+            {.op = Op::pr_create, .method = "POST", .path = "repos/{owner}/{repo}/pulls",
+             .body = R"({{"title":{title},"head":{head},"base":{base},"body":{body}}})",
+             .fields = rows::discussion_fields, .post = Post::pr_state, .headers = rows::accept_json},
+            // Pull requests › Merge a pull request.
+            {.op = Op::pr_merge, .method = "PUT", .path = "repos/{owner}/{repo}/pulls/{number}/merge",
+             .body = R"({{"merge_method":"merge"}})", .headers = rows::accept_json},
+            // Pull requests › Update a pull request, with state closed.
+            {.op = Op::pr_close, .method = "PATCH", .path = "repos/{owner}/{repo}/pulls/{number}",
+             .body = R"({{"state":"closed"}})", .fields = rows::discussion_fields, .post = Post::pr_state,
+             .headers = rows::accept_json},
+            // Issues › List repository issues. The feed carries pull requests too:
+            // each is marked with a `pull_request` object and skipped.
+            {.op = Op::issue_list, .method = "GET", .path = "repos/{owner}/{repo}/issues",
+             .query = "per_page={#limit}&page={#page}&state={state}", .page = link_next,
+             .fields = rows::discussion_fields, .post = Post::pr_state, .skip_when_present = "/pull_request",
+             .headers = rows::accept},
+            // Issues › Get an issue.
+            {.op = Op::issue_get, .method = "GET", .path = "repos/{owner}/{repo}/issues/{number}",
+             .fields = rows::discussion_fields, .post = Post::pr_state, .headers = rows::accept},
+            // Issues › Create an issue.
+            {.op = Op::issue_create, .method = "POST", .path = "repos/{owner}/{repo}/issues",
+             .body = R"({{"title":{title},"body":{body}}})", .fields = rows::discussion_fields,
+             .post = Post::pr_state, .headers = rows::accept_json},
+            // Issues › Update an issue, with state closed.
+            {.op = Op::issue_close, .method = "PATCH", .path = "repos/{owner}/{repo}/issues/{number}",
+             .body = R"({{"state":"closed"}})", .fields = rows::discussion_fields, .post = Post::pr_state,
+             .headers = rows::accept_json},
+
+            // --- the second tier (design §3.1) --------------------------------------------
+            // Repositories › List repositories for the authenticated user (GET /user/repos) and
+            // › List organization repositories (GET /orgs/{org}/repos): the path is picked by
+            // whether an owner was given, which one template cannot state.
+{.op = Op::repo_list, .method = "GET", .path = "orgs/{owner}/repos", .query = rows::list_query,
+                         .page = link_next, .fields = rows::repo_fields, .headers = rows::accept, .when = "owner"},
+                        {.op = Op::repo_list, .method = "GET", .path = "user/repos", .query = rows::list_query,
+                         .page = link_next, .fields = rows::repo_fields, .headers = rows::accept, .when = "!owner"},
+            // Repositories › Update a repository (PATCH /repos/{owner}/{repo}): the body
+            // carries only the flags that were given, which one template cannot state.
+{.op = Op::repo_update, .method = "PATCH", .path = "repos/{owner}/{repo}", .fields = rows::repo_fields,
+                         .headers = rows::accept_json, .body_fields = rows::repo_update_fields},
+            // Releases › Update a release: PATCH /repos/{owner}/{repo}/releases/{id}; `name`
+            // is the title and `body` the notes, and the flags are what was given.
+            {.op = Op::release_edit, .method = "PATCH", .path = "repos/{owner}/{repo}/releases/{id}",
+             .fields = rows::release_fields, .headers = rows::accept_json, .body_fields = rows::release_edit_fields},
+            // Pull requests › Update a pull request, with the given title and body.
+            {.op = Op::pr_edit, .method = "PATCH", .path = "repos/{owner}/{repo}/pulls/{number}",
+             .fields = rows::discussion_fields,
+             .post = Post::pr_state, .headers = rows::accept_json, .body_fields = rows::discussion_edit_fields},
+            // Pull requests › Update a pull request, with state open.
+            {.op = Op::pr_reopen, .method = "PATCH", .path = "repos/{owner}/{repo}/pulls/{number}",
+             .body = R"({{"state":"open"}})", .fields = rows::discussion_fields, .post = Post::pr_state,
+             .headers = rows::accept_json},
+            // Issues › List issue comments on a pull request: a pull request is an issue
+            // for comments (REST › "Comments on pull requests use the issues API").
+            {.op = Op::pr_comments, .method = "GET", .path = "repos/{owner}/{repo}/issues/{number}/comments",
+             .query = rows::list_query, .page = link_next, .fields = rows::comment_fields, .headers = rows::accept},
+            // Issues › Create an issue comment on a pull request.
+            {.op = Op::pr_comment, .method = "POST", .path = "repos/{owner}/{repo}/issues/{number}/comments",
+             .body = R"({{"body":{body}}})", .fields = rows::comment_fields, .headers = rows::accept_json},
+            // Issues › Add labels to an issue, for a pull request: the body is a JSON
+            // array of names, which a template of string values cannot state.
+{.op = Op::pr_labels, .method = "POST", .path = "repos/{owner}/{repo}/issues/{number}/labels",
+                         .headers = rows::accept_json, .body_arrays = rows::labels_array},
+            // Issues › Update an issue, with the given title and body.
+            {.op = Op::issue_edit, .method = "PATCH", .path = "repos/{owner}/{repo}/issues/{number}",
+             .fields = rows::discussion_fields,
+             .post = Post::pr_state, .headers = rows::accept_json, .body_fields = rows::discussion_edit_fields},
+            // Issues › Update an issue, with state open.
+            {.op = Op::issue_reopen, .method = "PATCH", .path = "repos/{owner}/{repo}/issues/{number}",
+             .body = R"({{"state":"open"}})", .fields = rows::discussion_fields, .post = Post::pr_state,
+             .headers = rows::accept_json},
+            // Issues › List issue comments.
+            {.op = Op::issue_comments, .method = "GET", .path = "repos/{owner}/{repo}/issues/{number}/comments",
+             .query = rows::list_query, .page = link_next, .fields = rows::comment_fields, .headers = rows::accept},
+            // Issues › Create an issue comment.
+            {.op = Op::issue_comment, .method = "POST", .path = "repos/{owner}/{repo}/issues/{number}/comments",
+             .body = R"({{"body":{body}}})", .fields = rows::comment_fields, .headers = rows::accept_json},
+            // Issues › List labels for a repository (GET /repos/{owner}/{repo}/labels).
+            {.op = Op::labels_list, .method = "GET", .path = "repos/{owner}/{repo}/labels", .query = rows::list_query,
+             .page = link_next, .fields = rows::label_fields, .headers = rows::accept},
+            // Issues › Create a label: the body carries the name and the color and
+            // description when they were given (both are nullable in the reference).
+{.op = Op::label_create, .method = "POST", .path = "repos/{owner}/{repo}/labels",
+                         .fields = rows::label_fields, .headers = rows::accept_json, .body_fields = rows::label_create_fields},
+            // Issues › Delete a label: DELETE /repos/{owner}/{repo}/labels/{name}.
+            {.op = Op::label_delete, .method = "DELETE", .path = "repos/{owner}/{repo}/labels/{name}",
+             .headers = rows::accept},
+            // Issues › List milestones.
+            {.op = Op::milestones_list, .method = "GET", .path = "repos/{owner}/{repo}/milestones",
+             .query = rows::list_query, .page = link_next, .fields = rows::milestone_fields, .headers = rows::accept},
+            // search (design §3.1) — the platform's own search; `stamp`
+            // carries the kind into every item.
+            {.op = Op::search_repos, .method = "GET", .path = "search/repositories",
+             .query = "q={query}&per_page={#limit}&page={#page}", .page = link_next,
+             .fields = rows::search_repo_fields, .headers = rows::accept, .stamp = "repo"},
+            {.op = Op::search_issues, .method = "GET", .path = "search/issues",
+             .query = "q={query}+is:issue&per_page={#limit}&page={#page}", .page = link_next,
+             .fields = rows::search_discussion_fields, .headers = rows::accept, .stamp = "issue"},
+            {.op = Op::search_prs, .method = "GET", .path = "search/issues",
+             .query = "q={query}+is:pr&per_page={#limit}&page={#page}", .page = link_next,
+             .fields = rows::search_discussion_fields, .headers = rows::accept, .stamp = "pr"},
+            {.op = Op::search_code, .method = "GET", .path = "search/code",
+             .query = "q={query}&per_page={#limit}&page={#page}", .page = link_next,
+             .fields = rows::search_code_fields, .headers = rows::accept, .stamp = "code"},
+            // CI executions (design §3.1) — actions runs and workflows. The
+            // cancel/retry/start dispatches are POST with an empty body; the
+            // answers carry no content. run.logs is the raw stream (core reads
+            // it: the authed hop never follows github's 302 to the signed url).
+            {.op = Op::run_list, .method = "GET", .path = "repos/{owner}/{repo}/actions/runs",
+             .query = "per_page={#limit}&page={#page}", .page = link_next, .items = "/workflow_runs",
+             .fields = rows::run_fields, .post = Post::run_state, .headers = rows::accept},
+            {.op = Op::run_get, .method = "GET", .path = "repos/{owner}/{repo}/actions/runs/{id}",
+             .fields = rows::run_fields, .post = Post::run_state, .headers = rows::accept},
+            {.op = Op::run_cancel, .method = "POST", .path = "repos/{owner}/{repo}/actions/runs/{id}/cancel",
+             .headers = rows::accept_json},
+            {.op = Op::run_retry, .method = "POST", .path = "repos/{owner}/{repo}/actions/runs/{id}/rerun",
+             .headers = rows::accept_json},
+            {.op = Op::run_logs, .method = "GET", .path = "repos/{owner}/{repo}/actions/runs/{id}/logs",
+             .headers = rows::accept},
+            {.op = Op::run_artifacts, .method = "GET", .path = "repos/{owner}/{repo}/actions/runs/{id}/artifacts",
+             .query = "per_page={#limit}&page={#page}", .page = link_next, .items = "/artifacts",
+             .fields = rows::artifact_fields, .headers = rows::accept},
+            {.op = Op::workflow_list, .method = "GET", .path = "repos/{owner}/{repo}/actions/workflows",
+             .query = "per_page={#limit}&page={#page}", .page = link_next, .items = "/workflows",
+             .fields = rows::workflow_fields, .headers = rows::accept},
+            {.op = Op::workflow_start, .method = "POST", .path = "repos/{owner}/{repo}/actions/workflows/{id}/dispatches",
+             .body = R"({{"ref":{ref}}})", .headers = rows::accept_json},
+        };
+    }
+
+    Request request(std::string_view method, std::string path, bool json_body) const {
+        Request r;
+        r.method                          = method;
+        r.url                             = base_ + path;
+        r.headers["Accept"]               = "application/vnd.github+json";
+        r.headers["X-GitHub-Api-Version"] = "2022-11-28";
+        if (json_body) r.headers["Content-Type"] = "application/json";
+        return r;
+    }
+
+    std::string     base_;
+    // What this platform declares it does not serve (design §4.3): every op of
+    // the catalog is a row above or a line here, so a refusal can say why.
+    static constexpr backend::SupportDecl unsupported_[] = {
+        // GitHub has no endpoint to archive a repository through the API: it is a web action.
+        {backend::Op::repo_archive, backend::Support::unsupported, "GitHub has no archive endpoint: a repository is archived from its web UI"},
+    };
+
+    std::vector<OpSpec> rows_; // per instance: the plan closures build urls from base_
+};
+
+std::unique_ptr<Backend> make(std::string base) { return std::make_unique<GithubBackend>(std::move(base)); }
+
+} // namespace gitany::backend::github

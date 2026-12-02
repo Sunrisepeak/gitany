@@ -1,0 +1,410 @@
+// gitany.net — the ONE place a credential touches a request.
+//
+// Invariants enforced here, in one place, because they are structural
+// (design §8.2): a request whose URL carries a URL-parameter
+// credential is refused before it is sent; the auth header is injected from
+// the resolved account — never baked into a plan by a backend partition; a
+// request that carries the credential does not follow redirects (tinyhttps
+// re-sends every header to whatever host a Location names, which would hand
+// the token to a third party); a pre-signed upload (authed=false) never sees
+// the header); a credential reaches only the hosts its platform declares
+// (`allowed_hosts`: a plan, an api url or a mirror step cannot send it
+// elsewhere), over https only, and every URL is read by the one parser
+// (`backend::url_authority`): a URL a second reader could take as another
+// host is refused before anything is sent; and no request body carries the
+// token's value (a paste of the token into a title or a comment is refused,
+// not sent).
+//
+// one HttpClient per thread (tinyhttps pools keep-alive connections
+// inside a client; the first implementation built one per request and paid a TLS handshake each
+// time); the answer carries the platform's headers (Link, X-Next-Page,
+// X-RateLimit-*, Retry-After) for pagination and the limiter; the HTTP
+// status → error class mapping of design §5.2 lives here, once.
+
+export module gitany.net;
+
+import std;
+import gitany.auth;
+import gitany.backend;
+import gitany.sanitize;
+import mcpplibs.mwrap.xxhash;
+import mcpplibs.tinyhttps;
+
+namespace tinyhttps = mcpplibs::tinyhttps;
+
+export namespace gitany::net {
+
+// The seam tests fake. Real transport goes through mcpplibs.tinyhttps.
+class Transport {
+public:
+    virtual ~Transport() = default;
+    virtual backend::Result<backend::HttpResponseLike> send(const backend::Request& r) = 0;
+    // What a request WOULD be, for --dry-run: the transport's own header
+    // names (none today; a proxy or a user agent would land here).
+    virtual std::vector<std::string> extra_header_names() const { return {}; }
+};
+
+// The largest body `send()` will hold: a release asset bigger than this is
+// read as truncated and reported as such, never hashed from half its bytes.
+inline constexpr std::int64_t max_body_bytes = 256ll * 1024 * 1024;
+
+// The host of a URL as a send reads it — through the one parser, so a URL
+// that parser refuses (userinfo, a port that is not a number) has no host
+// here either, and a request to it is refused before that matters.
+inline std::string host_of(std::string_view url) {
+    const auto a = backend::url_authority(url);
+    return a ? a->host : std::string{};
+}
+
+// Seconds until the platform's Retry-After: a number of seconds, or an HTTP
+// date; 0 when absent or unreadable.
+inline std::chrono::seconds retry_after(const std::string& value) {
+    if (value.empty()) return {};
+    if (const long secs = std::atol(value.c_str()); secs > 0 && value.find_first_not_of("0123456789") == std::string::npos)
+        return std::chrono::seconds(secs);
+    std::tm tm{};
+    if (std::sscanf(value.c_str(), "%*[^,], %d-%3[a-zA-Z]-%d %d:%d:%d", &tm.tm_mday, nullptr, &tm.tm_year, &tm.tm_hour, &tm.tm_min, &tm.tm_sec) >= 5)
+        return std::chrono::seconds(60); // an HTTP date: the common "retry in a minute"
+    return {};
+}
+
+
+
+// The class of a non-2xx answer (design §5.2; the platform decides only
+// which 403 is rate limiting, through its rate-limit headers). One place: the
+// real transport and every fake classify through it, so a test's 404 is the
+// same not_found a platform's is.
+inline backend::Error classify(const backend::Request& r, const backend::HttpResponseLike& out) {
+    using backend::ErrCode;
+    const auto message = backend::jstr(backend::parse_json(out.body), "message");
+    backend::Error e;
+    e.http    = out.status;
+    e.message = std::format("{} {} -> {}", r.method, sanitize::redact_url(r.url), out.status);
+    if (!message.empty()) e.message += std::format(": {}", message);
+    const bool rate_limited_403 = out.status == 403 && out.header("X-RateLimit-Remaining") == "0";
+    switch (out.status) {
+    case 401:
+        e.code   = ErrCode::Auth;
+        e.remedy = "check the token's validity and scopes: gitany auth test <account>";
+        break;
+    case 429:
+    case 403:
+        if (out.status == 429 || rate_limited_403) {
+            e.code         = ErrCode::RateLimit;
+            e.rate_limited = true;
+            e.retry_after  = retry_after(out.header("Retry-After"));
+            if (e.retry_after.count() == 0 && out.status == 403) e.retry_after = std::chrono::seconds(60);
+            e.remedy = std::format("retry after {}s, or add an account to the pool (--pool)", e.retry_after.count());
+        } else {
+            e.code   = ErrCode::Remote;
+            e.remedy = "the token lacks the permission for this; gitany auth test <account> shows what it has";
+        }
+        break;
+    case 404:
+        e.code   = ErrCode::NotFound;
+        e.remedy = "check the owner/repo/tag; gitany <noun> list -R owner/repo";
+        break;
+    case 409:
+        e.code   = ErrCode::Conflict;
+        e.remedy = "it already exists; gitany <noun> get, or pass --on-exists skip";
+        break;
+    case 400:
+    case 422:
+        e.code   = ErrCode::Remote;
+        e.remedy = "the platform refused the request's content; gitany <noun> create --dry-run shows what would be sent";
+        break;
+    default:
+        if (out.status >= 300 && out.status < 400) {
+            e.code   = ErrCode::Remote;
+            e.remedy = "a redirect is not followed with a credential; call the platform's own API host";
+        } else {
+            e.code   = ErrCode::Remote;
+            e.remedy = out.status == 0 ? "is the host reachable, and is the scheme https? (GITANY_TLS_VERIFY=0 for a test CA)"
+                                       : "the platform failed; an idempotent request was retried, this one was not";
+            // A request that may have been applied before the failure left
+            // the remote state unknown (design §7.5).
+            e.uncertain = !r.idempotent() && (out.status == 0 || out.status == 408 || out.status >= 500);
+        }
+    }
+    return e;
+}
+
+
+// tinyhttps-backed transport. Response fields land in the backend layer's own
+// vocabulary (no platform detail leaks past this seam).
+class TinyTransport final : public Transport {
+public:
+    // Verification off is a recorded degradation the CLI must announce (a
+    // self-managed instance behind a private CA, the loopback fake in tests);
+    // it is never the transport's own decision. `timeout` is the config's
+    // [http] timeout in seconds: the bound of one read and of the connect
+    // (0: the library's own, 10 s to connect and 60 s to read).
+    explicit TinyTransport(bool verify_tls = true, std::chrono::seconds timeout = {})
+        : verify_tls_(verify_tls), timeout_(timeout) {}
+
+    backend::Result<backend::HttpResponseLike> send(const backend::Request& r) override {
+        tinyhttps::HttpRequest req;
+        if (r.method == "GET") req.method = tinyhttps::Method::GET;
+        else if (r.method == "POST") req.method = tinyhttps::Method::POST;
+        else if (r.method == "PUT") req.method = tinyhttps::Method::PUT;
+        else if (r.method == "DELETE") req.method = tinyhttps::Method::DELETE_;
+        else if (r.method == "PATCH") req.method = tinyhttps::Method::PATCH;
+        else if (r.method == "HEAD") req.method = tinyhttps::Method::HEAD;
+        req.url     = r.url;
+        req.headers = r.headers;
+        req.body    = r.body;
+
+        tinyhttps::HttpClientConfig cfg;
+        cfg.maxRedirects         = r.follow_redirects ? 3 : 0;
+        cfg.maxResponseBodyBytes = max_body_bytes;
+        cfg.verifySsl            = verify_tls_;
+        cfg.extraCaFile          = r.ca_file; // trusted beside the system's roots (design §8.5)
+        if (timeout_ > std::chrono::seconds::zero()) {
+            const auto ms = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(timeout_).count());
+            cfg.readTimeoutMs    = ms;
+            cfg.connectTimeoutMs = std::min(ms, 10000);
+        }
+        // One client per thread, per redirect policy and per CA file: a client
+        // owns a connection pool and is not synchronized (tinyhttps), and its
+        // config is fixed at construction. Kept across requests, a keep-alive
+        // connection spares the next request its handshake.
+        const int slot = r.follow_redirects ? 1 : 0;
+        thread_local std::map<std::string, std::optional<tinyhttps::HttpClient>> clients[2];
+        auto&      client = clients[slot][r.ca_file];
+        if (!client) client.emplace(cfg);
+        const auto began = std::chrono::steady_clock::now();
+        auto       resp  = client->send(req);
+
+        backend::HttpResponseLike out;
+        out.status        = resp.statusCode;
+        out.body          = std::move(resp.body);
+        out.body_complete = resp.bodyComplete;
+        out.elapsed_ms    = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - began).count();
+        for (const auto& [k, v] : resp.headers) out.headers.emplace_back(k, v);
+        // A raw-byte stream asked for the redirect itself: the 3xx is the
+        // answer, and the credential-free fetch of Location happens in core.
+        const bool redirect_is_the_answer = r.expect_redirect && out.status >= 300 && out.status < 400;
+        if (!resp.ok() && !redirect_is_the_answer) {
+            auto e = classify(r, out);
+            // tinyhttps puts the path in its text when a CA file cannot be read
+            // or holds no certificate; say which knob, before anyone turns verification off
+            if (out.status == 0 && !r.ca_file.empty() && resp.statusText.find(r.ca_file) != std::string::npos)
+                e.remedy = std::format("the CA file '{}' cannot be read or holds no certificate; fix it ([host.<name>] ca_file / GITANY_CA_FILE)", r.ca_file);
+            // an image with no root store (openkal on Windows reads none) fails before it adds
+            // the extra CA; the roots are then named in SSL_CERT_FILE
+            else if (out.status == 0 && resp.statusText.find("no CA certificate bundle") != std::string::npos)
+                e.remedy = "this image carries no root store: name a PEM of roots in SSL_CERT_FILE (a private CA: [host.<name>] ca_file / "
+                           "GITANY_CA_FILE adds to those roots); GITANY_TLS_VERIFY=0 for a test CA";
+            return std::unexpected(e);
+        }
+        return out;
+    }
+
+private:
+    bool                verify_tls_;
+    std::chrono::seconds timeout_;
+};
+
+// The retry policy of the thread (design §7.4): idempotent requests are retried
+// on 408/429/5xx and transport failures, `retries` times at most, after
+// `backoff`·2^n plus a jitter of 0–50% — or the platform's Retry-After when it
+// asks for longer. A pool's job runs with retries off: the pool retries jobs
+// itself (design §7.2), and two layers would multiply. Non-idempotent requests
+// are never retried here: a repeated POST is a duplicate.
+struct RetryPolicy {
+    int                         retries = 3;
+    std::chrono::milliseconds   backoff{500};
+    // Called before each retry (the request event of design §5.3 says why).
+    std::function<void(const backend::Request&, const backend::Error&, int attempt, std::chrono::milliseconds after)> on_retry;
+};
+
+inline RetryPolicy& retry_policy() {
+    thread_local RetryPolicy policy;
+    return policy;
+}
+
+namespace detail {
+
+inline std::chrono::milliseconds backoff_for(const RetryPolicy& p, int attempt, const backend::Error& e) {
+    const auto base = p.backoff.count() * (1 << attempt);
+    // 0 or half, from the clock: the spread two retrying callers need, no <random>
+    const auto jitter = base / 2 * (std::chrono::steady_clock::now().time_since_epoch().count() & 1);
+    auto wait = std::chrono::milliseconds(base + jitter);
+    if (e.retry_after > wait) wait = e.retry_after; // the platform asked for longer
+    return wait;
+}
+
+} // namespace detail
+
+// The guard: a URL that names a credential parameter never leaves the tool,
+// and neither does one a second reader could read as another host (userinfo
+// in the authority, a port that is not a number). This is the
+// structural half of the URL-credential leak prevention; the textual half
+// lives in gitany.sanitize. Every send path passes here, credential or none.
+backend::Result<std::monostate> guard_url(const backend::Request& r) {
+    if (auto a = backend::url_authority(r.url); !a)
+        return std::unexpected(backend::Error{
+            backend::ErrCode::Usage,
+            std::format("{} — {}", sanitize::redact_url(r.url), a.error()),
+            "an API URL is https://<host>[:<port>]/… with no userinfo"});
+    static const std::regex cred(R"((access[_-]?token|token|secret|api[_-]?key)=)", std::regex::icase);
+    if (std::regex_search(r.url, cred))
+        return std::unexpected(backend::Error{
+            backend::ErrCode::Usage,
+            sanitize::redact_url(r.url) + " — request URL carries a credential parameter",
+            "credentials travel in headers only; this request shape is a bug"});
+    return std::monostate{};
+}
+
+// A header is one line. A value with a CR, an LF or a NUL would end that line and
+// start another — a header of a platform answer's choosing on a credential-free
+// hop (tinyhttps writes values raw). Every send passes here,
+// whatever built the request: a row, a file's step, `api -H`.
+inline backend::Result<std::monostate> guard_headers(const backend::Request& r) {
+    const auto line_break = [](std::string_view s) { return s.find_first_of("\r\n") != std::string_view::npos || s.find('\0') != std::string_view::npos; };
+    for (const auto& [name, value] : r.headers) {
+        if (line_break(name) || name.find(':') != std::string::npos)
+            return std::unexpected(backend::Error{backend::ErrCode::Usage, std::format("a header name is not a name: {}", sanitize::scrub(name)),
+                                                "a header name is a token; the value follows the colon"});
+        if (line_break(value))
+            return std::unexpected(backend::Error{backend::ErrCode::Usage,
+                std::format("the '{}' header's value holds a line break", sanitize::scrub(name)),
+                "an answer that names such a header is hostile; gitany platforms show states the step's headers_from"});
+    }
+    return std::monostate{};
+}
+
+// Authenticated send: guard, the credential's own three guards (scheme, host
+// and body), inject header, transport.
+backend::Result<backend::HttpResponseLike> send_authed(Transport& transport, const auth::ResolvedToken& token,
+                                                       const backend::Request& plan) {
+    if (auto g = guard_url(plan); !g) return std::unexpected(g.error());
+    const auto authority = backend::url_authority(plan.url);
+    if (authority->scheme != "https")
+        // On another scheme the credential is text on the wire, wherever the
+        // host is; an instance behind a private CA is still https.
+        return std::unexpected(backend::Error{
+            backend::ErrCode::Usage,
+            std::format("{} — the scheme is {}, and a credential travels over https only", sanitize::redact_url(plan.url), authority->scheme),
+            "name the host as https://<host> (a private CA: [host.<name>] ca_file / GITANY_CA_FILE; for a test double, GITANY_TLS_VERIFY=0)"});
+    if (!token.allowed_hosts.empty() && std::ranges::find(token.allowed_hosts, authority->host) == token.allowed_hosts.end()) {
+        std::string all;
+        for (const auto& h : token.allowed_hosts) all += (all.empty() ? "" : ", ") + h;
+        return std::unexpected(backend::Error{
+            backend::ErrCode::Usage,
+            std::format("account '{}' may send its credential to {} only, not {}", token.account, all, authority->host),
+            "pass --account with an account of that platform, or declare the host under [host.<name>]"});
+    }
+    if (token.allowed_hosts.empty()) // fail-closed: a credential with no host it may reach reaches none
+        return std::unexpected(backend::Error{
+            backend::ErrCode::Usage, std::format("account '{}' declares no host its credential may reach", token.account),
+            "an account names its host; a platform file names its hosts"});
+    if (auto g = guard_headers(plan); !g) return std::unexpected(g.error());
+    if (token.secret.size() >= 8 && plan.body.find(token.secret) != std::string::npos)
+        return std::unexpected(backend::Error{
+            backend::ErrCode::Usage, "the request body carries the token's value",
+            "remove the token from the text (a title, a body, a comment), then repeat"});
+    backend::Request r = plan;
+    r.headers[token.header_name] = token.header_value;
+    r.follow_redirects           = false; // the credential stays on the platform's host
+    r.ca_file                    = token.ca_file; // the account's private CA, if it names one
+    const auto& policy = retry_policy();
+    for (int attempt = 0;; ++attempt) {
+        auto out = transport.send(r);
+        if (!out) {
+            // a request that may have been applied before the failure left the
+            // remote state unknown (design §7.5): the real request decides
+            auto e       = out.error();
+            const bool maybe = e.http == 0 || e.http == 408 || e.http >= 500;
+            e.uncertain = maybe && !r.idempotent();
+            out = std::unexpected(e);
+        }
+        const bool retryable = !out && r.idempotent() && attempt < policy.retries &&
+                               (out.error().http == 0 || out.error().http == 408 || out.error().http == 429 || out.error().http >= 500);
+        if (!retryable) return out;
+        const auto wait = detail::backoff_for(policy, attempt, out.error());
+        if (policy.on_retry) policy.on_retry(r, out.error(), attempt + 1, wait);
+        std::this_thread::sleep_for(wait);
+    }
+}
+
+// Credential-free send: the guard still applies (a plan is never trusted to be
+// clean), no header is injected. Pre-signed uploads and public downloads. The
+// credential is known to the caller, so it is named here: a plain hop that
+// carries it — as a credential header, in a header's value, in its URL — is
+// refused, wherever the hop's URL came from (an answer names it).
+backend::Result<backend::HttpResponseLike> send_plain(Transport& transport, const auth::ResolvedToken& token, const backend::Request& plan) {
+    if (auto g = guard_url(plan); !g) return std::unexpected(g.error());
+    if (auto g = guard_headers(plan); !g) return std::unexpected(g.error());
+    static const std::set<std::string, std::less<>> credentials{"authorization", "proxy-authorization", "cookie", "private-token", "x-api-key"};
+    for (const auto& [name, _] : plan.headers) {
+        std::string lower(name);
+        std::ranges::transform(lower, lower.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        if (credentials.contains(lower) || name == token.header_name)
+            return std::unexpected(backend::Error{backend::ErrCode::Usage,
+                std::format("{} — a credential-free hop carries no '{}' header", sanitize::redact_url(plan.url), name),
+                "the credential goes to the platform's own host in the step that is authed; an answer that names the header is hostile"});
+    }
+    if (token.secret.size() >= 8) {
+        if (plan.url.find(token.secret) != std::string::npos)
+            return std::unexpected(backend::Error{backend::ErrCode::Usage, sanitize::redact_url(plan.url) + " — the URL carries the token's value",
+                                                 "an answer that names such a URL is hostile; nothing is sent"});
+        for (const auto& [name, value] : plan.headers)
+            if (value.find(token.secret) != std::string::npos)
+                return std::unexpected(backend::Error{backend::ErrCode::Usage, std::format("the '{}' header's value carries the token's value", sanitize::scrub(name)),
+                                                     "an answer that names such a header is hostile; nothing is sent"});
+    }
+    return transport.send(plan);
+}
+
+// multipart/form-data with ONE file field, as gitee and gitlab accept it. The
+// boundary is derived from the bytes (XXH3, seeded until unique) so that a
+// fixed string never appears in the file being sent.
+struct MultipartBody {
+    std::string content_type; // the whole header value, boundary included
+    std::string body;
+};
+
+inline MultipartBody multipart(std::string_view field, std::string_view file_name, std::string_view bytes) {
+    // A fast non-cryptographic digest is all a boundary needs (index module
+    // mcpplibs.mwrap.xxhash); sha256 is reserved for integrity, where it is the
+    // manifest's currency.
+    std::string boundary = std::format("gitany-{:016x}", XXH3_64bits(bytes.data(), bytes.size()));
+    for (std::uint64_t n = 1; bytes.find(boundary) != std::string_view::npos && n < 100; ++n)
+        boundary = std::format("gitany-{:016x}", XXH3_64bits_withSeed(bytes.data(), bytes.size(), n));
+    MultipartBody out;
+    out.content_type = "multipart/form-data; boundary=" + boundary;
+    out.body         = std::format("--{}\r\nContent-Disposition: form-data; name=\"{}\"; filename=\"{}\"\r\n"
+                                   "Content-Type: application/octet-stream\r\n\r\n",
+                                   boundary, field, file_name);
+    out.body.append(bytes);
+    out.body.append(std::format("\r\n--{}--\r\n", boundary));
+    return out;
+}
+
+// What a response teaches about the account's budget (design §7.3): the
+// remaining requests and when the window resets, as the platform's headers
+// state them; nothing when it states none.
+struct RateLimitState {
+    std::optional<long>        limit;
+    std::optional<long>        remaining;
+    std::optional<long long>   reset_epoch;
+};
+
+inline RateLimitState rate_limit_state(const backend::BackendDesc& desc, const backend::HttpResponseLike& resp) {
+    RateLimitState out;
+    const auto number = [&](std::string_view name) -> std::optional<long> {
+        const auto v = resp.header(name);
+        if (v.empty() || v.find_first_not_of("0123456789") != std::string::npos) return std::nullopt;
+        return std::atol(v.c_str());
+    };
+    const auto& facts = desc.rate_limit;
+    out.limit     = facts.limit_header.empty() ? std::nullopt : number(facts.limit_header);
+    out.remaining = facts.remaining_header.empty() ? std::nullopt : number(facts.remaining_header);
+    if (!facts.reset_header.empty())
+        if (const auto v = resp.header(facts.reset_header); !v.empty() && v.find_first_not_of("0123456789") == std::string::npos)
+            out.reset_epoch = std::atoll(v.c_str());
+    return out;
+}
+
+} // namespace gitany::net

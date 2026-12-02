@@ -1,0 +1,53 @@
+---
+name: gitany-asset
+description: Upload, verify, list, download and delete a release's files. Use when artifacts join a release, or their digests have to be proven after an upload.
+license: Apache-2.0
+---
+
+# asset — the files of a release
+
+Every platform's upload is two hops — a prepared target, then the bytes — and gitany folds them
+into one verb. `--dry-run` shows the exact steps it will take; `--tag` names the release.
+
+## Start here
+
+```console
+$ gitany asset upload dist/my-tool.tar.gz --tag v1.2.0 -R github.com/acme/my-tool --dry-run
+$ gitany asset list --tag v1.2.0 -R github.com/acme/my-tool
+```
+
+| When you need | Add | Default |
+|---|---|---|
+| several files in one call | `asset upload FILE…` | one |
+| the download to land somewhere | `asset download FILE --out PATH` | the file's name |
+| a digest check against a list | `asset verify --manifest m.jsonl` | required for a verify |
+
+## Heuristics
+
+- The release must exist: [release create](../gitany-release/SKILL.md) first.
+- `asset upload` prints the digests it sent (sha256 or xxh64): copy them into a manifest — JSON
+  lines or an array of `{file, sha256}` / `{file, xxh64}` — and `asset verify` downloads each
+  asset and compares. Exit 6 is a mismatch: never publish past one.
+- The download hop carries no credential where the platform allows it.
+- `asset delete` is destructive: `--yes` off a terminal, and it lists first.
+
+## Scenarios
+
+| To | In order | See |
+|---|---|---|
+| ship a release | `tag create` → `release create` → `asset upload` → `asset verify` → `release edit --draft false` | [release](../gitany-release/SKILL.md), [tag](../gitany-tag/SKILL.md) |
+| mirror everywhere | the plan carries each asset's digest; `mirror` uploads and verifies per target | [mirror](../gitany-mirror/SKILL.md) |
+| fetch what shipped | `asset list` → `asset download` | — |
+
+## Reference
+
+- Shapes: `asset list` `asset[]`, `asset upload` `upload`, `asset verify` `verify`, the other
+  writes `action` — `gitany schema asset.upload`.
+- Exit codes: 2 usage, 5 the platform refused, 6 a digest did not match, 7 the release or asset
+  was not found.
+- Flags: `gitany asset <verb> --help`.
+
+## See also
+
+[release](../gitany-release/SKILL.md) — what the files belong to; [mirror](../gitany-mirror/SKILL.md) —
+upload and verify across platforms; the repository's [publishing a release](../../../.agents/skills/gitany-publish-release/SKILL.md).

@@ -1,0 +1,1273 @@
+// gitany.core — orchestration. Platform-agnostic by construction: it drives the
+// Backend interface + Transport seam, so every flow is testable with a fake
+// transport and no network. What differs between platforms is data inside the
+// partitions (design §1.3: "mechanism in the engine, platform facts in data").
+//
+// (design §4.2): one pipeline for every row-backed verb —
+//   need (the capability bit) → plan (render the row) → send (gitany.net injects
+//   the credential) → parse (the field map) → paginate (the page style) —
+//   and the flows that need several steps (an ensure-create, a fetch-then-
+//   delete, an upload's two hops) compose the same rows. Everything a flow
+//   answers is a normalized JSON object (design §4.2): gitany.output projects,
+//   sanitizes and prints it; nothing here formats a line.
+//
+// While the partitions are being converted to rows (one at a time), a verb
+// without a row falls back to the plan_*/parse_* pair it had before; the
+// fallback goes when the last partition is rows.
+
+export module gitany.core;
+
+import std;
+import gitany.auth;
+import gitany.backend;
+import gitany.net;
+import gitany.sanitize;
+import gitany.sha256;
+import mcpplibs.mwrap.xxhash;
+import mcpplibs.os.fs;
+import nlohmann.json;
+
+namespace os = mcpplibs::os;
+
+export namespace gitany::core {
+
+using backend::Error;
+using backend::ErrCode;
+using backend::Result;
+using backend::Vars;
+
+// The exit is the contract (design §5.2): 0 ok, 1 internal, 2 usage/config,
+// 3 auth, 4 rate limit, 5 remote, 6 verify, 7 not found, 8 conflict.
+int exit_code(const Error& e) {
+    switch (e.code) {
+    case ErrCode::Auth:     return 3;
+    case ErrCode::RateLimit: return 4;
+    case ErrCode::Verify:   return 6;
+    case ErrCode::Usage:
+    case ErrCode::Config:
+    case ErrCode::Unsupported: return 2;
+    case ErrCode::Remote:   return 5;
+    case ErrCode::NotFound: return 7;
+    case ErrCode::Conflict: return 8;
+    case ErrCode::Internal: return 1;
+    }
+    return 1;
+}
+
+namespace detail {
+
+// A response whose body was cut short is never parsed: half a JSON document
+// reads as "no repo in response", which would blame the platform for our read.
+Result<backend::HttpResponseLike> checked(backend::Result<backend::HttpResponseLike> resp) {
+    if (!resp) return std::unexpected(resp.error());
+    if (!resp->body_complete)
+        return std::unexpected(Error{ErrCode::Remote, "truncated response", "retry"});
+    return resp;
+}
+
+// A flow-backed verb the platform lacks is refused before any request, with the
+// platform's fact and what to do instead (design §4.3): kind `unsupported`.
+Result<std::monostate> need(bool capability, std::string_view backend_id, std::string_view what,
+                            std::string_view remedy, std::string_view reason) {
+    if (capability) return std::monostate{};
+    return std::unexpected(Error{ErrCode::Unsupported,
+                                 std::format("{} does not support {}: {}", backend_id, what, reason),
+                                 std::string(remedy)});
+}
+
+// A full commit id needs no lookup: 40 hex digits (SHA-1) or 64 (SHA-256).
+inline bool is_commit_id(std::string_view text) {
+    return (text.size() == 40 || text.size() == 64) &&
+           std::ranges::all_of(text, [](char c) { return std::isxdigit(static_cast<unsigned char>(c)); });
+}
+
+} // namespace detail
+
+// --- the one pipeline (design §4.2) --------------------------------------------------
+
+// A list's knobs (design §4.2): `limit` 0 reads every page, bounded by
+// `max_pages`; `page` is the first page to read.
+struct Page {
+    long limit     = 30;
+    long page      = 1;
+    long max_pages = 100;
+};
+
+// What one op answers: the normalized data (an array for a list, an object
+// otherwise), what the list knows about its pages, the last response's status
+// and headers (the limiter and the envelope's meta read them), and the
+// requests that were — or, under --dry-run, would be — sent.
+struct OpResult {
+    nlohmann::json                      data;
+    long                                count    = 0;
+    long                                page     = 1;
+    bool                                has_more = false;
+    int                                 http     = 0;
+    backend::HttpResponseLike           last;
+    std::vector<backend::Request>       requests;
+};
+
+// The support check (design §4.3): a verb the platform does not serve is
+// refused before any request, with the platform's own fact and the next step —
+// never a bare "no row".
+Result<std::monostate> need(const backend::Backend& b, backend::Op op) {
+    const auto [state, reason] = b.support_of(op);
+    if (state == backend::Support::supported) return std::monostate{};
+    const std::string name(backend::to_string(op)); // the user's spelling: "commit.compare"
+    const auto elsewhere = "an account on another platform can (--platform, -R host/owner/repo), or do it from the platform's web UI";
+    Error e{ErrCode::Unsupported, std::format("{} does not support {}", b.id(), name), elsewhere};
+    switch (state) {
+    case backend::Support::unsupported:
+        e.message = std::format("{} does not support {}: {}", b.id(), name, reason);
+        break;
+    case backend::Support::planned:
+        e.planned = true;
+        e.message = std::format("{} does not support {} yet: {}", b.id(), name, reason);
+        break;
+    default:
+        e.message = std::format("{} neither serves nor declares {}", b.id(), name);
+        e.remedy  = std::format("see `gitany platforms show {}`; a built-in lacking the declaration is a bug, a platform file lacking it is a file to fix", b.id());
+    }
+    return std::unexpected(e);
+}
+
+// Whether a row answers an array: it pages (design §4.2), or it points at the array in the
+// platform's answer — a release's embedded assets (the verbs were enumerated here).
+inline bool is_list(const backend::OpSpec& row) { return row.page != backend::PageStyle::none || !row.items.empty(); }
+
+// The body a row assembles from what was given (design §4.2): a member per
+// given field, an array per split variable. Nothing given is a usage error
+// that names the flags — the same refusal the closures gave.
+Result<std::string> assemble_body(const backend::OpSpec& row, const Vars& v, std::string_view verb) {
+    nlohmann::json            body = nlohmann::json::object();
+    std::vector<std::string>  flags;
+    const auto value = [&](std::string_view from) -> std::string {
+        const auto it = v.find(from);
+        return it == v.end() ? std::string{} : it->second;
+    };
+    for (const auto& f : row.body_fields) {
+        if (value(f.from).empty()) {
+            if (f.required) return std::unexpected(Error{ErrCode::Usage, std::format("{} needs {}", verb, f.from), std::format("pass --{}", f.from)});
+            continue;
+        }
+        if (f.type == "bool") body[std::string(f.name)] = value(f.from) == f.truth;
+        else if (f.type == "number") {
+            const auto&   text = value(f.from);
+            long          n    = 0;
+            const auto*   end  = text.data();
+            const auto    ok   = std::from_chars(text.data(), text.data() + text.size(), n).ec == std::errc{};
+            body[std::string(f.name)] = ok ? nlohmann::json(n) : nlohmann::json(text);
+            (void)end;
+        } else body[std::string(f.name)] = value(f.from);
+        flags.push_back(std::string(f.from));
+    }
+    for (const auto& a : row.body_arrays) {
+        nlohmann::json parts = nlohmann::json::array();
+        for (const auto part : std::views::split(value(a.from), a.split.front())) {
+            std::string name(part.begin(), part.end());
+            if (!name.empty()) parts.push_back(std::move(name));
+        }
+        if (parts.empty()) return std::unexpected(Error{ErrCode::Usage, std::format("{} was given no {}", verb, a.from), std::format("pass --{} a,b", a.from)});
+        if (a.name.empty()) return parts.dump(); // the body is the bare array (gitee's pull-request labels)
+        body[std::string(a.name)] = std::move(parts);
+        flags.push_back(std::string(a.from));
+    }
+    if (body.empty()) {
+        std::string list;
+        for (const auto& f : flags.empty() ? std::vector<std::string>{} : flags) list += list.empty() ? "--" + f : ", --" + f;
+        return std::unexpected(Error{ErrCode::Usage, std::format("{} was given nothing to write", verb), std::format("pass one of {}", list)});
+    }
+    return body.dump();
+}
+
+// The request of a verb: its row rendered — the templates and the
+// primitives (derived variables, the `when` that picked the row, a body
+// assembled from what was given). A verb with no row whose `when` holds is a
+// bug in the catalog or the partition (support_of would have refused first).
+Result<backend::Request> plan(const backend::Backend& b, backend::Op op, const Vars& vars) {
+    const auto* row = b.row(op, vars);
+    if (!row)
+        return std::unexpected(Error{ErrCode::Internal, std::format("{}: {} has no row for what was given", b.id(), backend::to_string(op)),
+                                     "this is a bug: the catalog claims a verb the platform's rows do not cover"});
+    // derived variables first, each through its vocabulary
+    Vars v = vars;
+    for (const auto& d : row->vars) {
+        auto text = backend::render_text(d.tmpl, v);
+        for (const auto& [from, to] : d.map)
+            if (from == text) {
+                text = std::string(to);
+                break;
+            }
+        v[std::string(d.name)] = std::move(text);
+    }
+    backend::Request r;
+    r.method = std::string(row->method);
+    auto path = backend::render(row->path, v, 0);
+    if (!path) return std::unexpected(path.error());
+    auto base = std::string(b.base());
+    if (!base.ends_with('/')) base += '/';
+    r.url = base + (path->starts_with('/') ? path->substr(1) : *path);
+    auto query = backend::render(row->query, v, 1);
+    if (!query) return std::unexpected(query.error());
+    if (!query->empty()) r.url += "?" + *query;
+    if (!row->body_fields.empty() || !row->body_arrays.empty()) {
+        auto body = assemble_body(*row, v, backend::to_string(op));
+        if (!body) return std::unexpected(body.error());
+        r.body = std::move(*body);
+    } else if (!row->body.empty()) {
+        auto body = backend::render(row->body, v, 2);
+        if (!body) return std::unexpected(body.error());
+        r.body = *body;
+    }
+    for (const auto& h : row->headers) r.headers[std::string(h.name)] = std::string(h.value);
+    if (!r.body.empty() && !r.headers.count("Content-Type")) r.headers["Content-Type"] = "application/json";
+    return r;
+}
+
+// Whether a row reads a variable: in its templates, in its `when`, as a body
+// field's source, or through a derived variable whose template names it. The
+// review's rule for write verbs rests on this (B3): an option the user passed
+// either changes the request or the command refuses it — never a silent drop.
+bool row_reads(const backend::OpSpec& row, std::string_view var) {
+    const auto mentions = [](std::string_view text, std::string_view name) {
+        for (std::size_t at = text.find('{'); at != std::string_view::npos; at = text.find('{', at + 1)) {
+            const auto close = text.find('}', at);
+            if (close == std::string_view::npos) break;
+            auto one = text.substr(at + 1, close - at - 1);
+            if (one.starts_with('#')) one.remove_prefix(1);
+            if (one == name) return true;
+        }
+        return false;
+    };
+    std::vector<std::string_view> names{var};
+    for (bool grew = true; grew;) {
+        grew = false;
+        for (const auto& d : row.vars)
+            if (std::ranges::find(names, d.name) == names.end() &&
+                std::ranges::any_of(names, [&](std::string_view n) { return mentions(d.tmpl, n); })) {
+                names.push_back(d.name);
+                grew = true;
+            }
+    }
+    if (row.when == var) return true;
+    for (const auto& name : names) {
+        if (mentions(row.path, name) || mentions(row.query, name) || mentions(row.body, name)) return true;
+        for (const auto& f : row.body_fields)
+            if (f.from == name) return true;
+        for (const auto& a : row.body_arrays)
+            if (a.from == name) return true;
+    }
+    return false;
+}
+
+// The answer of a verb: through its row (items, field map, skip rule, nested
+// arrays), or the row's own parse.
+Result<nlohmann::json> parse(const backend::Backend& b, backend::Op op, std::string_view body, const Vars& vars) {
+    const auto* row = b.row(op, vars);
+    if (!row)
+        return std::unexpected(Error{ErrCode::Internal, std::format("{}: {} has no row for what was given", b.id(), backend::to_string(op)),
+                                     "this is a bug: the catalog claims a verb the platform's rows do not cover"});
+    const bool list = is_list(*row);
+
+    // a write the platform acknowledges with an empty body (a delete, a merge):
+    // the status is the answer; nothing is read
+    if (row->method != "GET" && body.find_first_not_of(" \t\r\n") == std::string_view::npos) return nlohmann::json::object();
+    const auto j = backend::parse_json(body);
+    if (j.is_discarded()) return std::unexpected(Error{ErrCode::Remote, "the platform's answer is not JSON", "retry"});
+    const auto map_one = [&](const nlohmann::json& item) -> nlohmann::json {
+        nlohmann::json out = backend::map_fields(item, row->fields, row->post);
+        if (!row->nested_to.empty()) {
+            nlohmann::json nested = nlohmann::json::array();
+            const auto&    src    = backend::at_pointer(item, row->nested_from);
+            if (src.is_array())
+                for (const auto& one : src) nested.push_back(backend::map_fields(one, row->nested_fields));
+            out[std::string(row->nested_to)] = std::move(nested);
+        }
+        return out;
+    };
+    if (list) {
+        nlohmann::json out = nlohmann::json::array();
+        const nlohmann::json* items = &j;
+        nlohmann::json held;
+        if (!row->items.empty()) {
+            held  = backend::at_pointer(j, row->items);
+            items = &held;
+        }
+        if (!items->is_array()) return std::unexpected(Error{ErrCode::Remote, "the platform's list is not an array", "retry"});
+        for (const auto& item : *items) {
+            if (!row->skip_when_present.empty() && !backend::at_pointer(item, row->skip_when_present).is_null()) continue;
+            out.push_back(map_one(item));
+        }
+        return out;
+    }
+    if (!j.is_object()) return std::unexpected(Error{ErrCode::Remote, "the platform's answer is not an object", "retry"});
+    return map_one(j);
+}
+
+// The next page's url as a Link header names it (<url>; rel="next"); "" when none.
+inline std::string next_link(const std::string& link) {
+    std::size_t at = 0;
+    while (at < link.size()) {
+        const auto lt = link.find('<', at);
+        if (lt == std::string::npos) break;
+        const auto gt = link.find('>', lt);
+        if (gt == std::string::npos) break;
+        const auto semi = link.find(';', gt);
+        const auto rel  = link.find("rel=\"next\"", gt);
+        if (semi != std::string::npos && rel != std::string::npos && rel < link.find(',', gt)) return link.substr(lt + 1, gt - lt - 1);
+        at = (semi == std::string::npos) ? link.size() : semi + 1;
+    }
+    return {};
+}
+
+// Whether a page says there is another one (design §4.2).
+bool has_more(const backend::Backend& b, const backend::OpSpec& row, const backend::HttpResponseLike& resp, std::size_t count, long per_page) {
+    switch (row.page) {
+    case backend::PageStyle::link_next: {
+        const auto link = resp.header("Link");
+        return link.find("rel=\"next\"") != std::string::npos;
+    }
+    case backend::PageStyle::next_header: {
+        // the header names are the platform's facts, not the core's
+        const auto facts = b.paging();
+        const auto next  = resp.header(facts.next_header);
+        if (!next.empty()) return true;
+        const auto total = resp.header(facts.total_header);
+        return !total.empty() && std::atol(total.c_str()) > std::atol(resp.header(facts.page_header).c_str()) && count > 0;
+    }
+    case backend::PageStyle::page_param: return count == static_cast<std::size_t>(per_page) && count > 0;
+    case backend::PageStyle::none: break;
+    }
+    return false;
+}
+
+// The pipeline: need → plan → send → parse → paginate. `dry_run` renders the
+// requests and sends nothing.
+Result<OpResult> run_op(net::Transport& t, const backend::Backend& b, const auth::ResolvedToken& token, backend::Op op,
+                        Vars vars, const Page& page = {}, bool dry_run = false) {
+    if (auto ok = need(b, op); !ok) return std::unexpected(ok.error());
+    OpResult out;
+    const auto* row  = b.row(op);
+    const bool  list = row && is_list(*row);
+    // A page-param list reads fixed-size pages (the platform's maximum) and
+    // trims locally: a short page would otherwise be misread as the end when
+    // the platform caps per_page below what was asked.
+    const long per_page = list ? (row && row->page == backend::PageStyle::page_param ? 100 : std::clamp<long>(page.limit <= 0 ? 100 : page.limit, 1L, 100L)) : 0;
+    long       n        = page.page;
+    std::string next_url;
+    for (long pages = 0; pages < std::max<long>(page.max_pages, 1L); ++pages, ++n) {
+        vars["limit"] = std::to_string(per_page);
+        vars["page"]  = std::to_string(n);
+        auto req = plan(b, op, vars);
+        if (!req) return std::unexpected(req.error());
+        // a Link-header list follows the platform's own cursor (the next url it
+        // named); the credential seam still checks that url's host
+        if (!next_url.empty()) req->url = next_url;
+        out.requests.push_back(*req);
+        // a dry run shows the first request: how many pages a list has is
+        // something only the platform's answers say
+        if (dry_run) break;
+        auto resp = detail::checked(net::send_authed(t, token, *req));
+        if (!resp) return std::unexpected(resp.error());
+        out.http = resp->status;
+        out.last = *resp;
+        auto data = parse(b, op, resp->body, vars);
+        if (!data) return std::unexpected(data.error());
+        if (!list) {
+            out.data  = std::move(*data);
+            out.count = 1;
+            break;
+        }
+        if (!out.data.is_array()) out.data = nlohmann::json::array();
+        const auto before = out.data.size();
+        for (auto& item : *data) out.data.push_back(std::move(item));
+        out.count  = static_cast<long>(out.data.size());
+        out.page   = n;
+        const auto got = out.data.size() - before;
+        out.has_more = row ? has_more(b, *row, *resp, got, per_page) : false;
+        next_url      = out.has_more && row && row->page == backend::PageStyle::link_next ? next_link(resp->header("Link")) : std::string();
+        if (!out.has_more) break;
+        if (page.limit > 0 && out.count >= page.limit) break;
+        if (got == 0) break;
+    }
+    if (list && out.data.is_null()) out.data = nlohmann::json::array();
+    // The search rows stamp their kind into every item (design §3.1): one
+    // shape across kinds, and the item says which it is.
+    if (list && row && !row->stamp.empty())
+        for (auto& item : out.data)
+            if (item.is_object()) item["kind"] = std::string(row->stamp);
+    if (list && page.limit > 0 && out.data.size() > static_cast<std::size_t>(page.limit)) {
+        out.data.erase(out.data.begin() + static_cast<long>(page.limit), out.data.end());
+        out.count = page.limit;
+    }
+    if (dry_run) {
+        nlohmann::json reqs = nlohmann::json::array();
+        for (const auto& r : out.requests) {
+            nlohmann::json headers = nlohmann::json::array();
+            for (const auto& [k, _] : r.headers) headers.push_back(k);
+            headers.push_back(token.header_name);
+            reqs.push_back({{"method", r.method}, {"url", sanitize::redact_url(r.url)}, {"header_names", headers}, {"body_bytes", static_cast<long>(r.body.size())}});
+        }
+        out.data = std::move(reqs);
+    }
+    return out;
+}
+
+// The dry-run document of a flow: its requests, no credentials.
+nlohmann::json dry_run_data(const std::vector<backend::Request>& requests, const auth::ResolvedToken& token) {
+    nlohmann::json reqs = nlohmann::json::array();
+    for (const auto& r : requests) {
+        nlohmann::json headers = nlohmann::json::array();
+        for (const auto& [k, _] : r.headers) headers.push_back(k);
+        headers.push_back(token.header_name);
+        reqs.push_back({{"method", r.method}, {"url", sanitize::redact_url(r.url)}, {"header_names", headers}, {"body_bytes", static_cast<long>(r.body.size())}});
+    }
+    return reqs;
+}
+
+// --- the multi-step flows (each composes the same rows) --------------------------------------
+
+// A read through a row, with the dry-run and the error paths every flow shares.
+Result<std::optional<backend::HttpResponseLike>> read(net::Transport& t, const backend::Backend& b, const auth::ResolvedToken& token,
+                                                      backend::Op op, const Vars& vars, std::vector<backend::Request>& requests, bool dry_run,
+                                                      OpResult& out) {
+    auto req = plan(b, op, vars);
+    if (!req) return std::unexpected(req.error());
+    requests.push_back(*req);
+    if (dry_run) return std::optional<backend::HttpResponseLike>{};
+    auto resp = net::send_authed(t, token, *req);
+    if (!resp) {
+        if (resp.error().code == ErrCode::NotFound) {
+            out.http = resp.error().http; // the flows' not-found answers keep the status the platform gave
+            return std::optional<backend::HttpResponseLike>{};
+        }
+        return std::unexpected(resp.error());
+    }
+    out.http = resp->status;
+    out.last = *resp;
+    return std::optional<backend::HttpResponseLike>{std::move(*resp)};
+}
+
+// The release at a tag, as the row reads it; nothing when the platform has none.
+Result<std::optional<nlohmann::json>> read_release(net::Transport& t, const backend::Backend& b, const auth::ResolvedToken& token,
+                                                    const Vars& vars, std::vector<backend::Request>& requests, bool dry_run, OpResult& out) {
+    auto resp = read(t, b, token, backend::Op::release_get, vars, requests, dry_run, out);
+    if (!resp) return std::unexpected(resp.error());
+    if (!*resp) return std::optional<nlohmann::json>{};
+    auto data = parse(b, backend::Op::release_get, (*resp)->body, vars);
+    if (!data) return std::unexpected(data.error());
+    return std::optional<nlohmann::json>{std::move(*data)};
+}
+
+// A repository: ensured (design §3.1) — read first; created only when the
+// platform has none. A found repository is never modified.
+// --- the flow verbs run rows (design §4.4) -------------------------------------------
+// A repository: ensured — read first, created only when the name has none.
+Result<OpResult> repo_create(net::Transport& t, const backend::Backend& b, const auth::ResolvedToken& token, std::string_view org,
+                             std::string_view name, const Vars& shape, bool dry_run = false) {
+    if (auto ok = need(b, backend::Op::repo_create); !ok) return std::unexpected(ok.error());
+    OpResult out;
+    // shape: what the user asked the new repository to be (--description, --visibility), carried
+    // into the create's body; the flow's own keys name where (dropped on the way)
+    Vars vars{{"owner", std::string(org)}, {"repo", std::string(name)}, {"name", std::string(name)}};
+    for (const auto& [k, v] : shape) vars[k] = v;
+    auto post = plan(b, backend::Op::repo_create, vars);
+    if (!post) return std::unexpected(post.error());
+    // The account's own namespace (no --org): nothing names the owner until the
+    // platform answers, so nothing is read first — the create goes as asked, and a name the
+    // account already has is the platform's answer. With --org the create is ensured.
+    if (org.empty()) {
+        out.requests.push_back(*post);
+        if (dry_run) return out;
+        auto made = detail::checked(net::send_authed(t, token, *post));
+        if (!made) return std::unexpected(made.error());
+        auto data = parse(b, backend::Op::repo_create, made->body, vars);
+        if (!data) return std::unexpected(data.error());
+        out.http = made->status;
+        out.last = *made;
+        out.data = std::move(*data);
+        out.data["action"] = "created";
+        return out;
+    }
+    auto get = plan(b, backend::Op::repo_get, vars);
+    if (!get) return std::unexpected(get.error());
+    out.requests.push_back(*get);
+    if (dry_run) {
+        out.requests.push_back(*post);
+        return out;
+    }
+    auto resp = net::send_authed(t, token, *get);
+    if (resp) {
+        auto data = parse(b, backend::Op::repo_get, resp->body, vars);
+        if (!data) return std::unexpected(data.error());
+        out.http = resp->status;
+        out.last = *resp;
+        out.data = std::move(*data);
+        out.data["action"] = "found";
+        return out;
+    }
+    if (resp.error().code != ErrCode::NotFound) return std::unexpected(resp.error());
+    out.requests.push_back(*post);
+    auto made = detail::checked(net::send_authed(t, token, *post));
+    if (!made) return std::unexpected(made.error());
+    auto data = parse(b, backend::Op::repo_create, made->body, vars);
+    if (!data) return std::unexpected(data.error());
+    out.http = made->status;
+    out.last = *made;
+    out.data = std::move(*data);
+    out.data["action"] = "created";
+    return out;
+}
+
+Result<OpResult> repo_get(net::Transport& t, const backend::Backend& b, const auth::ResolvedToken& token, std::string_view org,
+                          std::string_view name, bool dry_run = false) {
+    if (auto ok = need(b, backend::Op::repo_get); !ok) return std::unexpected(ok.error());
+    OpResult out;
+    Vars     vars{{"owner", std::string(org)}, {"repo", std::string(name)}};
+    auto     get = plan(b, backend::Op::repo_get, vars);
+    if (!get) return std::unexpected(get.error());
+    out.requests.push_back(*get);
+    if (dry_run) return out;
+    auto resp = detail::checked(net::send_authed(t, token, *get));
+    if (!resp) return std::unexpected(resp.error());
+    auto data = parse(b, backend::Op::repo_get, resp->body, vars);
+    if (!data) return std::unexpected(data.error());
+    out.http = resp->status;
+    out.last = *resp;
+    out.data = std::move(*data);
+    return out;
+}
+
+Result<OpResult> repo_delete(net::Transport& t, const backend::Backend& b, const auth::ResolvedToken& token, std::string_view org,
+                             std::string_view name, bool dry_run = false) {
+    if (auto ok = need(b, backend::Op::repo_delete); !ok) return std::unexpected(ok.error());
+    OpResult out;
+    Vars     vars{{"owner", std::string(org)}, {"repo", std::string(name)}};
+    auto     del = plan(b, backend::Op::repo_delete, vars);
+    if (!del) return std::unexpected(del.error());
+    out.requests.push_back(*del);
+    if (dry_run) return out;
+    auto resp = detail::checked(net::send_authed(t, token, *del));
+    if (!resp) return std::unexpected(resp.error());
+    out.http = resp->status;
+    out.last = *resp;
+    out.data = {{"action", "deleted"}, {"owner", org}, {"name", name}, {"platform", b.id()}};
+    return out;
+}
+
+// A release: ensured — read first, created only when the tag has none.
+Result<OpResult> release_create(net::Transport& t, const backend::Backend& b, const auth::ResolvedToken& token, std::string_view org,
+                                std::string_view repo, std::string_view tag, const Vars& shape, bool dry_run = false) {
+    OpResult out;
+    // shape: what the user asked the new release to be (--name, --body, --draft, --prerelease),
+    // carried into the create's body (it was dropped on the way)
+    Vars vars{{"owner", std::string(org)}, {"repo", std::string(repo)}, {"tag", std::string(tag)}};
+    for (const auto& [k, v] : shape) vars[k] = v;
+    auto found = read_release(t, b, token, vars, out.requests, dry_run, out);
+    if (!found) return std::unexpected(found.error());
+    if (dry_run) {
+        auto post = plan(b, backend::Op::release_create, vars);
+        if (!post) return std::unexpected(post.error());
+        out.requests.push_back(*post);
+        return out;
+    }
+    if (*found) {
+        (**found)["action"] = "found";
+        out.data = std::move(**found);
+        return out;
+    }
+    auto post = plan(b, backend::Op::release_create, vars);
+    if (!post) return std::unexpected(post.error());
+    out.requests.push_back(*post);
+    auto made = detail::checked(net::send_authed(t, token, *post));
+    if (!made) return std::unexpected(made.error());
+    auto data = parse(b, backend::Op::release_create, made->body, vars);
+    if (!data) return std::unexpected(data.error());
+    out.http    = made->status;
+    out.last    = *made;
+    out.data    = std::move(*data);
+    out.data["action"] = "created";
+    return out;
+}
+
+Result<OpResult> release_get(net::Transport& t, const backend::Backend& b, const auth::ResolvedToken& token, std::string_view org,
+                             std::string_view repo, std::string_view tag, bool dry_run = false) {
+    OpResult out;
+    Vars     vars{{"owner", std::string(org)}, {"repo", std::string(repo)}, {"tag", std::string(tag)}};
+    auto     found = read_release(t, b, token, vars, out.requests, dry_run, out);
+    if (!found) return std::unexpected(found.error());
+    if (dry_run) return out;
+    if (!*found) return std::unexpected(Error{ErrCode::NotFound, std::format("release '{}' not found on {}/{}", tag, org, repo),
+                                              "gitany release list -R " + std::string(org) + "/" + std::string(repo), out.http});
+    out.data = std::move(**found);
+    return out;
+}
+
+// The release at a tag with its id: what the flows that edit or delete by id
+// read first.
+Result<std::pair<OpResult, nlohmann::json>> fetch_release(net::Transport& t, const backend::Backend& b,
+                                                           const auth::ResolvedToken& token, std::string_view org,
+                                                           std::string_view repo, std::string_view tag) {
+    OpResult out;
+    Vars     vars{{"owner", std::string(org)}, {"repo", std::string(repo)}, {"tag", std::string(tag)}};
+    auto     found = read_release(t, b, token, vars, out.requests, false, out);
+    if (!found) return std::unexpected(found.error());
+    if (!*found) return std::unexpected(Error{ErrCode::NotFound, std::format("release '{}' not found on {}/{}", tag, org, repo),
+                                              "gitany release list -R " + std::string(org) + "/" + std::string(repo), out.http});
+    return std::pair{std::move(out), std::move(found->value())};
+}
+
+// Fetch first, delete second: a release that does not exist is reported as
+// such, and nothing is deleted on the strength of a name alone. The row says
+// whether the platform deletes by the id the get read ({id}) or by the tag.
+Result<OpResult> release_delete(net::Transport& t, const backend::Backend& b, const auth::ResolvedToken& token,
+                                std::string_view org, std::string_view repo, std::string_view tag, bool dry_run = false) {
+    if (auto ok = need(b, backend::Op::release_delete); !ok) return std::unexpected(ok.error());
+    Vars vars{{"owner", std::string(org)}, {"repo", std::string(repo)}, {"tag", std::string(tag)}};
+    if (dry_run) {
+        OpResult out;
+        auto     get = plan(b, backend::Op::release_get, vars);
+        if (!get) return std::unexpected(get.error());
+        out.requests.push_back(*get);
+        Vars shown = vars;
+        shown["id"] = "<the id release.get reads>";
+        auto del = plan(b, backend::Op::release_delete, shown);
+        if (!del) return std::unexpected(del.error());
+        out.requests.push_back(*del);
+        return out;
+    }
+    auto got = fetch_release(t, b, token, org, repo, tag);
+    if (!got) return std::unexpected(got.error());
+    OpResult&         out = got->first;
+    const std::string id  = backend::jstr(got->second, "id"); // a stated null is no id, not a crash
+    const auto*       row = b.row(backend::Op::release_delete, vars);
+    if (row && std::string_view(row->path).find("{id}") != std::string_view::npos && id.empty())
+        return std::unexpected(Error{ErrCode::Remote, "release answer carried no id to delete", "gitany release get shows what the platform states"});
+    vars["id"] = id;
+    auto del = plan(b, backend::Op::release_delete, vars);
+    if (!del) return std::unexpected(del.error());
+    out.requests.push_back(*del);
+    auto done = detail::checked(net::send_authed(t, token, *del));
+    if (!done) return std::unexpected(done.error());
+    out.http = done->status;
+    out.last = *done;
+    out.data = {{"action", "deleted"}, {"tag", tag}, {"platform", b.id()}, {"owner", org}, {"repo", repo}};
+    return out;
+}
+
+// --- assets -----------------------------------------------------------------------------
+
+Result<std::string> read_file(const std::filesystem::path& path) {
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(path, ec))
+        return std::unexpected(Error{ErrCode::Usage, std::format("{} is not a file", path.string()),
+                                     "pass the path of the asset to upload"});
+    std::ifstream in(path, std::ios::binary);
+    if (!in) return std::unexpected(Error{ErrCode::Usage, std::format("{} cannot be read", path.string())});
+    std::ostringstream bytes;
+    bytes << in.rdbuf();
+    return bytes.str();
+}
+
+// A file's size in bytes, asked of the file system before anything is read;
+// the usage error names why not.
+Result<std::uint64_t> file_bytes(const std::filesystem::path& path) {
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(path, ec))
+        return std::unexpected(Error{ErrCode::Usage, std::format("{} is not a file", path.string()), "pass the path of the asset to upload"});
+    const auto size = std::filesystem::file_size(path, ec);
+    if (ec) return std::unexpected(Error{ErrCode::Usage, std::format("{} cannot be read", path.string())});
+    return static_cast<std::uint64_t>(size);
+}
+
+// One uploaded asset.
+struct Upload {
+    std::string   file;
+    std::uint64_t bytes = 0;
+    std::string   url;     // the download url the platform stated, else ""
+};
+
+Result<std::string> asset_url(net::Transport& t, const backend::Backend& b, const auth::ResolvedToken& token, std::string_view org,
+                              std::string_view repo, std::string_view tag, std::string_view file);
+
+// One step of a multi-step verb rendered (design §4.4): the row's templates
+// with the flow's variables; `{$.prepare.id}` and `url_from`/`headers_from`
+// read an earlier step's answer. Described (the plan, before anything was
+// asked), what an answer names is said in place: `<prepare.id>`,
+// `<prepare./upload_url>`.
+Result<std::string> render_described(std::string_view text, const Vars& vars, int kind) {
+    std::string out;
+    for (std::size_t i = 0; i < text.size();) {
+        const auto at   = std::min({text.find("{$.", i), text.find("{#$.", i), text.find("{=$.", i)});
+        const auto stop = at == std::string_view::npos ? text.size() : at;
+        if (auto piece = backend::render(text.substr(i, stop - i), vars, kind)) out.append(*piece);
+        else return std::unexpected(piece.error());
+        if (at == std::string_view::npos) break;
+        const auto close = text.find('}', at);
+        if (close == std::string_view::npos) { // unterminated: render refused the same text elsewhere
+            out.append(text.substr(at));
+            break;
+        }
+        // `{$.step.pointer}` is a JSON string literal in a body, `{#$.step.pointer}` the raw
+        // text, `{=$.step.pointer}` the literal's inside: one name in the plan, `<put.full_path>`
+        const auto skip = text[at + 1] == '$' ? 3 : 4;
+        out.append("<").append(text.substr(at + skip, close - at - skip)).append(">");
+        i = close + 1;
+    }
+    return out;
+}
+
+Result<backend::Request> plan_step(const backend::Backend& b, const backend::Step& step, const Vars& vars,
+                                   const std::map<std::string, nlohmann::json, std::less<>>& answers, bool describe = false) {
+    backend::Request r;
+    r.method = std::string(step.method);
+    // `{$.step.key}`: a member of an earlier step's answer, as text (a number
+    // as the platform wrote it); a nested member is a pointer without its
+    // slash: `{$.step.commit/sha}`.
+    Vars v = vars;
+    // The instance's origin (the API base's scheme, host and port): a platform
+    // that answers a path relative to the instance states an absolute one with it.
+    if (const auto a = backend::url_authority(b.base()); a && !v.contains("origin"))
+        v["origin"] = a->scheme + "://" + a->host + (a->port.empty() ? "" : ":" + a->port);
+    for (const auto& [name, answer] : answers) {
+        std::vector<std::pair<std::string, const nlohmann::json*>> pending{{"", &answer}};
+        while (!pending.empty()) {
+            auto [prefix, j] = pending.back();
+            pending.pop_back();
+            if (j->is_object()) {
+                for (auto it = j->begin(); it != j->end(); ++it) pending.emplace_back(prefix + "/" + it.key(), &it.value());
+            } else if (j->is_string() || j->is_number() || j->is_boolean()) {
+                v[std::format("$.{}.{}", name, std::string_view(prefix).substr(1))] = j->is_string() ? j->get<std::string>() : j->dump();
+            }
+        }
+    }
+    // the url: named by an earlier answer, or the rendered path
+    if (!step.url_from.empty()) {
+        if (describe) {
+            r.url = "<" + std::string(step.url_from) + ">";
+        } else {
+            const auto dot = step.url_from.find('.');
+            const auto it  = answers.find(std::string(step.url_from.substr(0, dot)));
+            if (it == answers.end()) return std::unexpected(Error{ErrCode::Internal, std::format("step '{}' reads {} before it ran", step.name, step.url_from), "this is a bug in the rows"});
+            const auto& named = backend::at_pointer(it->second, std::string_view(step.url_from).substr(dot + 1));
+            if (!named.is_string() || named.get_ref<const std::string&>().empty())
+                return std::unexpected(Error{ErrCode::Remote, std::format("the platform's answer named no {}", step.url_from), "gitany release get -R shows the release as the platform states it"});
+            r.url = named.get<std::string>();
+            if (!step.url_cut.empty())
+                if (const auto cut = r.url.find(step.url_cut.front()); cut != std::string::npos) r.url.resize(cut); // a uri template's parameters go
+        }
+    } else {
+        auto path = describe ? render_described(step.path, v, 0) : backend::render(step.path, v, 0);
+        if (!path) return std::unexpected(path.error());
+        auto base = std::string(b.base());
+        if (!base.ends_with('/')) base += '/';
+        r.url = base + (path->starts_with('/') ? path->substr(1) : *path);
+    }
+    auto query = describe ? render_described(step.query, v, 1) : backend::render(step.query, v, 1);
+    if (!query) return std::unexpected(query.error());
+    if (!query->empty()) r.url += (r.url.find('?') == std::string::npos ? "?" : "&") + *query;
+    for (const auto& h : step.headers) r.headers[std::string(h.name)] = std::string(h.value);
+    if (!step.headers_from.empty()) {
+        const auto dot = step.headers_from.find('.');
+        const auto it  = answers.find(std::string(step.headers_from.substr(0, dot)));
+        if (describe) r.headers["<" + std::string(step.headers_from) + ">"] = "";
+        else if (it != answers.end()) {
+            const auto& named = backend::at_pointer(it->second, std::string_view(step.headers_from).substr(dot + 1));
+            // An answer is hostile input (AGENTS.md, security invariant 4): its headers are taken
+            // by name, through a filter. The credential is gitany.net's alone
+            // to inject, so an Authorization is a refusal of the step, not a
+            // dropped line; the framing headers restate the
+            // request's own; a name that is not a header name is not a header.
+            static const std::set<std::string, std::less<>> framed{"host", "content-length", "transfer-encoding", "connection", "cookie"};
+            const auto token_name = [](std::string_view n) {
+                return !n.empty() && std::ranges::all_of(n, [](unsigned char c) {
+                    return std::isalnum(c) || std::string_view("!#$%&'*+-.^_`|~").find(static_cast<char>(c)) != std::string_view::npos;
+                });
+            };
+            if (named.is_object())
+                for (auto h = named.begin(); h != named.end(); ++h) {
+                    if (!h.value().is_string()) continue;
+                    std::string name(h.key());
+                    std::ranges::transform(name, name.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+                    if (name == "authorization" || name == "proxy-authorization")
+                        return std::unexpected(Error{ErrCode::Remote,
+                            std::format("the platform's answer named a '{}' header for this step; a step takes no credential from an answer", h.key()),
+                            "gitany platforms show states the step's headers_from"});
+                    if (framed.contains(name) || !token_name(h.key())) continue;
+                    const auto value = h.value().get<std::string>();
+                    // one header is one line: a break in the value would start a header of the
+                    // answer's choosing on the next hop (gitany.net guards it again)
+                    if (value.find_first_of("\r\n") != std::string::npos || value.find('\0') != std::string::npos)
+                        return std::unexpected(Error{ErrCode::Remote,
+                            std::format("the platform's answer named a '{}' header with a line break in its value", h.key()),
+                            "an answer that names such a header is hostile; nothing is sent"});
+                    r.headers[h.key()] = value;
+                }
+        }
+    }
+    // a body template; "@file" is the asset's bytes, which the caller has
+    if (!step.body.empty() && step.body != "@file") {
+        auto body = describe ? render_described(step.body, v, 2) : backend::render(step.body, v, 2);
+        if (!body) return std::unexpected(body.error());
+        r.body = *body;
+    }
+    return r;
+}
+
+// The steps as a plan shows them (design §5.4): each request with the header
+// names it would carry and the bytes it would send; what an earlier step's
+// answer will name is said in place, since nothing was asked.
+std::vector<backend::Request> describe_steps(const backend::Backend& b, const backend::OpSpec& row, const Vars& vars, std::uint64_t bytes) {
+    std::vector<backend::Request> out;
+    for (const auto& step : row.steps) {
+        auto r = plan_step(b, step, vars, {}, true);
+        if (!r) continue;
+        if (step.body == "@file") {
+            r->headers["Content-Type"] = step.content_type.empty() ? "<multipart/form-data; boundary=...>" : std::string(step.content_type);
+            r->body                   = std::format("{} bytes", bytes);
+        }
+        if (step.authed) r->headers["<the account's credential header>"] = "";
+        out.push_back(std::move(*r));
+    }
+    return out;
+}
+
+// Upload is: (optionally) ask the platform where the bytes go, then send them
+// there — raw bytes, or a one-field multipart body — then learn the asset's
+// url: from the answer, or from the release's list of assets. The steps are
+// the platform's rows (design §4.4); the bytes never carry the credential
+// unless the step says they do (a pre-signed target on another host).
+Result<Upload> asset_upload(net::Transport& t, const backend::Backend& b, const auth::ResolvedToken& token, std::string_view org,
+                            std::string_view repo, std::string_view tag, const std::filesystem::path& path, bool dry_run = false) {
+    if (auto ok = need(b, backend::Op::asset_upload); !ok) return std::unexpected(ok.error());
+    // The size is asked of the file system before a byte is read:
+    // an asset past what a send will hold is refused by name and number, not
+    // held in memory and then reported as truncated.
+    auto length = file_bytes(path);
+    if (!length) return std::unexpected(length.error());
+    if (*length > static_cast<std::uint64_t>(net::max_body_bytes))
+        return std::unexpected(Error{ErrCode::Usage, std::format("{} is {} bytes; an asset is at most {} bytes", path.string(), *length, net::max_body_bytes),
+                                    "a larger file goes up through the platform's own release page"});
+    auto bytes = read_file(path);
+    if (!bytes) return std::unexpected(bytes.error());
+    const std::string file_name = std::filesystem::path(os::fs::generic(path)).filename().string(); // the host's separators, read as such
+    if (file_name.empty() || bytes->empty())
+        return std::unexpected(Error{ErrCode::Usage, std::format("{} is empty or has no name", path.string())});
+    const auto* row = b.row(backend::Op::asset_upload, {});
+    if (!row || row->steps.empty())
+        return std::unexpected(Error{ErrCode::Internal, std::format("{} states no upload steps", b.id()), "this is a bug in the rows"});
+    Vars vars{{"owner", std::string(org)}, {"repo", std::string(repo)}, {"tag", std::string(tag)}, {"file", file_name}};
+    const auto size = bytes->size();
+    (void)dry_run; // the plan of an upload is describe_steps, which the CLI shows
+
+    std::map<std::string, nlohmann::json, std::less<>> answers;
+    std::string                                        url;
+    for (std::size_t i = 0; i < row->steps.size(); ++i) {
+        const auto& step = row->steps[i];
+        auto        req  = plan_step(b, step, vars, answers);
+        if (!req) return std::unexpected(req.error());
+        if (step.body == "@file") {
+            if (step.content_type.empty()) {
+                auto mp               = net::multipart("file", file_name, *bytes);
+                req->headers["Content-Type"] = mp.content_type;
+                req->body                   = std::move(mp.body);
+            } else {
+                req->headers["Content-Type"] = std::string(step.content_type);
+                req->body                    = std::move(*bytes);
+            }
+        }
+        auto sent = step.authed ? net::send_authed(t, token, *req) : net::send_plain(t, token, *req);
+        if (!sent) return std::unexpected(sent.error());
+        const auto answer = backend::parse_json(sent->body);
+        if (!step.name.empty() && answer.is_object()) answers[std::string(step.name)] = answer;
+        if (i + 1 == row->steps.size()) {
+            // the last answer names the asset's url, or nothing (then the file's name)
+            const auto& named = backend::at_pointer(answer, row->uploaded_url_pointer);
+            url = row->uploaded_url_pointer.empty() ? file_name : (named.is_string() ? named.get<std::string>() : std::string{});
+            if (url.empty()) url = file_name;
+        }
+    }
+    // A platform that answered with a name (not a url) is asked where the asset
+    // now lives; when it does not say, the name is what we report.
+    if (!url.starts_with("http")) {
+        if (auto listed = asset_url(t, b, token, org, repo, tag, file_name)) url = *listed;
+    }
+    Upload u;
+    u.file  = file_name;
+    u.bytes = size;
+    u.url   = sanitize::scrub(url);
+    return u;
+}
+
+// --- asset verify -----------------------------------------------------------------------
+
+struct ManifestEntry {
+    std::string file;
+    std::string expected_sha256; // "" = the manifest states no sha256 for it
+    std::string expected_xxh64;  // "" = likewise; at least one of the two is set
+};
+
+struct VerifyRow {
+    std::string file;
+    std::string expected_sha256; // what the manifest states ("" when it states none)
+    std::string actual_sha256;   // what was read; "" when not computed or unreadable
+    std::string expected_xxh64;
+    std::string actual_xxh64;
+    bool        match = false;
+};
+
+struct VerifyReport {
+    std::string            backend;
+    std::string            tag;
+    std::vector<VerifyRow> rows;
+
+    bool all_match() const {
+        return !rows.empty() && std::ranges::all_of(rows, [](const auto& r) { return r.match; });
+    }
+    nlohmann::json json() const {
+        nlohmann::json rows = nlohmann::json::array();
+        for (const auto& row : this->rows) {
+            nlohmann::json x;
+            x["file"]     = row.file;
+            x["expected"] = row.expected_sha256;
+            x["actual"]   = row.actual_sha256;
+            x["match"]    = row.match;
+            if (!row.expected_xxh64.empty() || !row.actual_xxh64.empty()) {
+                x["xxh64_expected"] = row.expected_xxh64;
+                x["xxh64_actual"]   = row.actual_xxh64;
+            }
+            rows.push_back(std::move(x));
+        }
+        nlohmann::json j;
+        j["ok"]   = all_match();
+        j["rows"] = std::move(rows);
+        return j;
+    }
+};
+
+// Where a release's asset is downloaded from: the platform's own list of the
+// release's assets (the asset.list row), read by the file's name. The asset
+// is not in the list is not_found, with the list named as the remedy.
+Result<std::string> asset_url(net::Transport& t, const backend::Backend& b, const auth::ResolvedToken& token, std::string_view org,
+                              std::string_view repo, std::string_view tag, std::string_view file) {
+    Vars vars{{"owner", std::string(org)}, {"repo", std::string(repo)}, {"tag", std::string(tag)}, {"limit", "100"}, {"page", "1"}};
+    auto listed = run_op(t, b, token, backend::Op::assets_list, vars, {});
+    if (!listed) return std::unexpected(listed.error());
+    for (const auto& item : listed->data)
+        if (backend::jstr(item, "name") == file) {
+            const auto url = backend::jstr(item, "url");
+            if (!url.empty()) return url;
+        }
+    return std::unexpected(Error{ErrCode::NotFound, std::format("asset '{}' not in release {}", file, tag),
+                                  std::format("gitany asset list -R {}/{} --tag {}", org, repo, tag)});
+}
+
+// Download each named asset from the release, hash it, compare with the
+// manifest. The download carries no credential: release assets are public
+// reads, and a public read may hop to a CDN (follow_redirects).
+Result<VerifyReport> asset_verify(net::Transport& t, const backend::Backend& b, const auth::ResolvedToken& token,
+                                  std::string_view org, std::string_view repo, std::string_view tag,
+                                  std::span<const ManifestEntry> manifest) {
+    VerifyReport report;
+    report.backend = b.id();
+    report.tag     = tag;
+    for (const auto& entry : manifest) {
+        VerifyRow row{entry.file, entry.expected_sha256, "", entry.expected_xxh64, "", false};
+        auto      url = asset_url(t, b, token, org, repo, tag, entry.file);
+        if (!url) {
+            report.rows.push_back(std::move(row));
+            continue;
+        }
+        backend::Request dl;
+        dl.method           = "GET";
+        dl.url              = *url;
+        dl.follow_redirects = true;
+        auto file           = net::send_plain(t, token, dl);
+        if (!file || !file->body_complete) {
+            report.rows.push_back(std::move(row));
+            continue;
+        }
+        // Each digest the manifest states is computed and compared; a manifest
+        // that states none for a file verifies nothing, which is a mismatch.
+        if (!entry.expected_sha256.empty()) row.actual_sha256 = sha256::hash(file->body).hex();
+        if (!entry.expected_xxh64.empty())
+            row.actual_xxh64 = std::format("{:016x}", XXH3_64bits(file->body.data(), file->body.size()));
+        const bool sha_ok = entry.expected_sha256.empty() || row.actual_sha256 == entry.expected_sha256;
+        const bool xxh_ok = entry.expected_xxh64.empty() || row.actual_xxh64 == entry.expected_xxh64;
+        row.match = sha_ok && xxh_ok && (!entry.expected_sha256.empty() || !entry.expected_xxh64.empty());
+        report.rows.push_back(std::move(row));
+    }
+    return report;
+}
+
+// The download carries no credential (a public read may hop to a CDN). The
+// bytes go to `out`; the answer is their count.
+Result<std::uint64_t> asset_download(net::Transport& t, const backend::Backend& b, const auth::ResolvedToken& token,
+                                     std::string_view org, std::string_view repo, std::string_view tag,
+                                     std::string_view name, const std::filesystem::path& out) {
+    auto url = asset_url(t, b, token, org, repo, tag, name);
+    if (!url) return std::unexpected(url.error());
+    backend::Request dl;
+    dl.method           = "GET";
+    dl.url              = *url;
+    dl.follow_redirects = true;
+    auto file           = net::send_plain(t, token, dl);
+    if (!file) return std::unexpected(file.error());
+    if (!file->body_complete) return std::unexpected(Error{ErrCode::Remote, "truncated download", "retry"});
+    std::error_code ec;
+    if (out.has_parent_path()) std::filesystem::create_directories(out.parent_path(), ec);
+    std::ofstream o(out, std::ios::binary | std::ios::trunc);
+    if (!o) return std::unexpected(Error{ErrCode::Usage, std::format("cannot write {}", out.string()), "pass a writable --out path"});
+    o.write(file->body.data(), static_cast<std::streamsize>(file->body.size()));
+    return static_cast<std::uint64_t>(file->body.size());
+}
+
+// A run's log: the raw bytes of one request (design §3.1). The authed hop
+// never follows a redirect; github's log endpoint answers 302 with a signed
+// url, and the bytes are fetched without the credential. `--dry-run` plans the
+// request instead — run_op's dry path. No envelope wraps the bytes.
+Result<std::monostate> run_logs(net::Transport& t, const backend::Backend& b, const auth::ResolvedToken& token,
+                                backend::Op op, Vars vars, std::string& bytes) {
+    if (auto ok = need(b, op); !ok) return std::unexpected(ok.error());
+    auto req = plan(b, op, vars);
+    if (!req) return std::unexpected(req.error());
+    req->expect_redirect = true; // the 3xx is the answer; the hop is ours, credential-free
+    auto first = detail::checked(net::send_authed(t, token, *req));
+    if (!first) return std::unexpected(first.error());
+    if (first->status == 301 || first->status == 302 || first->status == 307) {
+        const auto loc = first->header("Location");
+        if (loc.empty())
+            return std::unexpected(Error{ErrCode::Remote, "the platform redirected the log without naming where",
+                                         "retry, or fetch the log from the platform's web UI"});
+        backend::Request dl;
+        dl.method           = "GET";
+        dl.url              = loc;
+        dl.follow_redirects = true;
+        auto file           = net::send_plain(t, token, dl);
+        if (!file) return std::unexpected(file.error());
+        if (!file->body_complete) return std::unexpected(Error{ErrCode::Remote, "truncated log", "retry"});
+        bytes = std::move(file->body);
+        return std::monostate{};
+    }
+    if (first->status >= 200 && first->status < 300) {
+        bytes = std::move(first->body);
+        return std::monostate{};
+    }
+    return std::unexpected(Error{ErrCode::Remote,
+                                 std::format("the platform answered {} for the log", first->status),
+                                 "read the log from the platform's web UI"});
+}
+
+// --- refs: a name resolves to its commit before anything points at it ---------------------------
+
+// `point` is a commit id or a name (a branch, a tag): a name is resolved to
+// the commit it points at first, so the platform never guesses. The answer is
+// the commit id.
+Result<std::string> resolve_ref(net::Transport& t, const backend::Backend& b, const auth::ResolvedToken& token,
+                                std::string_view org, std::string_view repo, std::string_view point) {
+    if (detail::is_commit_id(point)) return std::string(point);
+    Vars v{{"owner", std::string(org)}, {"repo", std::string(repo)}, {"ref", std::string(point)}};
+    auto got = run_op(t, b, token, backend::Op::commit_get, v);
+    if (!got) return std::unexpected(got.error());
+    const auto sha = backend::jstr(got->data, "sha");
+    if (sha.empty()) return std::unexpected(Error{ErrCode::Remote, std::format("no commit for '{}' in response", point), "check the branch or tag name"});
+    return sha;
+}
+
+// Create a tag or a branch at `point`. Under --dry-run the plan is the
+// lookup (when the point is a name) and the create.
+Result<OpResult> ref_create(net::Transport& t, const backend::Backend& b, const auth::ResolvedToken& token, std::string_view org,
+                            std::string_view repo, std::string_view name, std::string_view point, bool tag, bool dry_run = false) {
+    const auto op = tag ? backend::Op::tag_create : backend::Op::branch_create;
+    if (auto ok = need(b, op); !ok) return std::unexpected(ok.error());
+    OpResult    out;
+    std::string sha(point);
+    if (!detail::is_commit_id(point)) {
+        Vars v{{"owner", std::string(org)}, {"repo", std::string(repo)}, {"ref", std::string(point)}};
+        auto lookup = plan(b, backend::Op::commit_get, v);
+        if (!lookup) return std::unexpected(lookup.error());
+        out.requests.push_back(*lookup);
+        if (!dry_run) {
+            auto got = resolve_ref(t, b, token, org, repo, point);
+            if (!got) return std::unexpected(got.error());
+            sha = *got;
+        }
+    }
+    Vars v{{"owner", std::string(org)}, {"repo", std::string(repo)}, {"name", std::string(name)}, {"tag", std::string(name)}, {"sha", sha}};
+    auto create = plan(b, op, v);
+    if (!create) return std::unexpected(create.error());
+    out.requests.push_back(*create);
+    if (dry_run) return out;
+    auto resp = detail::checked(net::send_authed(t, token, *create));
+    if (!resp) return std::unexpected(resp.error());
+    out.http = resp->status;
+    out.last = *resp;
+    auto data = parse(b, op, resp->body, v);
+    if (!data) return std::unexpected(data.error());
+    out.data = data->is_object() ? std::move(*data) : nlohmann::json::object();
+    out.data["kind"]   = tag ? "tag" : "branch";
+    out.data["name"]   = name;
+    out.data["sha"]    = sha;
+    out.data["action"] = "created";
+    out.data["platform"] = b.id();
+    return out;
+}
+
+// Listed, found by name, then deleted: nothing is deleted on a name alone.
+// The rows name what they need: the asset's id where the platform deletes by
+// id, the release's id on gitee-like platforms, the name on gitcode.
+Result<OpResult> asset_delete(net::Transport& t, const backend::Backend& b, const auth::ResolvedToken& token,
+                              std::string_view org, std::string_view repo, std::string_view tag, std::string_view name,
+                              bool dry_run = false) {
+    if (auto ok = need(b, backend::Op::asset_delete); !ok) return std::unexpected(ok.error());
+    OpResult out;
+    Vars     list_vars{{"owner", std::string(org)}, {"repo", std::string(repo)}, {"tag", std::string(tag)}, {"limit", "100"}, {"page", "1"}};
+    if (dry_run) {
+        // The rehearsal states the steps as the platform takes them: the assets are read, the
+        // release is read where the delete path names its id, then the delete — with the asset
+        // named as the user did, for its id is the platform's answer (the reads went out)
+        auto list = plan(b, backend::Op::assets_list, list_vars);
+        if (!list) return std::unexpected(list.error());
+        out.requests.push_back(*list);
+        const auto* row = b.row(backend::Op::asset_delete, list_vars);
+        if (row && row_reads(*row, "release_id")) {
+            auto release = plan(b, backend::Op::release_get, list_vars);
+            if (!release) return std::unexpected(release.error());
+            out.requests.push_back(*release);
+        }
+        Vars v{{"owner", std::string(org)}, {"repo", std::string(repo)}, {"tag", std::string(tag)}, {"file", std::string(name)},
+               {"asset_id", std::string(name)}, {"release_id", "<the release's id>"}};
+        auto del = plan(b, backend::Op::asset_delete, v);
+        if (!del) return std::unexpected(del.error());
+        out.requests.push_back(*del);
+        return out;
+    }
+    auto     listed = run_op(t, b, token, backend::Op::assets_list, list_vars, {});
+    if (!listed) return std::unexpected(listed.error());
+    out.requests.insert(out.requests.end(), listed->requests.begin(), listed->requests.end());
+    out.last = listed->last;
+    out.http = listed->http;
+    const nlohmann::json* found = nullptr;
+    for (const auto& item : listed->data)
+        if (backend::jstr(item, "name") == name) found = &item;
+    if (!found)
+        return std::unexpected(Error{ErrCode::NotFound, std::format("asset '{}' not in release {}", name, tag),
+                                     std::format("gitany asset list -R {}/{} --tag {}", org, repo, tag)});
+    std::string release_id;
+    if (auto got = fetch_release(t, b, token, org, repo, tag); got) release_id = backend::jstr(got->second, "id");
+    const std::string asset_id = found->value("id", std::string()).empty() ? std::string(name) : found->value("id", std::string());
+    Vars v{{"owner", std::string(org)}, {"repo", std::string(repo)}, {"tag", std::string(tag)}, {"file", std::string(name)},
+           {"asset_id", asset_id}, {"release_id", release_id}};
+    auto del = plan(b, backend::Op::asset_delete, v);
+    if (!del) return std::unexpected(del.error());
+    out.requests.push_back(*del);
+    if (dry_run) return out;
+    auto done = detail::checked(net::send_authed(t, token, *del));
+    if (!done) return std::unexpected(done.error());
+    out.http = done->status;
+    out.last = *done;
+    out.data = {{"action", "deleted"}, {"file", name}, {"tag", tag}, {"platform", b.id()}, {"owner", org}, {"repo", repo}};
+    return out;
+}
+
+// --- mirror plan (the steps; gitany.pool runs them, the CLI drives) -----------------------------
+
+struct MirrorStep {
+    std::string backend;
+    std::string host;            // optional: a self-managed instance
+    std::string org;
+    std::string repo;
+    std::string tag;
+    std::string file;            // asset name in the release
+    std::string expected_sha256; // verify when local_path is empty
+    std::string expected_xxh64;  // ditto; a manifest may state either or both
+    std::string local_path;      // upload when non-empty
+    std::string pool;            // v1.1: the pool the step draws from ("" = the scope's default)
+    std::string account;         // v1.1: a named account (wins over pool)
+    long        after = -1;      // v1.1: the step index this one follows, -1 = none
+};
+
+// plan.json: [{"platform":"gitcode","org":"o","repo":"r","tag":"v1",
+//              "assets":[{"file":"a.tar.gz","sha256":"…","path":"dist/a.tar.gz"}]}, …]
+// An asset with `path` is uploaded then verified; one without is verified only.
+// v1.1 adds "pool", "account" and "after" per entry (design §7.6), all optional.
+Result<std::vector<MirrorStep>> parse_plan(std::string_view text) {
+    const auto j = backend::parse_json(text);
+    if (!j.is_array()) return std::unexpected(Error{ErrCode::Usage, "plan is not a JSON array", "the plan is a JSON array of entries"});
+    std::vector<MirrorStep> steps;
+    for (std::size_t index = 0; index < j.size(); ++index) {
+        const auto& item = j[index];
+        const auto  assets  = item.contains("assets") && item["assets"].is_array() ? item["assets"] : nlohmann::json::array();
+        const char* why     = assets.empty() ? "plan entry lacks backend/org/repo/tag" : "plan entry lacks backend/org/repo/tag/file";
+        const bool  base_ok = !backend::jstr(item, "platform").empty() && !backend::jstr(item, "org").empty() &&
+                              !backend::jstr(item, "repo").empty() && !backend::jstr(item, "tag").empty();
+        long        after   = -1;
+        if (item.contains("after") && item["after"].is_number_integer()) after = item["after"].get<long>();
+        if (after >= 0 && static_cast<std::size_t>(after) == index)
+            return std::unexpected(Error{ErrCode::Usage, std::format("step {} follows itself: \"after\" names another step", index),
+                                         "drop after, or name the step this one waits for"});
+        if (assets.empty()) {
+            if (!base_ok) return std::unexpected(Error{ErrCode::Usage, why, "each entry names platform, org, repo and tag"});
+            MirrorStep s;
+            s.backend     = backend::jstr(item, "platform");
+            s.host        = backend::jstr(item, "host");
+            s.org         = backend::jstr(item, "org");
+            s.repo        = backend::jstr(item, "repo");
+            s.tag         = backend::jstr(item, "tag");
+            s.pool        = backend::jstr(item, "pool");
+            s.account     = backend::jstr(item, "account");
+            s.after       = after;
+            steps.push_back(std::move(s));
+            continue;
+        }
+        for (const auto& a : assets) {
+            if (!base_ok || backend::jstr(a, "file").empty())
+                return std::unexpected(Error{ErrCode::Usage, why, "each asset names file, and its entry platform, org, repo and tag"});
+            MirrorStep s;
+            s.backend         = backend::jstr(item, "platform");
+            s.host            = backend::jstr(item, "host");
+            s.org             = backend::jstr(item, "org");
+            s.repo            = backend::jstr(item, "repo");
+            s.tag             = backend::jstr(item, "tag");
+            s.pool            = backend::jstr(item, "pool");
+            s.account         = backend::jstr(item, "account");
+            s.after           = after;
+            s.file            = backend::jstr(a, "file");
+            s.expected_sha256 = backend::jstr(a, "sha256");
+            s.expected_xxh64  = backend::jstr(a, "xxh64");
+            s.local_path      = backend::jstr(a, "path");
+            steps.push_back(std::move(s));
+        }
+    }
+    return steps;
+}
+
+// The work of one step on a given account's token: ensure the release, upload
+// (then verify), or verify. Used by the pool's jobs. The answer is what the
+// summary states; the error is the step's failure with its class.
+Result<std::string> run_step(net::Transport& t, const backend::Backend& b, const auth::ResolvedToken& token,
+                             const MirrorStep& step) {
+    if (step.file.empty()) {
+        auto rel = release_create(t, b, token, step.org, step.repo, step.tag, {}); // a plan's release is named after its tag
+        if (!rel) return std::unexpected(rel.error());
+        return std::string("release ensured");
+    }
+    if (!step.local_path.empty()) {
+        auto up = asset_upload(t, b, token, step.org, step.repo, step.tag, step.local_path);
+        if (!up) return std::unexpected(up.error());
+        if (!step.expected_sha256.empty()) {
+            const ManifestEntry e{step.file, step.expected_sha256, step.expected_xxh64};
+            auto v = asset_verify(t, b, token, step.org, step.repo, step.tag, std::span(&e, 1));
+            if (!v) return std::unexpected(v.error());
+            if (!v->all_match()) return std::unexpected(Error{ErrCode::Verify, "uploaded, verify mismatch", "check the built artifact"});
+        }
+        return "uploaded";
+    }
+    const ManifestEntry e{step.file, step.expected_sha256, step.expected_xxh64};
+    auto                v = asset_verify(t, b, token, step.org, step.repo, step.tag, std::span(&e, 1));
+    if (!v) return std::unexpected(v.error());
+    if (!v->all_match()) return std::unexpected(Error{ErrCode::Verify, "sha256 mismatch", "check the published asset"});
+    return "verified";
+}
+
+} // namespace gitany::core

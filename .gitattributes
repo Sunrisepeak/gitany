@@ -1,0 +1,4 @@
+# The agent skills are embedded in the binary (build.mcpp) and rehearsed line
+# by line (tests/e2e/skills.cpp): a CR in one is a different command word.
+# LF in the index and in every working tree; build.mcpp drops a CR regardless.
+docs/agent-skills/*/SKILL.md text eol=lf
