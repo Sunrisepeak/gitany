@@ -54,8 +54,9 @@ constexpr BodyArray labels_array[]{{"labels", "labels", ","}};
 // are a second request (`pr labels`).
 constexpr BodyField issue_create_fields[]{{"title", "title", "string", "", true}, {"body", "body", "string"}};
 // Pull requests › Merge a pull request: `merge_method` is one of merge, squash,
-// rebase; given nothing, the repository's own allowed method is used.
-constexpr BodyField merge_fields[]{{"merge_method", "method", "string"}};
+// rebase; given nothing, the repository's own allowed method is used. The commit
+// the merge lands is named by `--subject` and `--body` when they are given.
+constexpr BodyField merge_fields[]{{"merge_method", "method", "string"}, {"commit_title", "subject", "string"}, {"commit_message", "body", "string"}};
 // Actions › Create a workflow dispatch event: `ref`, and `inputs` as the
 // workflow declares them (each a string).
 constexpr BodyField dispatch_fields[]{{"ref", "ref", "string", "", true}};
@@ -365,12 +366,11 @@ private:
             {.op = Op::pr_create, .method = "POST", .path = "repos/{owner}/{repo}/pulls",
              .body = R"({{"title":{title},"head":{head},"base":{base},"body":{body}}})",
              .fields = rows::discussion_fields, .post = Post::pr_state, .headers = rows::accept_json},
-            // Pull requests › Merge a pull request: with no --method the request
-            // carries no body and the repository's own allowed method is used.
+            // Pull requests › Merge a pull request: no --method leaves merge_method
+            // out and the repository's own allowed method is used; the commit the
+            // merge lands is named by --subject and --body when they are given.
             {.op = Op::pr_merge, .method = "PUT", .path = "repos/{owner}/{repo}/pulls/{number}/merge",
-             .headers = rows::accept_json, .when = "!method"},
-            {.op = Op::pr_merge, .method = "PUT", .path = "repos/{owner}/{repo}/pulls/{number}/merge",
-             .headers = rows::accept_json, .when = "method", .body_fields = rows::merge_fields},
+             .headers = rows::accept_json, .body_fields = rows::merge_fields, .body_optional = true},
             // Pull requests › Update a pull request, with state closed.
             {.op = Op::pr_close, .method = "PATCH", .path = "repos/{owner}/{repo}/pulls/{number}",
              .body = R"({{"state":"closed"}})", .fields = rows::discussion_fields, .post = Post::pr_state,

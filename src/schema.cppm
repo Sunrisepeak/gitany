@@ -92,6 +92,7 @@ inline constexpr Opt latest_opt{"latest", '\0', "true|false", "whether this is t
 inline constexpr Opt target_opt{"target", '\0', "commit|branch", "what the new tag points at, when it does not exist yet (default: the default branch's head)", {}};
 inline constexpr Opt method_opt{"method", '\0', "merge|squash|rebase", "how the change lands (default: the repository's own way)", method_values};
 inline constexpr Opt expect_head_opt{"expect-head", '\0', "sha", "merge only while the head is this commit: a head that moved is refused (8), nothing is merged"};
+inline constexpr Opt subject_opt{"subject", '\0', "text", "the merge commit's title (default: the platform's; a platform that states none refuses it by name)"};
 inline constexpr Opt labels_opt_any{"labels", 'l', "a,b", "the labels it starts with", {}};
 inline constexpr Opt workflow_opt{"workflow", '\0', "name", "only the runs of this workflow (github: its id, name or file name; gitcode: its name)", {}};
 inline constexpr Opt branch_opt{"branch", '\0', "branch", "only the runs of this branch", {}};
@@ -146,7 +147,7 @@ inline constexpr std::array issue_create_opts{title_req_opt, body_opt, body_file
 inline constexpr std::array edit_opts{title_opt, body_opt, body_file_opt};
 inline constexpr std::array comment_opts{body_opt, body_file_opt};
 inline constexpr std::array labels_opt_only{labels_opt};
-inline constexpr std::array pr_merge_opts{method_opt, expect_head_opt};
+inline constexpr std::array pr_merge_opts{method_opt, expect_head_opt, subject_opt, body_opt};
 inline constexpr std::array label_create_opts{color_opt, description_opt};
 inline constexpr std::array max_pages_opt_only{max_pages_opt};
 inline constexpr std::array run_list_opts{workflow_opt, branch_opt, sha_opt, limit_opt, page_opt};

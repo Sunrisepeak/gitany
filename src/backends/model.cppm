@@ -1156,6 +1156,10 @@ struct OpSpec {
     std::span<const BodyField> body_fields;
     std::span<const BodyArray> body_arrays;
     std::span<const BodyPair>  body_pairs;
+    // A row whose body is wholly optional (a merge: commit title, commit text)
+    // sends no body when nothing was given; every other row refuses instead of
+    // sending nothing, so an edit with no changes never reaches the platform.
+    bool body_optional = false;
     // a multi-step verb (asset.upload) states its steps instead of
     // method/path; `uploaded_url_pointer` is where the last step's answer names
     // the asset's url ("" = the platform states none: the file's name is reported).

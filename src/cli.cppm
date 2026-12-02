@@ -517,6 +517,7 @@ backend::Vars vars_for(const schema::Noun& noun, const schema::Verb& verb, const
     put("draft", p.value("draft").value_or(""));
     put("prerelease", p.value("prerelease").value_or(""));
     put("method", p.value("method").value_or(""));
+    put("subject", p.value("subject").value_or(""));
     put("latest", p.value("latest").value_or(""));
     put("target", p.value("target").value_or(""));
     put("expect_head", p.value("expect-head").value_or(""));

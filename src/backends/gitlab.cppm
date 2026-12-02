@@ -47,7 +47,8 @@ constexpr BodyField discussion_edit_fields[]{{"title", "title"}, {"description",
 // Merge requests › Accept merge request: `squash` is the squash method (the
 // rebase onto the target is another endpoint there); Issues › New issue takes
 // the labels as one comma-separated string.
-constexpr BodyField squash_fields[]{{"squash", "method", "bool", "squash"}};
+constexpr BodyField squash_fields[]{{"squash", "method", "bool", "squash"}, {"squash_commit_message", "body", "string"}};
+constexpr BodyField merge_message_fields[]{{"merge_commit_message", "body", "string"}};
 constexpr BodyField issue_create_fields[]{{"title", "title", "string", "", true}, {"description", "body", "string"},
                                           {"labels", "labels", "string"}};
 constexpr std::string_view merge_methods[]{"merge", "squash"};
@@ -349,7 +350,8 @@ private:
             {.op = Op::pr_merge, .method = "PUT", .path = "projects/{project}/merge_requests/{number}/merge",
              .headers = rows::json_headers, .when = "method=squash", .body_fields = rows::squash_fields},
             {.op = Op::pr_merge, .method = "PUT", .path = "projects/{project}/merge_requests/{number}/merge",
-             .headers = rows::json_headers, .when = "!method=squash"},
+             .headers = rows::json_headers, .when = "!method=squash", .body_fields = rows::merge_message_fields,
+             .body_optional = true},
             // Merge requests › Update merge request, with state_event close.
             {.op = Op::pr_close, .method = "PUT", .path = "projects/{project}/merge_requests/{number}",
              .body = R"({{"state_event":"close"}})", .fields = rows::discussion_fields, .post = Post::pr_state,

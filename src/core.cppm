@@ -188,8 +188,9 @@ Result<std::string> assemble_body(const backend::OpSpec& row, const Vars& v, std
         flags.push_back(std::string(o.from));
     }
     if (body.empty()) {
+        if (row.body_optional) return std::string{};
         std::string list;
-        for (const auto& f : flags.empty() ? std::vector<std::string>{} : flags) list += list.empty() ? "--" + f : ", --" + f;
+        for (const auto& f : flags) list += list.empty() ? "--" + f : ", --" + f;
         return std::unexpected(Error{ErrCode::Usage, std::format("{} was given nothing to write", verb), std::format("pass one of {}", list)});
     }
     return body.dump();

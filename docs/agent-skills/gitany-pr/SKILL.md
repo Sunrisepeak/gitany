@@ -34,6 +34,9 @@ $ gitany pr create --head feature/x --base main --title "x" --body "what changed
   squash, rebase; GitLab: merge, squash); a platform that states one way refuses the others by name.
 - `pr merge N --expect-head <sha>` reads the request first and merges nothing when its head is
   another commit (exit 8): the change moved since it was read.
+- `pr merge N --subject <text> --body <text>` name the commit the merge lands (GitHub's
+  `commit_title`/`commit_message`, GitLab's `squash_commit_message`/`merge_commit_message`): a
+  platform that states neither refuses them by name.
 - `pr merge` and `pr close` are destructive: `--yes` off a terminal. `pr reopen` is a write
   that rehearses with `--dry-run`.
 - `pr comments N` reads the discussion; `pr get N` the request itself.
