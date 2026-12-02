@@ -114,13 +114,15 @@ inline constexpr Field discussion_fields[] = {
     {"number", "string|null", Class::base, "what the web UI puts in the path"},
     {"title", "string|null", Class::base, ""},
     {"state", "string|null", Class::base, "open | closed | merged | other"},
-    {"user", "string|null", Class::base, "the author's login"},
     {"head", "string|null", Class::base, "pr: the source branch"},
     {"base", "string|null", Class::base, "pr: the target branch"},
+    {"head_sha", "string|null", Class::base, "pr: the commit of the head"},
     {"merged", "boolean|null", Class::base, "pr: whether it was merged"},
+    {"labels", "array", Class::base, "the labels' names, as the platform orders them"},
     {"url", "string|null", Class::base, ""},
     {"created_at", "string|null", Class::base, "UTC RFC 3339"},
     {"updated_at", "string|null", Class::base, "UTC RFC 3339"},
+    {"body", "string|null", Class::base, "the text, as written"},
 };
 inline constexpr std::string_view pr_columns[]        = {"number", "state", "title", "head", "base", "user"};
 inline constexpr std::string_view issue_columns[]     = {"number", "state", "title", "user"};

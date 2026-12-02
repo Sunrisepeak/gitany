@@ -166,16 +166,24 @@ class Handler(BaseHTTPRequestHandler):
                 "html_url": "https://127.0.0.1/o/r/commit/" + sha,
                 "author": {"login": "ada"}}
 
+    # The measured shapes (2026-12-03): a label is an object with a name on
+    # GitHub, GitCode and Gitee, the string itself on GitLab; the text is
+    # `body` there and `description` on GitLab; a pull request's head names
+    # its commit as head.sha there and as sha on GitLab.
     def pull(self, number, title, state, head="dev", base="main"):
         return {"number": number, "id": 900 + number, "title": title, "state": state,
                 "created_at": "2026-11-30T18:49:28Z", "updated_at": "2026-12-01T00:53:56Z",
+                "body": "the body of #%d" % number,
+                "labels": [{"id": 1, "name": "bug", "color": "fc2929"}, {"id": 2, "name": "cli"}],
                 "html_url": "https://127.0.0.1/o/r/pulls/" + str(number),
-                "head": {"ref": head}, "base": {"ref": base}, "user": {"login": "ada"}}
+                "head": {"ref": head, "sha": self.SHA_DEV if head == "dev" else self.SHA_MAIN},
+                "base": {"ref": base}, "user": {"login": "ada"}}
 
     def issue(self, number, title, state="open"):
         return {"number": number, "id": 700 + number, "title": title, "state": state,
                 "created_at": "2026-11-30T18:49:28Z", "updated_at": "2026-12-01T00:53:56Z",
                 "body": "the body of #%d" % number,
+                "labels": [{"id": 3, "name": "bug", "color": "fc2929"}],
                 "html_url": "https://127.0.0.1/o/r/issues/" + str(number), "user": {"login": "ada"}}
 
     def comment(self, number):
@@ -526,9 +534,11 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/api/v4/projects/o%2Fr/merge_requests":
             self.json_reply(200, [{"iid": 5, "id": 501, "title": "MR five", "state": "opened", "created_at": "2026-11-30T18:49:28.000Z",
                                    "updated_at": "2026-12-01T00:53:56.000Z", "author": {"username": "ada"},
+                                   "labels": ["bug", "cli"], "description": "Does x", "sha": self.SHA_DEV,
                                    "source_branch": "dev", "target_branch": "main", "web_url": base + "/o/r/-/merge_requests/5"}], h)
         elif path == "/api/v4/projects/o%2Fr/issues":
             self.json_reply(200, [{"iid": 7, "id": 707, "title": "Bug", "state": "opened", "author": {"username": "ada"},
+                                   "labels": [], "description": "the body of #7",
                                    "created_at": "2026-11-30T18:49:28.000Z", "web_url": base + "/o/r/-/issues/7"}], h)
         elif re.search(r"/api/v4/projects/o%2Fr$", path) and method == "GET":
             self.json_reply(200, {"id": 5, "name": "r", "path_with_namespace": "o/r", "visibility": "private", "default_branch": "main",

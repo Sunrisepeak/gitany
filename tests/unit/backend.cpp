@@ -689,8 +689,46 @@ UTest backend_suite{"platform", [] {
         expect(eq(milestone.at("number"), std::string("2")));
         expect(eq(milestone.at("due_on"), std::string("2026-12-01T06:00:00Z"))) << "an offset is read, the time is UTC";
         auto empty = parse(*gh, Op::pr_get, "{}");
-        expect(keys_are(empty, {"id", "number", "title", "state", "user", "head", "base", "merged", "url", "created_at", "updated_at"}));
+        expect(keys_are(empty, {"id", "number", "title", "state", "user", "head", "base", "head_sha", "merged", "labels", "url", "created_at", "updated_at", "body"}));
         for (const auto& item : empty.items()) expect(item.value().is_null()) << item.key();
+    };
+
+    "an issue and a pull request carry their labels, their text and their head's commit, in each platform's measured shape"_test = [] {
+        // GitHub, measured 2026-12-03: a label is an object with a name, the text is
+        // `body`, a pull request's head commit is `head.sha`.
+        auto gh = make("github");
+        auto pr = parse(*gh, Op::pr_get,
+                        R"j({"number":4,"title":"fix(search)","state":"open","labels":[{"name":"bug"},{"name":"cli"}],"body":"## What\n\n- a",
+                            "head":{"ref":"fix/search-shape","sha":"90d63021804c"},"base":{"ref":"main"}})j");
+        expect(pr.at("labels") == nlohmann::json::parse(R"(["bug","cli"])")) << "the labels' names, in the platform's order";
+        expect(eq(pr.at("body"), std::string("## What\n\n- a"))) << "the text, as written";
+        expect(eq(pr.at("head_sha"), std::string("90d63021804c")));
+        auto issue = parse(*gh, Op::issue_get, R"({"number":3,"labels":[],"body":""})");
+        expect(issue.at("labels") == nlohmann::json::parse("[]")) << "a stated empty list is an empty list";
+        expect(eq(issue.at("body"), std::string(""))) << "a stated empty text is an empty text";
+        expect(issue.at("head_sha").is_null()) << "an issue has no head commit, and still has the key";
+        // GitCode, measured with a credential (src-openeuler/mcpp): a pull request's
+        // label carries a title beside its name.
+        auto gc  = make("gitcode");
+        auto gpr = parse(*gc, Op::pr_get,
+                         R"({"number":37,"state":"merged","labels":[{"id":1,"name":"kind/bug","title":"kind/bug","color":"#d73a4a"}],)"
+                         R"("body":"\n构建日志：","head":{"ref":"fix","sha":"abc123"},"merged_at":"2026-12-02T10:00:00+08:00"})");
+        expect(gpr.at("labels") == nlohmann::json::parse(R"(["kind/bug"])")) << "one name per label";
+        expect(eq(gpr.at("body"), std::string("\n构建日志：")));
+        expect(eq(gpr.at("head_sha"), std::string("abc123")));
+        // Gitee, measured anonymously (mindspore/mindspore): GitHub's shape.
+        auto ge   = make("gitee");
+        auto gepr = parse(*ge, Op::pr_get, R"({"number":91608,"labels":[{"id":1,"name":"kind/feature","url":"u"}],"body":"Does x","head":{"ref":"dev","sha":"def456"}})");
+        expect(gepr.at("labels") == nlohmann::json::parse(R"(["kind/feature"])"));
+        expect(eq(gepr.at("body"), std::string("Does x")));
+        expect(eq(gepr.at("head_sha"), std::string("def456")));
+        // GitLab, measured anonymously (gitlab-org/gitlab): a label is the string
+        // itself, the text is `description`, a merge request's head commit is `sha`.
+        auto gl   = make("gitlab");
+        auto glpr = parse(*gl, Op::pr_get, R"({"iid":7,"labels":["bug","cli"],"description":"Does x","sha":"0da9ee3a06"})");
+        expect(glpr.at("labels") == nlohmann::json::parse(R"(["bug","cli"])"));
+        expect(eq(glpr.at("body"), std::string("Does x")));
+        expect(eq(glpr.at("head_sha"), std::string("0da9ee3a06")));
     };
 
     "gitlab rows render the v4 paths and bodies the reference states, with gitany's open mapped to opened"_test = [] {

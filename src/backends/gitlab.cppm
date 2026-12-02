@@ -91,7 +91,10 @@ constexpr FieldMap asset_fields[] = {
     {"url", "/url", text},
 };
 // A merge request or an issue: `iid` is the number, `author` who wrote it,
-// `merged_at` whether it was merged (REST › merge_requests / issues).
+// `merged_at` whether it was merged (REST › merge_requests / issues). Measured
+// anonymously on a public project (2026-12-03, gitlab-org/gitlab): a label is
+// the string itself, the text is `description`, a merge request's head commit
+// is `sha`.
 constexpr FieldMap discussion_fields[] = {
     {"id", "/id", id},
     {"number", "/iid", id},
@@ -100,10 +103,13 @@ constexpr FieldMap discussion_fields[] = {
     {"user", "/author/username", text},
     {"head", "/source_branch", text},
     {"base", "/target_branch", text},
+    {"head_sha", "/sha", text},
     {"merged", "/merged_at", present},
+    {"labels", "/labels", names},
     {"url", "/web_url", text},
     {"created_at", "/created_at", rfc3339},
     {"updated_at", "/updated_at", rfc3339},
+    {"body", "/description", text},
 };
 constexpr FieldMap repo_fields[] = {
     {"id", "/id", id},

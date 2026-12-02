@@ -70,12 +70,13 @@ inline constexpr std::string_view name(bp::Conv c) {
     case bp::Conv::base_name:  return "base_name";
     case bp::Conv::dir_name:   return "dir_name";
     case bp::Conv::web_repo:   return "web_repo";
+    case bp::Conv::names:      return "names";
     }
     return "text";
 }
 inline bp::Conv conv(std::string_view word, bool& ok) {
     ok = true;
-    for (const auto c : {bp::Conv::text, bp::Conv::id, bp::Conv::number, bp::Conv::boolean, bp::Conv::first_line, bp::Conv::state, bp::Conv::rfc3339, bp::Conv::size, bp::Conv::present, bp::Conv::base_name, bp::Conv::dir_name, bp::Conv::web_repo})
+    for (const auto c : {bp::Conv::text, bp::Conv::id, bp::Conv::number, bp::Conv::boolean, bp::Conv::first_line, bp::Conv::state, bp::Conv::rfc3339, bp::Conv::size, bp::Conv::present, bp::Conv::base_name, bp::Conv::dir_name, bp::Conv::web_repo, bp::Conv::names})
         if (name(c) == word) return c;
     ok = false;
     return bp::Conv::text;
