@@ -511,6 +511,15 @@ backend::Vars vars_for(const schema::Noun& noun, const schema::Verb& verb, const
     v["body"] = body.empty() ? p.value("body").value_or("") : body; // an issue without a body is an issue with an empty one
     put("draft", p.value("draft").value_or(""));
     put("prerelease", p.value("prerelease").value_or(""));
+    put("method", p.value("method").value_or(""));
+    put("latest", p.value("latest").value_or(""));
+    put("target", p.value("target").value_or(""));
+    put("expect_head", p.value("expect-head").value_or(""));
+    if (n == "workflow" && positionals.size() > 1) { // `workflow start <id> key=value…`: the inputs, one per line
+        std::string inputs;
+        for (std::size_t i = 1; i < positionals.size(); ++i) inputs += (i > 1 ? "\n" : "") + positionals[i];
+        v["inputs"] = std::move(inputs);
+    }
     return v;
 }
 
@@ -637,6 +646,17 @@ void run_verb(Invocation& inv, Context& ctx, const schema::Noun& noun, const sch
         if (verb.flow == schema::Flow::release_create) op = backend::Op::release_create;
         if (verb.flow == schema::Flow::release_edit) op = backend::Op::release_edit;
         if (op == backend::Op::none) continue; // a flow the core drives step by step: nothing is assembled here
+        if (from == "expect_head" && verb.op == backend::Op::pr_merge) continue; // the flow reads the pull request first, then merges
+        if (const auto* words = res.b().values_of(op, from)) { // the platform names the words of this option it serves
+            const std::string word = p.value(o.name).value_or("");
+            if (std::ranges::find(words->values, std::string_view(word)) == words->values.end()) {
+                std::string served;
+                for (std::string_view w : words->values) served += (served.empty() ? "" : "|") + std::string(w);
+                return report(inv, backend::Error{backend::ErrCode::Usage,
+                    std::format("{} carries no --{} for {} with '{}': {}", res.b().id(), o.name, inv.meta.command, word, words->reason),
+                    std::format("drop --{}, or pass {}", o.name, served)});
+            }
+        }
         const auto  it   = vars.find(from);
         const bool  read = it != vars.end() && !it->second.empty();
         const auto* row  = res.b().row(op, vars);
@@ -670,6 +690,19 @@ void run_verb(Invocation& inv, Context& ctx, const schema::Noun& noun, const sch
     switch (verb.flow) {
     case schema::Flow::op: {
         core::Page page{limit, p.value_as<long>("page").value_or(1), p.value_as<long>("max-pages").value_or(ctx.settings.max_pages)};
+        // `--expect-head`: the pull request is read before anything is merged; a
+        // head that moved since it was read is not the change that was meant.
+        if (verb.op == backend::Op::pr_merge && !vars["expect_head"].empty() && !dry_run) {
+            backend::Vars read = vars;
+            read.erase("expect_head");
+            auto current = core::run_op(ctx.transport, res.b(), res.token, backend::Op::pr_get, read, core::Page{1, 1, 1}, false);
+            if (!current) return report(inv, current.error());
+            const std::string head = current->data.value("head_sha", "");
+            if (head != vars["expect_head"])
+                return report(inv, backend::Error{backend::ErrCode::Conflict,
+                    std::format("pull request #{}'s head is {}, not {}", vars["number"], head.empty() ? "not stated" : head, vars["expect_head"]),
+                    "the change moved since it was read: read it again, then merge the head you meant; nothing was merged"});
+        }
         out = core::run_op(ctx.transport, res.b(), res.token, verb.op, vars, page, dry_run);
         break;
     }

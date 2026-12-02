@@ -144,12 +144,15 @@ enum class Op : std::uint64_t {
     run_artifacts   = 1ull << 54,
     workflow_list   = 1ull << 55,
     workflow_start  = 1ull << 56,
+    // an issue's labels (a pull request's were pr_labels): the same write on
+    // the other noun, as its own op so a platform can state it apart.
+    issue_labels    = 1ull << 57,
 };
 
 // Every op of the table, bit 0 to bit 39: what a platform's rows and its
 // declarations together must cover (design §4.3) — the built-ins are
 // asserted against it, a platform file is validated against it.
-inline constexpr std::array<Op, 57> ops_all{{
+inline constexpr std::array<Op, 58> ops_all{{
     Op::tags_list,
     Op::tag_create,
     Op::tag_delete,
@@ -207,6 +210,7 @@ inline constexpr std::array<Op, 57> ops_all{{
     Op::run_artifacts,
     Op::workflow_list,
     Op::workflow_start,
+    Op::issue_labels,
 }};
 
 constexpr Op  operator|(Op a, Op b) { return static_cast<Op>(static_cast<std::uint64_t>(a) | static_cast<std::uint64_t>(b)); }
@@ -261,6 +265,7 @@ inline std::string to_string(Op op) {
     case Op::issue_reopen:   return "issue.reopen";
     case Op::issue_comment:  return "issue.comment";
     case Op::issue_comments: return "issue.comments";
+    case Op::issue_labels:  return "issue.labels";
     case Op::labels_list:    return "label.list";
     case Op::label_create:   return "label.create";
     case Op::label_delete:   return "label.delete";
@@ -337,6 +342,16 @@ struct BodyArray {
     std::string_view split; // ","
 };
 
+// A body member that is an object of a variable's pairs ("inputs" of a
+// workflow dispatch): the variable's items split by `item_sep`, each at its
+// first `kv_sep`. Given nothing, the member is left out.
+struct BodyPair {
+    std::string_view name;      // "inputs"
+    std::string_view from;      // "inputs"
+    char             item_sep;  // '\n'
+    char             kv_sep;    // '='
+};
+
 // A request header a row sends with every request.
 struct Header {
     std::string_view name;
@@ -370,6 +385,16 @@ struct SupportDecl {
     Op               op;
     Support          state;  // unsupported | planned
     std::string_view reason; // the platform's own fact, said to the user
+};
+
+// What a platform states about the values of an option (beside SupportDecl):
+// the words of gitany's vocabulary its rows cover for that verb, and why
+// another word is refused. Nothing stated: every word the option names.
+struct ValuesDecl {
+    Op                                 op;
+    std::string_view                   option; // the option's variable: "method"
+    std::span<const std::string_view>  values; // the words the platform serves
+    std::string_view                   reason; // said when another word is given
 };
 
 inline constexpr std::string_view to_string(Support s) {
@@ -1048,12 +1073,14 @@ struct OpSpec {
     std::span<const Header>   headers;    // sent with every request of the row
     // the primitives (design §4.2). `when` picks the row among those of
     // one op: "owner" applies when the variable is given, "!owner" when it is
-    // not. `vars` are derived before the templates render; `body_fields` and
-    // `body_arrays` assemble the body from what was given, instead of `body`.
+    // not. `vars` are derived before the templates render; `body_fields`,
+    // `body_arrays` and `body_pairs` assemble the body from what was given,
+    // instead of `body`.
     std::string_view          when;
-    std::span<const Var>      vars;
+    std::span<const Var>       vars;
     std::span<const BodyField> body_fields;
     std::span<const BodyArray> body_arrays;
+    std::span<const BodyPair>  body_pairs;
     // a multi-step verb (asset.upload) states its steps instead of
     // method/path; `uploaded_url_pointer` is where the last step's answer names
     // the asset's url ("" = the platform states none: the file's name is reported).
@@ -1089,18 +1116,31 @@ public:
         }
         return nullptr;
     }
-    // "" always; "x" when x is given; "!x" when x is not.
+    // "" always; "x" when x is given; "!x" when x is not; "x=v" when x is v;
+    // "!x=v" when x is not v (given another word, or not given).
     static bool holds(std::string_view when, const Vars& vars) {
         if (when.empty()) return true;
         const bool negated = when.front() == '!';
-        const auto  name   = std::string_view(when).substr(negated ? 1 : 0);
+        const auto  clause = std::string_view(when).substr(negated ? 1 : 0);
+        const auto  eq     = clause.find('=');
+        const auto  name   = clause.substr(0, eq);
         const auto  it     = vars.find(name);
         const bool  given  = it != vars.end() && !it->second.empty();
-        return negated ? !given : given;
+        if (eq == std::string_view::npos) return negated ? !given : given;
+        const bool is = given && it->second == clause.substr(eq + 1);
+        return negated ? !is : is;
     }
     // The verbs the platform declares it does not serve, with the fact
     // (design §4.3). Every op of the catalog is a row or a declaration.
     virtual std::span<const SupportDecl> support() const { return {}; }
+    // The values of an option a platform serves for a verb, where it serves
+    // only some of them; nullptr when it states nothing (it serves them all).
+    virtual std::span<const ValuesDecl> option_values() const { return {}; }
+    const ValuesDecl* values_of(Op op, std::string_view option) const {
+        for (const auto& d : option_values())
+            if (d.op == op && d.option == option) return &d;
+        return nullptr;
+    }
     // The names a next-header page states itself by (PagingFacts); none where no row pages so.
     virtual PagingFacts paging() const { return {}; }
     std::pair<Support, std::string_view> support_of(Op op) const {

@@ -28,6 +28,8 @@ $ gitany issue create --title "upload fails on gitee" --body "steps to reproduce
   (`error.kind`, `error.exit`): the repository's
   [reporting an issue](../../../.agents/skills/gitany-report-issue/SKILL.md).
 - `issue close` is destructive: `--yes` off a terminal; `issue reopen` rehearses with `--dry-run`.
+- `issue labels N --labels a,b` adds labels; `issue create --labels a,b` starts with them where
+  the platform's create takes them (GitHub, GitLab) — elsewhere the refusal names the option.
 - A proposal becomes a pull request: open the issue first when the design is open, then
   [pr create](../gitany-pr/SKILL.md).
 - Triage vocabulary lives in [label](../gitany-label/SKILL.md); a date or a release groups work in

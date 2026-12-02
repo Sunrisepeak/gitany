@@ -692,6 +692,44 @@ E2E replay{"replay", [] {
         auto merged = platform.gitcode({"pr", "merge", "12", "-R", "o/r", "--yes", "--json"}, dir);
         expect(fatal(e2e::succeeded(merged))) << show(merged);
         expect(went(platform.requests(), "/api/v5/repos/o/r/pulls/12/merge"));
+        // --method: the request carries it where the platform has more than one way to
+        // merge; the v5 row states one, and the refusal says so by name
+        auto squash = platform.gitcode({"pr", "merge", "12", "-R", "o/r", "--method", "squash", "--yes", "--json"}, dir);
+        expect(fatal(e2e::exited(squash, 2))) << show(squash);
+        expect(mentions(squash, "carries no --method for pr.merge with 'squash'")) << show(squash);
+        auto github_squash = platform.github({"pr", "merge", "12", "-R", "github.com/o/r", "--method", "squash", "--yes", "--dry-run", "--json"}, dir);
+        expect(fatal(e2e::succeeded(github_squash))) << show(github_squash);
+        expect(eq(document(github_squash)["data"][0]["body_bytes"], 25L)) << show(github_squash) << R"({"merge_method":"squash"})";
+        // --expect-head: the pull request is read first, and a head that moved merges nothing
+        const std::string head(40, 'c'); // what the fake's pull request 12 names as its head
+        auto pinned = platform.gitcode({"pr", "merge", "12", "-R", "o/r", "--expect-head", head, "--yes", "--json"}, dir);
+        expect(fatal(e2e::succeeded(pinned))) << show(pinned);
+        const auto log = platform.requests();
+        expect(log.size() >= 2 && eq(log[log.size() - 2]["path"], "/api/v5/repos/o/r/pulls/12")
+               && eq(log.back()["path"], "/api/v5/repos/o/r/pulls/12/merge")) << "the read, then the merge";
+        const auto before = log.size();
+        auto moved = platform.gitcode({"pr", "merge", "12", "-R", "o/r", "--expect-head", std::string(40, 'b'), "--yes", "--json"}, dir);
+        expect(fatal(e2e::exited(moved, 8))) << show(moved);
+        expect(mentions(moved, "head is " + head)) << show(moved);
+        expect(eq(platform.requests().size(), before + 1)) << "the read alone: nothing was merged";
+        // an issue's labels: a request of their own, and carried by its create where the platform takes them
+        auto labelled = platform.gitcode({"issue", "labels", "7", "-R", "o/r", "--labels", "bug,cli", "--json"}, dir);
+        expect(fatal(e2e::succeeded(labelled))) << show(labelled);
+        expect(eq(platform.requests().back()["path"], "/api/v5/repos/o/issues/7") && eq(platform.requests().back()["json"]["labels"], "bug,cli"))
+            << show(labelled);
+        auto starting = platform.github({"issue", "create", "-R", "github.com/o/r", "--title", "New", "--labels", "bug,cli", "--json"}, dir);
+        expect(fatal(e2e::succeeded(starting))) << show(starting);
+        expect(eq(platform.requests().back()["json"]["labels"][1], "cli")) << show(starting);
+        auto refused = platform.gitcode({"issue", "create", "-R", "o/r", "--title", "New", "--labels", "bug", "--json"}, dir);
+        expect(fatal(e2e::exited(refused, 2))) << show(refused);
+        expect(mentions(refused, "carries no --labels for issue.create")) << show(refused);
+        // a release: --latest is GitHub's own member; a dispatch carries its inputs
+        auto latest = platform.github({"release", "edit", "v1", "-R", "github.com/o/r", "--latest", "true", "--dry-run", "--json"}, dir);
+        expect(fatal(e2e::succeeded(latest))) << show(latest);
+        expect(eq(document(latest)["data"][1]["body_bytes"], 22L)) << show(latest) << R"({"make_latest":"true"})";
+        auto dispatched = platform.github({"workflow", "start", "release.yml", "-R", "github.com/o/r", "--ref", "main", "draft_release=false", "--yes", "--json"}, dir);
+        expect(fatal(e2e::succeeded(dispatched))) << show(dispatched);
+        expect(eq(platform.requests().back()["json"]["inputs"]["draft_release"], "false")) << show(dispatched);
         auto prclose = platform.gitcode({"pr", "close", "12", "-R", "o/r", "--yes", "--json"}, dir);
         expect(fatal(e2e::exited(prclose, 2))) << show(prclose) << "nothing verified says this platform closes a pull request";
         auto issues = platform.gitcode({"issue", "list", "-R", "o/r", "--json", "--jq", "[.data[].number]"}, dir);
@@ -1391,8 +1429,9 @@ fields = [{{ to = "id", from = "/id", conv = "id" }}, {{ to = "tag", from = "/ta
             const auto it = d.find(key);
             return it != d.end() ? *it : nlohmann::json();
         };
-        // the options that never shape a request: what a create does when the object exists
-        static const std::set<std::string, std::less<>> control{"on-exists"};
+        // the options that never shape a request: what a create does when the object exists;
+        // --expect-head is read by the merge's own flow (the pull request first), never sent
+        static const std::set<std::string, std::less<>> control{"on-exists", "expect-head"};
         // a value for each argument and option, by name
         const auto sample = [](std::string_view name) -> std::string {
             if (name == "tag") return "v9";
@@ -1404,7 +1443,8 @@ fields = [{{ to = "id", from = "/id", conv = "id" }}, {{ to = "tag", from = "/ta
             if (name == "title") return "Guard Title";
             if (name == "body") return "the guard's notes";
             if (name == "body-file") return "notes.md";
-            if (name == "draft" || name == "prerelease") return "true";
+            if (name == "draft" || name == "prerelease" || name == "latest") return "true";
+            if (name == "method") return "squash"; // a word of the option's set: planned where served, refused by name where not
             if (name == "visibility") return "private";
             if (name == "description") return "a guard";
             if (name == "color") return "DD4B39";

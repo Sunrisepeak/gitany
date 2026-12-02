@@ -36,10 +36,21 @@ constexpr std::pair<std::string_view, std::string_view> visibility_level_map[]{{
 constexpr Var visibility_level[]{Var{.name = "visibility_level", .tmpl = "{visibility}", .map = visibility_level_map}};
 constexpr BodyField repo_create_fields[]{{"name", "name", "string", "", true}, {"path", "name"}, {"description", "description"},
                                          {"namespace_id", "owner", "number"}, {"visibility_level", "visibility_level", "number"}};
-constexpr BodyField release_create_fields[]{{"tag_name", "tag", "", "", true}, {"name", "title"}, {"description", "body"}};
+// Releases › Create a release: `ref` is the commit or branch the tag is made
+// at when it does not exist ("ref: ... will create the tag from it"), which is
+// what --target names on every platform.
+constexpr BodyField release_create_fields[]{{"tag_name", "tag", "", "", true}, {"name", "title"}, {"description", "body"},
+                                            {"ref", "target", "string"}};
 constexpr BodyField release_edit_fields[]{{"name", "title"}, {"description", "body"}};
 // An edit carries what was given and nothing else: a --body alone must not blank the title
 constexpr BodyField discussion_edit_fields[]{{"title", "title"}, {"description", "body"}};
+// Merge requests › Accept merge request: `squash` is the squash method (the
+// rebase onto the target is another endpoint there); Issues › New issue takes
+// the labels as one comma-separated string.
+constexpr BodyField squash_fields[]{{"squash", "method", "bool", "squash"}};
+constexpr BodyField issue_create_fields[]{{"title", "title", "string", "", true}, {"description", "body", "string"},
+                                          {"labels", "labels", "string"}};
+constexpr std::string_view merge_methods[]{"merge", "squash"};
 // The upload is two steps: the project's uploads endpoint takes the
 // bytes as a one-field multipart and answers a path relative to the instance;
 // the file is a release asset only once a release link names it (Release links
@@ -209,6 +220,7 @@ public:
     // anonymous probe, measured). Its blobs scope names hits' projects by id
     // only — owner/repository is nowhere in the item — so code stays unshaped.
     std::span<const backend::SupportDecl> support() const override { return unsupported_; }
+    std::span<const backend::ValuesDecl>  option_values() const override { return option_values_; }
 
 private:
     static constexpr backend::SupportDecl unsupported_[] = {
@@ -219,6 +231,10 @@ private:
         {backend::Op::run_artifacts, backend::Support::unsupported, "a pipeline's artifacts hang off its jobs, not the pipeline (gitany api .../jobs lists them)"},
         {backend::Op::workflow_list, backend::Support::unsupported, "gitlab names no workflow entity: a pipeline is its ref's .gitlab-ci.yml"},
         {backend::Op::workflow_start, backend::Support::unsupported, "a pipeline is started by its ref (gitany api .../pipelines POST ref=…) — no workflow entity to dispatch"},
+    };
+    // The words of --method this platform serves for a merge.
+    static constexpr backend::ValuesDecl option_values_[] = {
+        {backend::Op::pr_merge, "method", rows::merge_methods, "a merge request is merged or squashed into its target; a rebase onto it is another endpoint there"},
     };
     static std::string project_id(std::string_view org, std::string_view repo) {
         return url_encode(std::format("{}/{}", org, repo));
@@ -309,9 +325,12 @@ private:
             {.op = Op::pr_create, .method = "POST", .path = "projects/{project}/merge_requests",
              .body = R"({{"title":{title},"source_branch":{head},"target_branch":{base},"description":{body}}})",
              .fields = rows::discussion_fields, .post = Post::pr_state, .headers = rows::json_headers},
-            // Merge requests › Accept merge request (no body).
+            // Merge requests › Accept merge request: with --method squash the
+            // request says so; with merge or nothing, it carries no body.
             {.op = Op::pr_merge, .method = "PUT", .path = "projects/{project}/merge_requests/{number}/merge",
-             .headers = rows::json_headers},
+             .when = "method=squash", .body_fields = rows::squash_fields, .headers = rows::json_headers},
+            {.op = Op::pr_merge, .method = "PUT", .path = "projects/{project}/merge_requests/{number}/merge",
+             .when = "!method=squash", .headers = rows::json_headers},
             // Merge requests › Update merge request, with state_event close.
             {.op = Op::pr_close, .method = "PUT", .path = "projects/{project}/merge_requests/{number}",
              .body = R"({{"state_event":"close"}})", .fields = rows::discussion_fields, .post = Post::pr_state,
@@ -322,10 +341,8 @@ private:
             // Issues › Get single issue.
             {.op = Op::issue_get, .method = "GET", .path = "projects/{project}/issues/{number}",
              .fields = rows::discussion_fields},
-            // Issues › Create new issue.
             {.op = Op::issue_create, .method = "POST", .path = "projects/{project}/issues",
-             .body = R"({{"title":{title},"description":{body}}})", .fields = rows::discussion_fields,
-             .headers = rows::json_headers},
+             .body_fields = rows::issue_create_fields, .fields = rows::discussion_fields, .headers = rows::json_headers},
             // Issues › Update issue, with state_event close.
             {.op = Op::issue_close, .method = "PUT", .path = "projects/{project}/issues/{number}",
              .body = R"({{"state_event":"close"}})", .fields = rows::discussion_fields, .headers = rows::json_headers},
@@ -367,6 +384,9 @@ private:
             // Merge requests › Update merge request with `add_labels` (comma-separated
             // names; docs.gitlab.com/api/merge_requests "#update-mr" attributes).
             {.op = Op::pr_labels, .method = "PUT", .path = "projects/{project}/merge_requests/{number}",
+             .query = "add_labels={labels}", .fields = rows::discussion_fields, .post = Post::pr_state},
+            // Issues › Edit issue: `add_labels` is the same attribute a merge request takes.
+            {.op = Op::issue_labels, .method = "PUT", .path = "projects/{project}/issues/{number}",
              .query = "add_labels={labels}", .fields = rows::discussion_fields, .post = Post::pr_state},
             // Issues › Update issue, with the given title and description.
             {.op = Op::issue_edit, .method = "PUT", .path = "projects/{project}/issues/{number}",

@@ -30,6 +30,10 @@ $ gitany pr create --head feature/x --base main --title "x" --body "what changed
 - `pr edit` takes `--title`, `--body`, `--body-file` — at least one; `pr comment` takes
   `--body` or `--body-file`. Keep long prose out of argv: `--body-file -` reads stdin.
 - `pr labels N --labels a,b` adds labels; the labels themselves are [label](../gitany-label/SKILL.md)'s.
+- `pr merge N --method squash` picks the way where the platform has more than one (GitHub: merge,
+  squash, rebase; GitLab: merge, squash); a platform that states one way refuses the others by name.
+- `pr merge N --expect-head <sha>` reads the request first and merges nothing when its head is
+  another commit (exit 8): the change moved since it was read.
 - `pr merge` and `pr close` are destructive: `--yes` off a terminal. `pr reopen` is a write
   that rehearses with `--dry-run`.
 - `pr comments N` reads the discussion; `pr get N` the request itself.

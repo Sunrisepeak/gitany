@@ -560,7 +560,7 @@ UTest backend_suite{"platform", [] {
         expect(fatal(pr.has_value()));
         expect(eq(pr->body, std::string(R"({"title":"say \"hi\"","head":"dev","base":"main","body":"line one\nline two"})")));
         expect(plan(*gh, Op::pr_merge, {{"owner", "o"}, {"repo", "r"}, {"number", "12"}})->method == "PUT");
-        expect(plan(*gh, Op::pr_merge, {{"owner", "o"}, {"repo", "r"}, {"number", "12"}})->body == R"({"merge_method":"merge"})");
+        expect(plan(*gh, Op::pr_merge, {{"owner", "o"}, {"repo", "r"}, {"number", "12"}})->body.empty()) << "no --method: no body, the repository's own way";
         expect(plan(*gh, Op::pr_close, {{"owner", "o"}, {"repo", "r"}, {"number", "12"}})->body == R"({"state":"closed"})");
         expect(plan(*gh, Op::issue_list, {{"owner", "o"}, {"repo", "r"}, {"state", "closed"}, {"limit", "10"}, {"page", "1"}})->url ==
                o + "repos/o/r/issues?per_page=10&page=1&state=closed");
@@ -668,6 +668,57 @@ UTest backend_suite{"platform", [] {
         expect(!plan(*gh, Op::label_create, {{"owner", "o"}, {"repo", "r"}}));
         expect(plan(*gh, Op::label_delete, {{"owner", "o"}, {"repo", "r"}, {"name", "bug"}})->url == o + "repos/o/r/labels/bug");
         expect(plan(*gh, Op::milestones_list, repo_vars())->url == o + "repos/o/r/milestones?per_page=10&page=1");
+    };
+
+    "a merge states its method where the platform has more than one; an issue takes its labels on every platform; a release states where its tag is made and which is latest; a dispatch carries its inputs"_test = [] {
+        const Vars n{{"owner", "o"}, {"repo", "r"}, {"number", "12"}};
+        const auto with = [](Vars v, std::initializer_list<std::pair<std::string, std::string>> more) {
+            for (const auto& [k, value] : more) v[k] = value;
+            return v;
+        };
+        // GitHub: the method is the request's only member; none given is no body at all.
+        auto gh = make("github");
+        expect(plan(*gh, Op::pr_merge, with(n, {{"method", "squash"}}))->body == R"({"merge_method":"squash"})");
+        expect(!gh->values_of(Op::pr_merge, "method")) << "github serves every word the option names";
+        // GitLab: squash is a flag; merge, or nothing, is no body; rebase is a declaration away.
+        auto gl = make("gitlab");
+        expect(plan(*gl, Op::pr_merge, with(n, {{"method", "squash"}}))->body == R"({"squash":true})");
+        expect(plan(*gl, Op::pr_merge, with(n, {{"method", "merge"}}))->body.empty());
+        expect(plan(*gl, Op::pr_merge, n)->body.empty());
+        expect(fatal(gl->values_of(Op::pr_merge, "method") != nullptr));
+        // Gitee and GitCode: the merge row states one way, and the declaration says so.
+        for (const std::string_view id : {"gitee", "gitcode"}) {
+            auto        b     = make(id);
+            const auto* words = b->values_of(Op::pr_merge, "method");
+            expect(fatal(words != nullptr)) << id;
+            expect(words->values.size() == 1 && words->values[0] == "merge") << id;
+        }
+        // an issue's labels: the request a pull request's are on GitHub (it is an issue),
+        // `add_labels` on GitLab, the bare array on Gitee, the documented update on GitCode
+        const Vars labelled{{"owner", "o"}, {"repo", "r"}, {"number", "7"}, {"labels", "bug,perf"}};
+        expect(plan(*gh, Op::issue_labels, labelled)->body == R"({"labels":["bug","perf"]})");
+        expect(plan(*gl, Op::issue_labels, labelled)->url == "https://gitlab.com/api/v4/projects/o%2Fr/issues/7?add_labels=bug%2Cperf");
+        expect(plan(*make("gitee"), Op::issue_labels, labelled)->url == "https://gitee.com/api/v5/repos/o/r/issues/7/labels");
+        expect(plan(*make("gitee"), Op::issue_labels, labelled)->body == R"(["bug","perf"])");
+        expect(plan(*make("gitcode"), Op::issue_labels, labelled)->url == "https://api.gitcode.com/api/v5/repos/o/issues/7");
+        expect(!plan(*gh, Op::issue_labels, n)) << "no label given is refused, not sent";
+        // an issue starts with its labels where the create takes them: the array on GitHub, one string on GitLab
+        const Vars issue{{"owner", "o"}, {"repo", "r"}, {"title", "T"}, {"labels", "bug"}};
+        expect(plan(*gh, Op::issue_create, issue)->body == R"({"labels":["bug"],"title":"T"})");
+        expect(plan(*gl, Op::issue_create, issue)->body == R"({"labels":"bug","title":"T"})");
+        // a release: --target is where a new tag is made (GitHub's target_commitish, GitLab's ref);
+        // --latest is GitHub's make_latest, and GitLab's row reads none of it
+        const Vars release{{"owner", "o"}, {"repo", "r"}, {"tag", "v9"}, {"target", "abc"}};
+        expect(plan(*gh, Op::release_create, release)->body == R"({"tag_name":"v9","target_commitish":"abc"})");
+        expect(plan(*gl, Op::release_create, release)->body == R"({"ref":"abc","tag_name":"v9"})");
+        expect(plan(*gh, Op::release_edit, {{"owner", "o"}, {"repo", "r"}, {"id", "5"}, {"latest", "true"}})->body == R"({"make_latest":"true"})");
+        expect(!plan(*gl, Op::release_edit, {{"owner", "o"}, {"repo", "r"}, {"id", "5"}, {"latest", "true"}})) << "gitlab's edit reads no latest: given only that, nothing is written";
+        // a dispatch: the inputs are an object of the key=value arguments; given nothing, no member
+        const Vars dispatch{{"owner", "o"}, {"repo", "r"}, {"id", "42"}, {"ref", "main"}};
+        expect(plan(*gh, Op::workflow_start, with(dispatch, {{"inputs", "draft_release=false\nversion=1.2"}}))->body ==
+               R"({"inputs":{"draft_release":"false","version":"1.2"},"ref":"main"})");
+        expect(plan(*gh, Op::workflow_start, dispatch)->body == R"({"ref":"main"})");
+        expect(!plan(*gh, Op::workflow_start, with(dispatch, {{"inputs", "novalue"}}))) << "an input without '=' is refused, not sent";
     };
 
     "github rows read a repository, a comment, a label and a milestone in the documented shapes"_test = [] {

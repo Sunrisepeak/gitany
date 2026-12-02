@@ -494,6 +494,10 @@ class Handler(BaseHTTPRequestHandler):
             # github's issues feed carries pull requests too, marked with a pull_request object
             self.json_reply(200, [dict(self.pull(12, "Add x", "open"), pull_request={"url": base + "/o/r/pull/12"}),
                                   {"number": 7, "id": 707, "title": "Bug", "state": "open", "user": {"login": "ada"}}], h)
+        elif api.endswith("/issues") and method == "POST":
+            # Issues › Create an issue: the answer is the issue, with the labels it was given
+            labels = [{"name": n} for n in (self.json_body.get("labels") or [])]
+            self.json_reply(201, dict(self.issue(9, self.json_body["title"]), labels=labels), h)
         elif "/issues/12/comments" in api and method == "GET":
             self.json_reply(200, [{"id": 1, "body": "a comment", "user": {"login": "ada"}, "created_at": "2026-12-01T05:40:12Z",
                                    "html_url": base + "/c/1"}], h)

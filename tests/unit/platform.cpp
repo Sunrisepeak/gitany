@@ -112,13 +112,21 @@ UTest platform_suite{"platform", [] {
             const std::string api(d.api_base);
             std::string       host = api.substr(api.find("//") + 2);
             if (const auto slash = host.find('/'); slash != std::string::npos) host.resize(slash);
-            const auto text = gp::serialize(d, b->ops(), b->support(), {host});
+            const auto text = gp::serialize(d, b->ops(), b->support(), {host}, b->option_values());
             auto       f    = gp::File::parse(text, d.id);
             for (const auto& p : f.problems()) expect(false) << p;
             for (const auto& p : f.validate()) expect(false) << p;
             expect(fatal(eq(f.rows().size(), b->ops().size()))) << std::string(d.id) << ": " << f.rows().size() << " rows read, " << b->ops().size() << " written";
             for (std::size_t i = 0; i < b->ops().size(); ++i)
                 expect(gp::same_row(f.rows()[i], b->ops()[i])) << std::format("{}: row {} ({})", d.id, i, to_string(b->ops()[i].op));
+            // the declarations of an option's values, word by word
+            expect(eq(f.option_values().size(), b->option_values().size())) << std::string(d.id);
+            for (std::size_t i = 0; i < b->option_values().size(); ++i) {
+                const auto& w = f.option_values()[i];
+                const auto& o = b->option_values()[i];
+                expect(w.op == o.op && w.option == o.option && w.reason == o.reason && std::ranges::equal(w.values, o.values))
+                    << std::format("{}: option_values {}", d.id, i);
+            }
             // the facts
             const auto& r = f.desc();
             expect(eq(r.id, d.id)) << d.id;

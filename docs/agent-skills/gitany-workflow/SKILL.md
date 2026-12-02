@@ -21,6 +21,7 @@ $ gitany workflow start release.yml --ref main -R github.com/acme/my-tool --dry-
 | When you need | Add | Default |
 |---|---|---|
 | the branch it runs on | `--ref <branch>` | required for a start |
+| the inputs the workflow declares | `key=value` after the id, one per argument | none sent |
 | fewer workflows, or a later page | `--limit N`, `--page N`, `--max-pages N` | every page, bounded |
 
 ## Heuristics

@@ -162,6 +162,7 @@ Result<std::string> assemble_body(const backend::OpSpec& row, const Vars& v, std
         flags.push_back(std::string(f.from));
     }
     for (const auto& a : row.body_arrays) {
+        if (value(a.from).empty()) continue; // not given: the member is left out (a create's labels); given, it must name something
         nlohmann::json parts = nlohmann::json::array();
         for (const auto part : std::views::split(value(a.from), a.split.front())) {
             std::string name(part.begin(), part.end());
@@ -171,6 +172,20 @@ Result<std::string> assemble_body(const backend::OpSpec& row, const Vars& v, std
         if (a.name.empty()) return parts.dump(); // the body is the bare array (gitee's pull-request labels)
         body[std::string(a.name)] = std::move(parts);
         flags.push_back(std::string(a.from));
+    }
+    for (const auto& o : row.body_pairs) {
+        nlohmann::json object = nlohmann::json::object();
+        for (const auto part : std::views::split(value(o.from), o.item_sep)) {
+            std::string pair(part.begin(), part.end());
+            const auto  eq = pair.find(o.kv_sep);
+            if (eq == std::string::npos || eq == 0 || eq + 1 == pair.size())
+                return std::unexpected(Error{ErrCode::Usage, std::format("{} was given '{}' for {}", verb, pair, o.from),
+                                             std::format("write each as key{}value, one per item", std::string(1, o.kv_sep))});
+            object[pair.substr(0, eq)] = pair.substr(eq + 1);
+        }
+        if (object.empty()) continue; // given nothing: the member is left out, the platform's defaults stand
+        body[std::string(o.name)] = std::move(object);
+        flags.push_back(std::string(o.from));
     }
     if (body.empty()) {
         std::string list;
@@ -210,7 +225,7 @@ Result<backend::Request> plan(const backend::Backend& b, backend::Op op, const V
     auto query = backend::render(row->query, v, 1);
     if (!query) return std::unexpected(query.error());
     if (!query->empty()) r.url += "?" + *query;
-    if (!row->body_fields.empty() || !row->body_arrays.empty()) {
+    if (!row->body_fields.empty() || !row->body_arrays.empty() || !row->body_pairs.empty()) {
         auto body = assemble_body(*row, v, backend::to_string(op));
         if (!body) return std::unexpected(body.error());
         r.body = std::move(*body);
@@ -249,13 +264,16 @@ bool row_reads(const backend::OpSpec& row, std::string_view var) {
                 grew = true;
             }
     }
-    if (row.when == var) return true;
+    const auto clause = row.when.starts_with('!') ? row.when.substr(1) : row.when; // "!method=squash" still reads method
+    if (clause.starts_with(var) && (clause.size() == var.size() || clause[var.size()] == '=')) return true;
     for (const auto& name : names) {
         if (mentions(row.path, name) || mentions(row.query, name) || mentions(row.body, name)) return true;
         for (const auto& f : row.body_fields)
             if (f.from == name) return true;
         for (const auto& a : row.body_arrays)
             if (a.from == name) return true;
+        for (const auto& p : row.body_pairs)
+            if (p.from == name) return true;
     }
     return false;
 }

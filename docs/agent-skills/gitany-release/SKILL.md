@@ -6,8 +6,10 @@ license: Apache-2.0
 
 # release — releases and their notes
 
-A release is the platform's object at a tag: a name, notes, a draft flag, the assets. It does
-not create the tag — make it with `tag create` first, or create the release as a draft.
+A release is the platform's object at a tag: a name, notes, a draft flag, the assets. Where the
+tag does not exist, the platform makes it — at `--target <commit|branch>`, else at its default
+branch's head (measured on GitCode: every tag of a mirror pointed at one commit). To point the
+tag yourself, `tag create` first.
 
 ## Start here
 
@@ -22,13 +24,15 @@ $ gitany release create v1.2.0 --name "1.2.0" --body "the 1.2.0 notes" -R github
 | a name other than the tag | `--name <text>` | the tag |
 | to publish later | `--draft true` | `false` |
 | a prerelease | `--prerelease true` | `false` |
+| a tag that does not exist yet, made at a commit | `--target <commit\|branch>` | the default branch's head |
 | an existing release to be an error | `--on-exists fail` | `skip`: the existing one is reported, never modified |
 
 ## Heuristics
 
 - Ensured, never overwritten: a create on an existing release reports it. To change notes use
   `release edit`, which needs at least one of `--name`, `--body`, `--body-file`, `--draft`,
-  `--prerelease`.
+  `--prerelease`, `--latest` (the release users get by default; GitHub's own member — elsewhere
+  the refusal names it).
 - A draft is unpublished: `release edit <tag> --draft false` is the last step of shipping.
 - `release delete` is destructive: `--yes` off a terminal, and it reads the release first.
 - `release get`'s `assets` field carries the upload targets the platform handed out;

@@ -38,13 +38,28 @@ constexpr BodyField repo_update_fields[]{{"name", "name", "string"}, {"descripti
 // repository create answered `--visibility private` with `"private":false`.
 constexpr BodyField repo_create_fields[]{{"name", "name", "string", "", true}, {"description", "description", "string"},
                                          {"private", "visibility", "bool", "private"}};
+// The create carries `target_commitish` only when the tag does not exist yet
+// (Releases › Create a release: "Unused if the Git tag already exists"); the
+// edit carries `make_latest` as GitHub spells it, the word true or false.
 constexpr BodyField release_create_fields[]{{"tag_name", "tag", "", "", true}, {"name", "title"}, {"body", "body"},
-                                            {"draft", "draft", "bool", "true"}, {"prerelease", "prerelease", "bool", "true"}};
+                                            {"draft", "draft", "bool", "true"}, {"prerelease", "prerelease", "bool", "true"},
+                                            {"target_commitish", "target", "string"}};
 constexpr BodyField release_edit_fields[]{{"name", "title"}, {"body", "body"}, {"draft", "draft", "bool", "true"},
-                                          {"prerelease", "prerelease", "bool", "true"}};
+                                          {"prerelease", "prerelease", "bool", "true"}, {"make_latest", "latest", "string"}};
 // An edit carries what was given and nothing else: a --body alone must not blank the title
 constexpr BodyField discussion_edit_fields[]{{"title", "title"}, {"body", "body"}};
 constexpr BodyArray labels_array[]{{"labels", "labels", ","}};
+// An issue starts with its labels in the same request (Issues › Create an issue
+// takes `labels`); a pull request's create endpoint takes none, so its labels
+// are a second request (`pr labels`).
+constexpr BodyField issue_create_fields[]{{"title", "title", "string", "", true}, {"body", "body", "string"}};
+// Pull requests › Merge a pull request: `merge_method` is one of merge, squash,
+// rebase; given nothing, the repository's own allowed method is used.
+constexpr BodyField merge_fields[]{{"merge_method", "method", "string"}};
+// Actions › Create a workflow dispatch event: `ref`, and `inputs` as the
+// workflow declares them (each a string).
+constexpr BodyField dispatch_fields[]{{"ref", "ref", "string", "", true}};
+constexpr BodyPair dispatch_inputs[]{{"inputs", "inputs", '\n', '='}};
 constexpr BodyField label_create_fields[]{{"name", "name", "string", "", true}, {"color", "color", "string"}, {"description", "description", "string"}};
 // The upload: the release's upload_url names where the bytes go — uploads.github.com,
 // a host of the platform's own — and the credential travels with them there
@@ -319,9 +334,12 @@ private:
             {.op = Op::pr_create, .method = "POST", .path = "repos/{owner}/{repo}/pulls",
              .body = R"({{"title":{title},"head":{head},"base":{base},"body":{body}}})",
              .fields = rows::discussion_fields, .post = Post::pr_state, .headers = rows::accept_json},
-            // Pull requests › Merge a pull request.
+            // Pull requests › Merge a pull request: with no --method the request
+            // carries no body and the repository's own allowed method is used.
             {.op = Op::pr_merge, .method = "PUT", .path = "repos/{owner}/{repo}/pulls/{number}/merge",
-             .body = R"({{"merge_method":"merge"}})", .headers = rows::accept_json},
+             .when = "!method", .headers = rows::accept_json},
+            {.op = Op::pr_merge, .method = "PUT", .path = "repos/{owner}/{repo}/pulls/{number}/merge",
+             .when = "method", .body_fields = rows::merge_fields, .headers = rows::accept_json},
             // Pull requests › Update a pull request, with state closed.
             {.op = Op::pr_close, .method = "PATCH", .path = "repos/{owner}/{repo}/pulls/{number}",
              .body = R"({{"state":"closed"}})", .fields = rows::discussion_fields, .post = Post::pr_state,
@@ -335,9 +353,9 @@ private:
             // Issues › Get an issue.
             {.op = Op::issue_get, .method = "GET", .path = "repos/{owner}/{repo}/issues/{number}",
              .fields = rows::discussion_fields, .post = Post::pr_state, .headers = rows::accept},
-            // Issues › Create an issue.
+            // Issues › Create an issue: the labels it starts with are the same request.
             {.op = Op::issue_create, .method = "POST", .path = "repos/{owner}/{repo}/issues",
-             .body = R"({{"title":{title},"body":{body}}})", .fields = rows::discussion_fields,
+             .body_fields = rows::issue_create_fields, .body_arrays = rows::labels_array, .fields = rows::discussion_fields,
              .post = Post::pr_state, .headers = rows::accept_json},
             // Issues › Update an issue, with state closed.
             {.op = Op::issue_close, .method = "PATCH", .path = "repos/{owner}/{repo}/issues/{number}",
@@ -379,6 +397,9 @@ private:
             // array of names, which a template of string values cannot state.
 {.op = Op::pr_labels, .method = "POST", .path = "repos/{owner}/{repo}/issues/{number}/labels",
                          .headers = rows::accept_json, .body_arrays = rows::labels_array},
+            // Issues › Add labels to an issue: a pull request's labels are the same request (it is an issue).
+            {.op = Op::issue_labels, .method = "POST", .path = "repos/{owner}/{repo}/issues/{number}/labels",
+             .headers = rows::accept_json, .body_arrays = rows::labels_array},
             // Issues › Update an issue, with the given title and body.
             {.op = Op::issue_edit, .method = "PATCH", .path = "repos/{owner}/{repo}/issues/{number}",
              .fields = rows::discussion_fields,
@@ -446,7 +467,7 @@ private:
              .query = "per_page={#limit}&page={#page}", .page = link_next, .items = "/workflows",
              .fields = rows::workflow_fields, .headers = rows::accept},
             {.op = Op::workflow_start, .method = "POST", .path = "repos/{owner}/{repo}/actions/workflows/{id}/dispatches",
-             .body = R"({{"ref":{ref}}})", .headers = rows::accept_json},
+             .body_fields = rows::dispatch_fields, .body_pairs = rows::dispatch_inputs, .headers = rows::accept_json},
         };
     }
 

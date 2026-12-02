@@ -226,8 +226,8 @@ alias 只展开为 gitany 的参数,不经过 shell。补全由命令树生成�
 | `page` | 分页风格:`none`、`link_next`、`next_header`、`page_param` |
 | `fields` | `FieldMap{to, from, conv}`:平台对象 → 归一化对象;`from` 是 JSON 指针 |
 | `body` | 体的模板:`{name}` 是 JSON 字符串,`{#name}` 是裸值,`{{ }}` 是字面的括号 |
-| `vars` · `when` | 派生的变量;行级的条件(`"owner"`、`"!owner"`),同一动词可有多行 |
-| `body_fields` · `body_arrays` · `state_map` | 只写给出了的字段;逗号拆成数组;写方向的状态词表 |
+| `vars` · `when` | 派生的变量;行级的条件(`"owner"`、`"!owner"`、`"method=squash"`、`"!method=squash"`),同一动词可有多行 |
+| `body_fields` · `body_arrays` · `body_pairs` · `state_map` | 只写给出了的字段;逗号拆成数组;`key=value` 的项拆成对象(手动启动的 inputs);写方向的状态词表 |
 | `stamp` · `needs_repo` | 把一个值盖进每个命中;动词是否跨仓库 |
 | `steps` | 多步动词(§4.4) |
 
@@ -257,6 +257,10 @@ alias 只展开为 gitany 的参数,不经过 shell。补全由命令树生成�
 | 未声明 | 既无行也无声明 | 拒绝,remedy 指向 `gitany platforms show <id>`;内置平台视为缺陷,单测断言 | 2 |
 
 拒绝发生在任何请求发出之前,`--dry-run` 也一样;消息说"是谁、为什么、下一步"。支持从不静默地落到另一个平台。
+- 选项的取值同样是数据(`ValuesDecl`):`pr merge --method` 的词是 gitany 的词表;一个平台只服务其中几个时,在分区里
+  声明它服务的词与理由,其余的词在发请求之前被拒,消息与"没有这个字段"同一种写法
+  (`carries no --method for pr.merge with 'rebase'`)。GitLab 没有 rebase 合并,Gitee、GitCode 的合并行只写一种方式
+  (未实测:合并是终态),都这样声明;没声明的平台服务选项词表里的每一个词。
 
 ### 4.4 多步动词
 
@@ -267,6 +271,7 @@ alias 只展开为 gitany 的参数,不经过 shell。补全由命令树生成�
 - 四个内置平台的资产上传都是 `steps`:GitHub 取 `upload_url` 后向 `uploads.github.com` 带凭据 PUT;GitLab 以
   multipart 上传到 `uploads` 后建 asset link;Gitee 是 `attach_files` 的 multipart;GitCode 取预签名的 URL 后不带凭据 PUT。
 - `delete` 一律先取后删,不存在的对象被报告。`tag` 与 `branch` 的 `create` 先把 `--ref` 解析成 commit id。
+- `pr merge --expect-head <sha>` 先读后写:头提交不是给定的那个就以 8 退出,只留下一次读,什么都不合并。
 - `asset verify` 是 core 的逻辑:计算摘要、比对;平台只声明是否报远端的哈希与哈希的位置。
 
 ### 4.5 平台文件

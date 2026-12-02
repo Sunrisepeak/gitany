@@ -59,6 +59,16 @@ For one run without installing — a test, CI — pass `--platform-file intra.to
 "run.list"    = "the actions route is unverified until probed with a credential"
 ```
 
+An option whose words a platform serves only in part is declared too; the other words are refused before any request, with the reason:
+
+```toml
+[[option_values]]
+op     = "pr.merge"
+option = "method"
+values = ["merge", "squash"]
+reason = "a merge request is merged or squashed into its target; a rebase onto it is another endpoint there"
+```
+
 Every verb of the catalog (`gitany schema` lists them) is served by a row or declared here as
 `supported`, `unsupported` or `planned`; never both a row and a declaration other than
 `supported`. An `unsupported` or `planned` verb needs its reason. A refused verb answers
@@ -97,8 +107,9 @@ headers = ["Accept: application/json", "Content-Type: application/json"]
 | `headers` | fixed headers, `Name: value` |
 | `vars` | `[{ name, tmpl, map }]`: a variable computed before the request |
 | `body_fields` | `[{ name, from, type, truth, required }]`: a create's or an edit's body, assembled from the flags (`type` is `string`, `bool` or `number`; a `bool` names its `truth`) |
+| `body_arrays`, `body_pairs` | `[{ name, from, split }]`: a member that is the option's value split into an array; `[{ name, from, item_sep, kv_sep }]`: a member that is an object of its `key=value` items (a dispatch's inputs) |
 | `steps`, `uploaded_url_pointer`, `stamp` | the upload's hops: a prepared target, then the bytes — copy them from a built-in |
-| `skip_when_present`, `nested_to`, `nested_from`, `nested_fields`, `when`, `post` | the refinements a platform's answer shape needs; `platforms show` of a built-in is the reference |
+| `skip_when_present`, `nested_to`, `nested_from`, `nested_fields`, `when`, `post` | the refinements a platform's answer shape needs; `when` is `"x"`, `"!x"`, `"x=v"` or `"!x=v"`; `platforms show` of a built-in is the reference |
 
 ## What validate keeps
 

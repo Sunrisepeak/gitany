@@ -64,6 +64,7 @@ inline constexpr std::string_view state_values[] = {"open", "closed", "all"};
 inline constexpr std::string_view on_exists_values[] = {"skip", "fail"};
 inline constexpr std::string_view visibility_values[] = {"public", "private"};
 inline constexpr std::string_view bool_values[] = {"true", "false"};
+inline constexpr std::string_view method_values[] = {"merge", "squash", "rebase"};
 
 inline constexpr Opt state_opt{"state", '\0', "open|closed|all", "what a list shows (default open)", state_values};
 inline constexpr Opt limit_opt{"limit", 'L', "N", "the most items a list shows (0 = every page, bounded by --max-pages)", {}};
@@ -85,6 +86,11 @@ inline constexpr Opt name_opt{"name", 'n', "text", "the new name", {}};
 inline constexpr Opt color_opt{"color", 'c', "RRGGBB", "the label's color", {}};
 inline constexpr Opt draft_opt{"draft", '\0', "true|false", "whether the release is a draft", bool_values};
 inline constexpr Opt prerelease_opt{"prerelease", 'p', "true|false", "whether the release is a prerelease", bool_values};
+inline constexpr Opt latest_opt{"latest", '\0', "true|false", "whether this is the release users get by default", bool_values};
+inline constexpr Opt target_opt{"target", '\0', "commit|branch", "what the new tag points at, when it does not exist yet (default: the default branch's head)", {}};
+inline constexpr Opt method_opt{"method", '\0', "merge|squash|rebase", "how the change lands (default: the repository's own way)", method_values};
+inline constexpr Opt expect_head_opt{"expect-head", '\0', "sha", "merge only while the head is this commit: a head that moved is refused (8), nothing is merged"};
+inline constexpr Opt labels_opt_any{"labels", 'l', "a,b", "the labels it starts with", {}};
 
 // The options a verb cannot run without: refused before any request, named.
 inline constexpr Opt title_req_opt{"title", 't', "text", "the title", {}, true};
@@ -102,6 +108,7 @@ inline constexpr Arg number_arg{"number", "the pull request's or issue's number"
 inline constexpr Arg sha_arg{"sha", "the commit id"};
 inline constexpr Arg file_arg{"file", "an asset's name"};
 inline constexpr Arg files_arg{"file", "the files to upload", false, true};
+inline constexpr Arg input_arg{"input", "key=value, an input the workflow declares", false, true};
 inline constexpr Arg target_arg{"target", "owner/repo, host/owner/repo or a URL"};
 
 inline constexpr std::span<const Opt> none_opt{};
@@ -123,16 +130,17 @@ inline constexpr std::array sha_arg_only{sha_arg};
 inline constexpr std::array file_arg_only{file_arg};
 inline constexpr std::array files_arg_only{files_arg};
 inline constexpr std::array target_arg_only{target_arg};
-inline constexpr std::array release_create_opts{on_exists_opt, name_opt, body_opt, body_file_opt, draft_opt, prerelease_opt};
-inline constexpr std::array release_edit_opts{name_opt, body_opt, body_file_opt, draft_opt, prerelease_opt};
+inline constexpr std::array release_create_opts{on_exists_opt, name_opt, body_opt, body_file_opt, draft_opt, prerelease_opt, target_opt};
+inline constexpr std::array release_edit_opts{name_opt, body_opt, body_file_opt, draft_opt, prerelease_opt, latest_opt};
 inline constexpr std::array tag_opt_only{tag_req_opt};
 inline constexpr std::array asset_verify_opts{tag_req_opt, manifest_req_opt};
 inline constexpr std::array asset_download_opts{tag_req_opt, out_opt};
-inline constexpr std::array pr_create_opts{title_req_opt, body_opt, body_file_opt, head_req_opt, base_req_opt};
-inline constexpr std::array issue_create_opts{title_req_opt, body_opt, body_file_opt};
+inline constexpr std::array pr_create_opts{title_req_opt, body_opt, body_file_opt, head_req_opt, base_req_opt, labels_opt_any};
+inline constexpr std::array issue_create_opts{title_req_opt, body_opt, body_file_opt, labels_opt_any};
 inline constexpr std::array edit_opts{title_opt, body_opt, body_file_opt};
 inline constexpr std::array comment_opts{body_opt, body_file_opt};
 inline constexpr std::array labels_opt_only{labels_opt};
+inline constexpr std::array pr_merge_opts{method_opt, expect_head_opt};
 inline constexpr std::array label_create_opts{color_opt, description_opt};
 inline constexpr std::array max_pages_opt_only{max_pages_opt};
 
@@ -196,7 +204,7 @@ inline constexpr std::array pr_verbs{
     Verb{"comment", backend::Op::pr_comment, "comment (--body or --body-file)", "action", Flow::op, false, true, true, number_arg_only, comment_opts},
     Verb{"comments", backend::Op::pr_comments, "the comments", "comment[]", Flow::op, false, false, true, number_arg_only, list_opts},
     Verb{"labels", backend::Op::pr_labels, "add the labels (--labels a,b)", "action", Flow::op, false, true, true, number_arg_only, labels_opt_only},
-    Verb{"merge", backend::Op::pr_merge, "merge the pull request", "action", Flow::op, true, true, true, number_arg_only, none_opt},
+    Verb{"merge", backend::Op::pr_merge, "merge the pull request (--method picks the way; --expect-head refuses a head that moved)", "action", Flow::op, true, true, true, number_arg_only, pr_merge_opts},
     Verb{"close", backend::Op::pr_close, "close the pull request", "action", Flow::op, true, true, true, number_arg_only, none_opt},
     Verb{"reopen", backend::Op::pr_reopen, "reopen the pull request", "action", Flow::op, false, true, true, number_arg_only, none_opt},
 };
@@ -208,6 +216,7 @@ inline constexpr std::array issue_verbs{
     Verb{"edit", backend::Op::issue_edit, "change the title or the text", "action", Flow::op, false, true, true, number_arg_only, edit_opts},
     Verb{"comment", backend::Op::issue_comment, "comment (--body or --body-file)", "action", Flow::op, false, true, true, number_arg_only, comment_opts},
     Verb{"comments", backend::Op::issue_comments, "the comments", "comment[]", Flow::op, false, false, true, number_arg_only, list_opts},
+    Verb{"labels", backend::Op::issue_labels, "add the labels (--labels a,b)", "action", Flow::op, false, true, true, number_arg_only, labels_opt_only},
     Verb{"close", backend::Op::issue_close, "close the issue", "action", Flow::op, true, true, true, number_arg_only, none_opt},
     Verb{"reopen", backend::Op::issue_reopen, "reopen the issue", "action", Flow::op, false, true, true, number_arg_only, none_opt},
 };
@@ -241,6 +250,7 @@ inline constexpr std::array search_verbs{
 inline constexpr Arg id_arg{"id", "the execution's id, as the platform names it"};
 inline constexpr Opt ref_branch_req_opt{"ref", '\0', "branch", "the branch the workflow runs on", {}, true};
 inline constexpr std::array id_arg_only{id_arg};
+inline constexpr std::array id_input_args{id_arg, input_arg};
 inline constexpr std::array workflow_start_opts{ref_branch_req_opt};
 inline constexpr std::array run_verbs{
     Verb{"list", backend::Op::run_list, "the runs, newest first", "run[]", Flow::op, false, false, true, none_arg, list_opts},
@@ -252,7 +262,7 @@ inline constexpr std::array run_verbs{
 };
 inline constexpr std::array workflow_verbs{
     Verb{"list", backend::Op::workflow_list, "the workflows", "workflow[]", Flow::op, false, false, true, none_arg, list_opts},
-    Verb{"start", backend::Op::workflow_start, "dispatch a workflow (github: workflow_dispatch)", "action", Flow::op, true, true, true, id_arg_only, workflow_start_opts},
+    Verb{"start", backend::Op::workflow_start, "dispatch a workflow (github: workflow_dispatch; key=value arguments are its inputs)", "action", Flow::op, true, true, true, id_input_args, workflow_start_opts},
 };
 
 } // namespace rows
@@ -286,6 +296,7 @@ inline constexpr std::pair<backend::Op, std::string_view> flow_vars[] = {
     {backend::Op::asset_upload, "file"},                                          // the file's name
     {backend::Op::asset_upload, "origin"},                                        // the instance's origin: the API base's scheme, host and port
     {backend::Op::repo_create, "name"},                                           // -R's repository name, as the body's member
+    {backend::Op::workflow_start, "inputs"},                                      // the key=value arguments after the id, one per line
 };
 
 // The verb that runs an op: the verb whose `op` it is, else the flow verb that

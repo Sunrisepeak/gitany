@@ -57,6 +57,16 @@ gitany release list -R intra.example.com/owner/repo
 "run.list"    = "the actions route is unverified until probed with a credential"
 ```
 
+一个选项的词,平台只服务其中几个时也在这里声明;其余的词在任何请求发出之前被拒,带上原因:
+
+```toml
+[[option_values]]
+op     = "pr.merge"
+option = "method"
+values = ["merge", "squash"]
+reason = "a merge request is merged or squashed into its target; a rebase onto it is another endpoint there"
+```
+
 目录里的每个动词(`gitany schema` 列出)要么有一行,要么在这里声明为 `supported`、`unsupported` 或
 `planned`;一行加一个非 `supported` 的声明是不允许的。`unsupported` 或 `planned` 必须写原因。被拒的动词回答
 `kind: "unsupported"`、退出码 2,带上那条原因 —— 绝不悄悄落到另一个平台上。
@@ -94,8 +104,9 @@ headers = ["Accept: application/json", "Content-Type: application/json"]
 | `headers` | 固定的头,`Name: value` |
 | `vars` | `[{ name, tmpl, map }]`:请求前算出的变量 |
 | `body_fields` | `[{ name, from, type, truth, required }]`:创建或编辑的请求体,由选项拼成(`type` 是 `string`、`bool` 或 `number`;`bool` 要写 `truth`) |
+| `body_arrays`、`body_pairs` | `[{ name, from, split }]`:成员是选项的值拆成的数组;`[{ name, from, item_sep, kv_sep }]`:成员是它的 `key=value` 项拼成的对象(手动启动的 inputs) |
 | `steps`、`uploaded_url_pointer`、`stamp` | 上传的两跳:先拿到目标,再送字节 —— 从内置平台抄 |
-| `skip_when_present`、`nested_to`、`nested_from`、`nested_fields`、`when`、`post` | 平台答案形状需要的细化;内置平台的 `platforms show` 是参考 |
+| `skip_when_present`、`nested_to`、`nested_from`、`nested_fields`、`when`、`post` | 平台答案形状需要的细化;`when` 写 `"x"`、`"!x"`、`"x=v"` 或 `"!x=v"`;内置平台的 `platforms show` 是参考 |
 
 ## validate 守住的
 
