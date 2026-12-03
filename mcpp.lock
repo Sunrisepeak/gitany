@@ -56,7 +56,7 @@ namespace = "mcpp"
 version = "0.27.0"
 source  = "index+mcpp@0.27.0"
 hash    = "fnv1a:9cc7263cc348acca"
-targets = ["aarch64-macos", "x86_64-linux-gnu", "x86_64-linux-musl", "x86_64-openkal", "x86_64-windows-msvc"]
+targets = ["aarch64-macos", "x86_64-linux-musl", "x86_64-openkal", "x86_64-windows-msvc"]
 
 [package."mcpp.plugins+b9ed3017f06f7"]
 namespace = "mcpp"
@@ -146,7 +146,7 @@ namespace = "mcpplibs"
 version = "0.4.5"
 source  = "index+mcpplibs@0.4.5"
 hash    = "fnv1a:c06e45a4f73f16a8"
-targets = ["aarch64-macos", "x86_64-linux-gnu", "x86_64-linux-musl", "x86_64-windows-msvc"]
+targets = ["aarch64-macos", "x86_64-linux-musl", "x86_64-windows-msvc"]
 programs = ["build:gitany@2026.12.3.3"]
 
 [package."mcpplibs.os+b7243043cca9b"]
