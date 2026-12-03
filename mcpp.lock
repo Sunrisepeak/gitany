@@ -134,14 +134,6 @@ source  = "index+mcpplibs@0.4.8"
 hash    = "fnv1a:c06e42a4f73f118f"
 targets = ["aarch64-macos", "x86_64-linux-gnu", "x86_64-linux-musl", "x86_64-openkal", "x86_64-windows-msvc"]
 
-[package."mcpplibs.os+b25233a6d8c56"]
-namespace = "mcpplibs"
-version = "0.4.5"
-source  = "index+mcpplibs@0.4.5"
-hash    = "fnv1a:c06e45a4f73f16a8"
-targets = ["aarch64-macos", "x86_64-windows-msvc"]
-programs = ["build:gitany@2026.12.3.3"]
-
 [package."mcpplibs.os+b9ed3017f06f7"]
 namespace = "mcpplibs"
 version = "0.4.5"
