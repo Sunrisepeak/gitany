@@ -105,6 +105,7 @@ inline constexpr Field asset_fields[] = {
     {"id", "string|null", Class::base, "the platform's asset id"},
     {"name", "string", Class::base, "the file name"},
     {"size", "number|null", Class::base, "bytes"},
+    {"digest", "string|null", Class::base, "the platform's sha256, without the sha256: prefix; null when it states none"},
     {"url", "string|null", Class::base, "the download url"},
 };
 inline constexpr std::string_view asset_columns[] = {"name", "size", "url"};
@@ -135,6 +136,7 @@ inline constexpr Field pr_fields[] = {
     {"number", "string|null", Class::base, "what the web UI puts in the path"},
     {"title", "string|null", Class::base, ""},
     {"state", "string|null", Class::base, "open | closed | merged | other"},
+    {"user", "string|null", Class::base, "who opened it"},
     {"head", "string|null", Class::base, "the source branch"},
     {"base", "string|null", Class::base, "the target branch"},
     {"head_sha", "string|null", Class::base, "the commit of the head"},
