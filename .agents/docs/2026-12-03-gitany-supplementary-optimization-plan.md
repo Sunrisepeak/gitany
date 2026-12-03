@@ -191,10 +191,10 @@ fine-grained 令牌(2027-03-02 过期),对四个仓库都是协作者,但权限�
 | cmdline 0.0.7 的 CN 镜像(release 与资产) | gitany(`xlings-res`,GitCode) | — |
 | gitany 的 issue #3、#6、#7、#9 与 PR #4、#5、#8、#10 建;#4、#5、#8 的 squash 合并 | gh | 同上 |
 | PR #10 的提交推到分支 | `git push`(SSH) | 标签与提交随 git 推送,不经令牌 |
-| CI 失败 job 的日志(gcc 腿、musl 腿、Windows 腿,共三次) | gh(`gh run view --job --log`) | `actions/jobs/{id}/logs` 答 302 到签名 URL,gitany 不带凭据跟随(G19);`annotations` 能读,但没有错误的正文 |
+| CI 失败 job 的日志(gcc 腿、musl 腿、Windows 腿、openkal 腿) | 早先 gh(`gh run view --job --log`);815a5b1 起手动两跳:`gitany auth token` 取令牌,curl 对 `actions/jobs/{id}/logs` 只把凭据发到 api.github.com,跟随 302 时不带 | 与 G19 同:`actions/jobs/{id}/logs` 答 302 到签名 URL,gitany 不带凭据跟随;`annotations` 能读,但没有错误的正文 |
 | Gitee 的 header 形式探测;GitLab 的形状探测 | curl(Gitee 探测时 gitany 还拒付;GitLab 是匿名读) | G14:没有账号就不发请求 |
 | 验证 G12 | gitany(`speak-agent` 的真实只读令牌:`issue create` → 403,没有创建任何东西) | — |
-| `speak-agent-all` 可写的验证 | gitany(对已合并的 PR #8 发 `pr merge`:只读令牌 403,可写令牌通过;PR 的状态没有变) | — |
+| `speak-agent-all` 可写的验证 | gitany(对已合并的 PR #8 发 `pr merge`:只读令牌 403,可写令牌通过;PR 的状态没有变);PR #10 的标题与正文经 gitany `pr edit`(发布说明,写后读回) | — |
 
 xim-pkgindex 上要绕过 review 规则的合并,speak-agent 不是管理员:`speak-agent-all` 能不能合,到那一步实测;合不了就退回 gh
 (Sunrisepeak 的凭据),记在这里。
@@ -202,7 +202,7 @@ xim-pkgindex 上要绕过 review 规则的合并,speak-agent 不是管理员:`sp
 ## 12. 质量与验证(本次)
 
 **测试。** `mcpp test` 406 个用例(19 个程序)全过;新增的 e2e 覆盖:三个假平台上的 jobs、过滤、`retry --failed`、
-`commit checks`(`tests/e2e/replay.cpp`)、help 的分组与裸命令的回答、真终端里的令牌影子(`tests/e2e/cli.cpp` +
+`commit checks`(`tests/e2e/replay.cpp`)、help 的分组与裸命令的回答、真终端里的令牌影子(`tests/e2e/cli.cpp`;ok 镜像由它自己的 loader 启动,没有 pty 的机器断言 `--token-stdin` 的同一结果而不是跳过 +
 `tests/e2e/data/pty_run.py`)、skill 指针的守卫(`tests/unit/skills.cpp`、`tests/e2e/skills.cpp`);单测覆盖
 `{?k=v}`、`epoch_ms`、`result_word`、Gitee 的 header、403 的 permissions、`spoken_permissions`。
 

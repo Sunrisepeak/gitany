@@ -4,6 +4,8 @@
 import std;
 import mcpplibs.mtest;
 import mcpplibs.mtest.e2e;
+import mcpplibs.os.env;
+import mcpplibs.os.fs;
 import nlohmann.json;
 
 using namespace mcpplibs::mtest;
@@ -883,17 +885,45 @@ E2E cli{"cli", [] {
         std::string python;
         for (std::string_view name : {"python3", "python"})
             if (auto r = e2e::run({.argv = {std::string(name), "--version"}, .timeout = std::chrono::seconds{15}}); e2e::succeeded(r)) python = name;
-        if (python.empty()) skip("python3 (or python) is not on PATH: the pseudo-terminal driver is python");
         const auto dir    = e2e::tree({{"placeholder", ""}});
         const auto env    = config_env(dir);
         const auto script = std::filesystem::absolute(__FILE__).parent_path() / "data" / "pty_run.py";
         const std::string token = std::string(36, 'T') + "7KxQ";
         const auto has          = [](std::string_view text, std::string_view needle) { return text.find(needle) != std::string_view::npos; };
-        // The child inherits this run's environment; PATH and MCPP_BIN_GITANY are named again for a
-        // launcher — an ok image is started by its loader, which PATH must name.
+        // An ok image is started by its loader, the way mtest.e2e's run does it for every
+        // case: this driver execs what it is given, and the image itself is no kernel
+        // program (it took SIGSEGV when the loader was left out).
+        std::vector<std::string> command{e2e::program("gitany")};
+        if (command.front().ends_with(".oke")) {
+            auto loader = mcpplibs::os::env::loader();
+            if (!loader) loader = mcpplibs::os::env::find_executable("okrun");
+            if (!loader) skip("an ok image and no loader to start it (os::env::loader, else okrun on PATH)");
+            command.insert(command.begin(), mcpplibs::os::fs::utf8(*loader));
+        }
+        // The child inherits this run's environment; PATH is named again because the
+        // loader resolves what it loads through it.
         auto child_env = env;
         if (const char* path = std::getenv("PATH")) child_env.push_back({"PATH", std::string(path)});
-        if (const char* bin = std::getenv("MCPP_BIN_GITANY")) child_env.push_back({"MCPP_BIN_GITANY", std::string(bin)});
+        // No terminal to drive (no python, or no pty module: Windows): the token comes through
+        // --token-stdin there (the prompt's own fallback), and the account and its hint are the
+        // same. Asserted, not skipped — a skipped case is a case nobody ran.
+        const auto fallback = [&] {
+            auto piped = run({"auth", "add", "work", "--platform", "github", "--token-stdin"}, env, token + "\n");
+            expect(fatal(e2e::succeeded(piped))) << show(piped);
+            expect(eq(piped.out.find(token), std::string::npos)) << "the token reaches neither stream";
+            expect(eq(piped.err.find(token), std::string::npos)) << "the token reaches neither stream";
+            expect(mentions(run({"auth", "list"}, env), "***7KxQ")) << "the stored account carries the hint";
+        };
+        if (python.empty()) {
+            fallback();
+            return;
+        }
+        // The command line this scenario starts: the program as resolved above, then its arguments.
+        const auto with_args = [&](std::initializer_list<std::string> args) {
+            auto argv = command;
+            for (const auto& a : args) argv.push_back(a);
+            return argv;
+        };
         // What the terminal showed, from a spec of steps (data/pty_run.py)
         struct Driven {
             nlohmann::json answer;
@@ -909,19 +939,26 @@ E2E cli{"cli", [] {
         const auto checked = [&](const Driven& d, std::string_view what) {
             expect(fatal(e2e::succeeded(d.raw))) << what << show(d.raw);
             expect(fatal(!d.answer.is_discarded() && d.answer.is_object())) << what << ": the driver answered no document" << show(d.raw);
-            if (d.answer.contains("skipped")) skip(d.answer["skipped"].get<std::string>());
             // The message is built even when the check passes: nothing may index a key the driver
             // did not write (nlohmann's const operator[] asserts on a missing key).
             const auto failure = d.answer.contains("error") ? d.answer["error"].dump() : std::string("<none>");
             expect(fatal(!d.answer.contains("error"))) << what << ": the driver failed: " << failure << show(d.raw);
             expect(fatal(d.answer.contains("transcript") && d.answer.contains("status"))) << what << show(d.raw) << d.answer.dump();
         };
-        const auto program = e2e::program("gitany");
+        // A driver with no terminal to give (no pty module) says so; the fallback answers instead.
+        const auto drove = [&](const Driven& d) {
+            if (d.answer.is_object() && d.answer.contains("skipped")) {
+                fallback();
+                return false;
+            }
+            return true;
+        };
         // A paste lands on the screen as its shadow; Enter stores the account
         const auto first = shown({
-            {"argv", {program, "auth", "add", "work", "--platform", "github"}},
+            {"argv", with_args({"auth", "add", "work", "--platform", "github"})},
             {"cwd", dir.string()},
             {"steps", {{{"expect", "paste, then Enter"}}, {{"send", token}}, {{"expect", R"(\*\*\*7KxQ)"}}, {{"send", "\r"}}, {{"eof", true}}}}});
+        if (!drove(first)) return;
         checked(first, "the first scenario");
         const std::string screen = first.answer["transcript"];
         expect(has(screen, "***7KxQ")) << screen << " — the last four, as `auth list` shows them";
@@ -931,7 +968,7 @@ E2E cli{"cli", [] {
         expect(mentions(run({"auth", "list"}, env), "***7KxQ")) << "the stored account carries the same hint";
         // Backspace under twelve characters takes the hint back; Ctrl-C leaves, and the mode is restored
         const auto second = shown({
-            {"argv", {program, "auth", "add", "again", "--platform", "github"}},
+            {"argv", with_args({"auth", "add", "again", "--platform", "github"})},
             {"cwd", dir.string()},
             {"steps", {{{"expect", "paste, then Enter"}},
                        {{"send", std::string(11, 'A') + "7KxQ"}},
@@ -943,6 +980,7 @@ E2E cli{"cli", [] {
                        {{"send", "\x03"}},
                        {{"expect", "interrupted"}},
                        {{"eof", true}}}}});
+        if (!drove(second)) return;
         checked(second, "the second scenario");
         expect(fatal(second.answer.contains("marks") && second.answer["marks"].contains("hinted") && second.answer["marks"].contains("shortened")))
             << second.answer.dump() << show(second.raw);
