@@ -36,7 +36,7 @@ becomes a class.
 | 5 | remote | the platform errored, or the connection failed |
 | 6 | verify | an asset's digest did not match |
 | 7 | not found | |
-| 8 | conflict | the exists-refusal of an ensured create |
+| 8 | conflict | the exists-refusal of an ensured create; an asset with the same name and different bytes (add `--replace`); a pull request that is a draft, moved its head, or cannot merge |
 
 ## The security boundary
 
@@ -52,6 +52,9 @@ becomes a class.
 - `GITANY_TLS_VERIFY=0` and `--allow-query-auth` are loud degradations, announced in
   `meta.degradations`; both are refused in CI.
 - A write that fails in transport is reported `uncertain` and never retried.
+- The proxy comes from `HTTPS_PROXY`, then `ALL_PROXY`, then `[http] proxy` (and `NO_PROXY` the same
+  order); it is never an argv flag. A malformed proxy URL is refused before the first request, never
+  replaced by a direct connection. Proxy userinfo never enters a message.
 
 ## Agent semantics
 

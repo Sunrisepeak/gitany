@@ -5,7 +5,7 @@
 A platform file states an HTTPS API in gitany's terms: where its API is, which hosts its token may
 reach, the header a token travels in, and one row per operation the verbs use. The four built-in
 platforms are written in the same grammar — `gitany platforms show gitee` prints one as a file —
-so a platform of your own is a built-in, edited. The commands: [the platforms skill](agent-skills/gitany-platforms/SKILL.md).
+so a platform of your own is a built-in, edited. The commands: [the platforms skill](gitany-skills/gitany-platforms/SKILL.md).
 
 ## The workflow
 

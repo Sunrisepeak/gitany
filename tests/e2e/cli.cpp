@@ -45,7 +45,9 @@ std::vector<env_entry> clean_env() {
                                {"GITANY_TOKEN", std::nullopt}, {"GITANY_PLATFORM", std::nullopt}, {"GITANY_HOST", std::nullopt},
                                {"GITANY_OUTPUT_FORMAT", std::nullopt}, {"GITANY_TLS_VERIFY", std::nullopt}, {"GITANY_PARALLEL", std::nullopt},
                                {"GITANY_CONFIG", std::nullopt}, {"GITANY_HOME", std::nullopt}, {"GITANY_NO_HISTORY", std::nullopt},
-                               {"CI", std::nullopt}, {"NO_COLOR", std::nullopt}};
+                               {"CI", std::nullopt}, {"NO_COLOR", std::nullopt},
+                               {"HTTPS_PROXY", std::nullopt}, {"https_proxy", std::nullopt}, {"ALL_PROXY", std::nullopt},
+                               {"all_proxy", std::nullopt}, {"NO_PROXY", std::nullopt}, {"no_proxy", std::nullopt}};
     for (const std::string_view platform : {"GITHUB", "GITLAB", "GITEE", "GITCODE"}) {
         env.push_back({"GITANY_TOKEN_" + std::string(platform), std::nullopt});
         env.push_back({"GITANY_HOST_" + std::string(platform), std::nullopt});
@@ -175,29 +177,32 @@ E2E cli{"cli", [] {
         expect(eq(document(run({"version", "--json"}))["data"]["version"], declared)) << "version --json";
     };
 
-    "help exits 0, names every command, and lists them in four groups by name"_test = [] {
+    "help exits 0, names every command, and lists two sections by name"_test = [] {
         auto r = run({"--help"});
         expect(fatal(e2e::succeeded(r))) << show(r);
-        for (std::string_view word : {"USAGE", "auth", "repo", "release", "asset", "alias", "api", "schema", "--output-format", "--jq", "-R"})
+        for (std::string_view word : {"USAGE", "auth", "repo", "release", "asset", "self", "api", "schema", "--output-format", "--jq", "-R"})
             expect(mentions(r, word)) << word;
-        // the four groups in the order a first reader walks through, then the lines to copy and where to read on
+        // two sections, no second level; then the lines to copy and where to read on
         std::size_t at = 0;
-        for (std::string_view heading : {"START HERE:", "COMMON COMMANDS:", "PLATFORMS AND AGENTS:", "OTHER COMMANDS:", "EXAMPLES:", "LEARN MORE:"}) {
+        for (std::string_view heading : {"SUBCOMMANDS:", "SELF MANAGEMENT:", "EXAMPLES:", "LEARN MORE:"}) {
             const auto found = r.out.find(heading, at);
             expect(fatal(found != std::string::npos)) << std::format("{} after the one before it", heading) << show(r);
             at = found + 1;
         }
         const auto commands = r.out.substr(r.out.find("SUBCOMMANDS:"));
-        expect(commands.find("auth") < commands.find("config") && commands.find("config") < commands.find("asset")) << "the first step comes first";
-        expect(commands.find("asset") < commands.find("branch") && commands.find("branch") < commands.find("commit")) << "by name inside a group";
+        expect(commands.find("\n    api ") < commands.find("\n    asset ") && commands.find("\n    asset ") < commands.find("\n    auth "))
+            << "by name inside the section" << show(r);
+        expect(commands.find("workflow") < commands.find("SELF MANAGEMENT:")) << "the self section comes after the commands";
+        for (std::string_view hidden : {"alias", "completion", "history", "version"})
+            expect(commands.find(std::format("    {} ", hidden)) == std::string::npos) << hidden << " is a hidden root alias" << show(r);
     };
 
-    "no subcommand is a usage error that lists the groups"_test = [] {
+    "no subcommand is a usage error that lists the two sections"_test = [] {
         auto r = run({});
         expect(e2e::exited(r, 2));
         expect(mentions(r, "a subcommand is required"));
-        expect(mentions(r, "START HERE:") && mentions(r, "PLATFORMS AND AGENTS:"));
-        expect(r.err.find("auth, config") < r.err.find("asset, branch")) << show(r) << "the groups in the help's order";
+        expect(mentions(r, "SUBCOMMANDS:") && mentions(r, "SELF MANAGEMENT:"));
+        expect(r.err.find("api, asset, auth") < r.err.find("self")) << show(r) << "the sections in the help's order";
     };
 
     "a bare command names its own verbs; a word that is not one of them is named"_test = [] {

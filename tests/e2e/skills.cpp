@@ -199,7 +199,7 @@ UTest skills_suite{"agent skills", [] {
                 // a tool command's work is not a request to plan: --dry-run is refused by
                 // name there, and its example runs as the sheet wrote it
                 const std::string_view command = args.empty() ? std::string_view{} : args.front() == "gitany" ? std::string_view(args.at(1)) : std::string_view(args.front());
-                constexpr std::array<std::string_view, 7> tools{"auth", "config", "platforms", "schema", "history", "alias", "version"};
+                constexpr std::array<std::string_view, 9> tools{"auth", "config", "platforms", "schema", "history", "alias", "version", "self", "completion"};
                 const bool tool = std::ranges::find(tools, command) != tools.end();
                 if (!tool && std::ranges::find(args, std::string_view{"--dry-run"}) == args.end()) args.push_back("--dry-run");
                 const auto r = run(args, home_env(home), home);

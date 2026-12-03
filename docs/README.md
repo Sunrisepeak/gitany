@@ -11,7 +11,7 @@ first token; this page says where each kind of answer is.
 | What a command answers: the `gitany.v1` envelope, exit codes, the security boundary, what an agent can rely on | [the output contract](contract.md) |
 | What a command takes | the program itself: `gitany --help`, `gitany <command> --help` |
 | The shape of one answer | `gitany schema`, `gitany schema release.list` |
-| How a command is used, and the decisions to make | the built-in skills: `gitany --agent-skill-doc`, `gitany <command> --agent-skill-doc`; the files: [agent skills](agent-skills/README.md) |
+| How a command is used, and the decisions to make | the built-in skills: `gitany --agent-skill-doc`, `gitany <command> --agent-skill-doc`; the files: [agent skills](gitany-skills/README.md) |
 | Which platform serves what, and why a verb is refused there | `gitany platforms`, `gitany platforms show <id>` |
 | A platform of your own | [platform files](platforms.md), the grammar of a file; the README's [adding a platform](../README.md#adding-a-platform) |
 | Why gitany is the way it is | the [architecture design](../.agents/docs/architecture.md) (Chinese) |

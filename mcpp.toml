@@ -2,7 +2,7 @@
 name        = "gitany"
 # The date of the release and its number that day, the way mcpp numbers its
 # releases (2026.12.2.1; a component is never zero-padded).
-version     = "2026.12.3.3"
+version     = "2026.12.3.4"
 description = "A static, multi-platform release/asset CLI (GitHub, GitLab, Gitee, GitCode, and your own) in modular C++23"
 license     = "Apache-2.0"
 
@@ -10,7 +10,7 @@ license     = "Apache-2.0"
 mcpplibs.mwrap.xxhash = "0.8.3.1"
 marzer.tomlplusplus = "3.4.0"
 nlohmann.json = "3.12.0"
-cmdline   = "0.0.7"
+cmdline   = { path = "../mcpplibs/cmdline-0.1.0", features = ["agent-skills"] }
 tinyhttps = "0.3.6"
 # the digest gitany verifies assets with (src/sha256.cppm wraps it); the wrap was
 # opened from this work: Mbed TLS's hashes as modules over compat.mbedtls
@@ -32,10 +32,3 @@ mcpplibs.mtest = "0.11.3"
 # Tests follow the mtest layout: tests/unit/ a unit of the program on its own,
 # tests/e2e/ the program as its users run it; a file is a subject, an object a
 # case, no file defines main.
-
-# The build program (build.mcpp, mcpp's build-plugin surface) compiles the
-# agent skills (docs/agent-skills/) into the binary with tools-embed of
-# the official plugin package (design §10.2). A build dependency: the build
-# program imports it, the binary does not.
-[build-dependencies.mcpp]
-plugins = { version = "0.27.0", features = ["tools-embed"] }

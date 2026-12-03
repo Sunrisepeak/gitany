@@ -6,6 +6,13 @@ license: Apache-2.0
 
 # asset — the files of a release
 
+An upload is ensured: the release's assets are listed first. The same name and digest is
+`unchanged` (zero writes); a different digest is a conflict (8) unless `--replace` is given.
+`--replace` backs the old bytes up to `~/.gitany`'s temp, re-lists, deletes, uploads and verifies;
+a failed upload restores the backup, and `--no-backup` is the explicit way to give that up. The
+delete/upload window is real; it is not atomic. A draft release is listed and downloaded by id,
+so a draft's assets are reachable with the credential and never anonymous.
+
 Every platform's upload is two hops — a prepared target, then the bytes — and gitany folds them
 into one verb. `--dry-run` shows the exact steps it will take; `--tag` names the release.
 
@@ -36,6 +43,7 @@ $ gitany asset list --tag v1.2.0 -R github.com/acme/my-tool
 | To | In order | See |
 |---|---|---|
 | ship a release | `tag create` → `release create` → `asset upload` → `asset verify` → `release edit --draft false` | `gitany release --agent-skill-doc`, `gitany tag --agent-skill-doc` |
+| replace a rolling pointer | `asset upload latest.json --replace --yes`; the old bytes are backed up, deleted, and restored if the new upload fails | `gitany asset --help` |
 | mirror everywhere | the plan carries each asset's digest; `mirror` uploads and verifies per target | `gitany mirror --agent-skill-doc` |
 | fetch what shipped | `asset list` → `asset download` | — |
 

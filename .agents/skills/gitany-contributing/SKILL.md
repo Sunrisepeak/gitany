@@ -22,7 +22,7 @@ workflow, and never overrides it.
      the test programs but not the binary, and the e2e cases run the binary —
      build first.)
    - A documentation change: the examples and the links. The console examples
-     a skill under `docs/agent-skills/` shows are run by `tests/e2e/skills.cpp`,
+     a skill under `docs/gitany-skills/` shows are run by `tests/e2e/skills.cpp`,
      and every link a skill makes must resolve from the skill's own directory.
    - A change that keeps behaviour (a rename, a move, a signature): the build
      is the verification.
@@ -44,7 +44,7 @@ workflow, and never overrides it.
 | `src/schema.cppm` | the catalog: every noun, verb, option and answer shape (`gitany schema`) |
 | `src/backends/` | `model.cppm` (`gitany.backend`: the concept, the capability table) and one partition per built-in platform |
 | `src/platform.cppm` | a platform described by a TOML file |
-| `docs/agent-skills/` | the skills `gitany <command> --agent-skill-doc` prints (`<gitany-command>/SKILL.md`); `build.mcpp` embeds them |
+| `docs/gitany-skills/` | the skills `gitany <command> --agent-skill-doc` prints (`<gitany-command>/SKILL.md`); `build.mcpp` embeds them |
 | `src/core.cppm`, `net.cppm`, `output.cppm`, `sanitize.cppm` | rows run, requests sent, answers rendered and scrubbed |
 | `src/auth.cppm`, `vault.cppm`, `config.cppm` | accounts, their tokens, the file they live in |
 | `tests/unit/`, `tests/e2e/` | mtest cases beside the subject; the binary as its users run it |
@@ -55,11 +55,11 @@ workflow, and never overrides it.
 
 | To add or change | Is |
 |---|---|
-| a verb | a row in `src/schema.cppm`, one row per platform in `src/backends/<platform>.cppm` (or a refusal with the platform's reason), the command's skill under `docs/agent-skills/`, tests beside both — never a diff of `core` or `output` |
+| a verb | a row in `src/schema.cppm`, one row per platform in `src/backends/<platform>.cppm` (or a refusal with the platform's reason), the command's skill under `docs/gitany-skills/`, tests beside both — never a diff of `core` or `output` |
 | a platform | one partition under `src/backends/` plus one registry row |
 | a flag | the catalog's options and the precedence in `src/cli.cppm`; a declared option either changes the plan or is refused by name |
 | an answer field | the catalog's shape, `gitany schema`, `docs/contract.md` in both languages |
-| a skill | `docs/agent-skills/<gitany-command>/SKILL.md`, under 100 lines, its examples runnable with `--dry-run`; a skill edit alone re-embeds |
+| a skill | `docs/gitany-skills/<gitany-command>/SKILL.md`, under 100 lines, its examples runnable with `--dry-run`; a skill edit alone re-embeds |
 
 ## What is refused
 

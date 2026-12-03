@@ -43,7 +43,7 @@ export namespace gitany::cli {
 
 // The one copy of the version beside mcpp.toml's: tests/e2e/cli.cpp holds the
 // two together (the program states what the manifest declares).
-inline constexpr std::string_view version = "2026.12.3.3";
+inline constexpr std::string_view version = "2026.12.3.4";
 
 // --- the invocation ----------------------------------------------------------------------
 
@@ -531,6 +531,10 @@ backend::Vars vars_for(const schema::Noun& noun, const schema::Verb& verb, const
 
 // The meta a flow's answer states: pagination and the rate limit.
 void learn(Invocation& inv, const Resolved& r, const core::OpResult& res, long limit) {
+    for (const auto& note : res.degradations) {
+        inv.meta.degradations.push_back(note);
+        warn(inv, "degraded: " + note);
+    }
     if (inv.shape.ends_with("[]") && res.data.is_array())
         inv.meta.pagination = output::Pagination{limit, res.page, res.count, res.has_more};
     const auto rl = net::rate_limit_state(*r.desc, res.last);
@@ -696,18 +700,95 @@ void run_verb(Invocation& inv, Context& ctx, const schema::Noun& noun, const sch
     switch (verb.flow) {
     case schema::Flow::op: {
         core::Page page{limit, p.value_as<long>("page").value_or(1), p.value_as<long>("max-pages").value_or(ctx.settings.max_pages)};
-        // `--expect-head`: the pull request is read before anything is merged; a
-        // head that moved since it was read is not the change that was meant.
-        if (verb.op == backend::Op::pr_merge && !vars["expect_head"].empty() && !dry_run) {
-            backend::Vars read = vars;
-            read.erase("expect_head");
-            auto current = core::run_op(ctx.transport, res.b(), res.token, backend::Op::pr_get, read, core::Page{1, 1, 1}, false);
+        // `pr merge` reads the pull request before it writes: a draft, a closed
+        // or merged change, a conflict, or a head that moved is refused before
+        // the merge (design §6.4). A platform that states no mergeability is
+        // left to decide; --wait-mergeable is refused there by name.
+        if (verb.op == backend::Op::pr_merge && !dry_run) {
+            const auto read = [&]() {
+                backend::Vars read_vars = vars;
+                read_vars.erase("expect_head");
+                return core::run_op(ctx.transport, res.b(), res.token, backend::Op::pr_get, read_vars, core::Page{1, 1, 1}, false);
+            };
+            auto current = read();
             if (!current) return report(inv, current.error());
-            const std::string head = current->data.value("head_sha", "");
-            if (head != vars["expect_head"])
+            const auto& data = current->data;
+            const std::string state = data.contains("state") && data["state"].is_string() ? data["state"].get<std::string>() : std::string{};
+            const bool merged = data.contains("merged") && data["merged"].is_boolean() && data["merged"].get<bool>();
+            const bool draft  = data.contains("draft") && data["draft"].is_boolean() && data["draft"].get<bool>();
+            if (merged || state == "merged")
+                return report(inv, backend::Error{backend::ErrCode::Conflict, std::format("pull request #{} is already merged", vars["number"]),
+                                                  "read it with gitany pr get; nothing was merged"});
+            if (state == "closed")
+                return report(inv, backend::Error{backend::ErrCode::Conflict, std::format("pull request #{} is closed", vars["number"]),
+                                                  "reopen it first, or open a new pull request; nothing was merged"});
+            if (draft)
+                return report(inv, backend::Error{backend::ErrCode::Conflict, std::format("pull request #{} is a draft", vars["number"]),
+                                                  "mark it ready for review on the platform (github: POST /pulls/<n>/ready_for_review), then merge"});
+            const std::string head = data.contains("head_sha") && data["head_sha"].is_string() ? data["head_sha"].get<std::string>() : std::string{};
+            if (!vars["expect_head"].empty() && head != vars["expect_head"])
                 return report(inv, backend::Error{backend::ErrCode::Conflict,
                     std::format("pull request #{}'s head is {}, not {}", vars["number"], head.empty() ? "not stated" : head, vars["expect_head"]),
                     "the change moved since it was read: read it again, then merge the head you meant; nothing was merged"});
+            const long wait_s = p.value_as<long>("wait-mergeable").value_or(0);
+            const bool reports_mergeable = data.contains("mergeable") && !data["mergeable"].is_null();
+            const bool reports_state = data.contains("merge_state") && data["merge_state"].is_string();
+            if (!reports_mergeable && !reports_state) {
+                if (wait_s > 0)
+                    return report(inv, backend::Error{backend::ErrCode::Usage,
+                        std::format("{} states no mergeability, so --wait-mergeable would change nothing", res.b().id()),
+                        "drop --wait-mergeable: the platform decides the merge"});
+                // no mergeability at all: the platform decides, as before
+            } else {
+                const auto mergeable = reports_mergeable ? data["mergeable"].get<bool>() : std::optional<bool>{};
+                auto merge_state = reports_state ? data["merge_state"].get<std::string>() : std::string{};
+                const auto decide = [&](std::string_view word) -> std::optional<backend::Error> {
+                    if (word == "clean") return std::nullopt;
+                    if (word == "conflict")
+                        return backend::Error{backend::ErrCode::Conflict, std::format("pull request #{} conflicts with its base", vars["number"]),
+                                              "resolve the conflict (gitany pr get shows the branches), push, then merge"};
+                    if (word == "blocked")
+                        return backend::Error{backend::ErrCode::Conflict, std::format("pull request #{} is blocked by the platform's rules", vars["number"]),
+                                              "check the required reviews and checks (gitany pr get; gitany commit checks), then merge"};
+                    if (word == "behind")
+                        return backend::Error{backend::ErrCode::Conflict, std::format("pull request #{} is behind its base", vars["number"]),
+                                              "update the branch from the base, then merge"};
+                    if (word == "draft")
+                        return backend::Error{backend::ErrCode::Conflict, std::format("pull request #{} is a draft", vars["number"]),
+                                              "mark it ready for review, then merge"};
+                    if (word == "unstable" || word == "other") return std::nullopt; // the platform decides
+                    if (word == "unknown" || word.empty()) {
+                        if (wait_s <= 0)
+                            return backend::Error{backend::ErrCode::Conflict,
+                                std::format("pull request #{}'s mergeability is not computed yet", vars["number"]),
+                                "retry with --wait-mergeable 10, or read it with gitany pr get"};
+                        return std::nullopt;
+                    }
+                    return std::nullopt;
+                };
+                if (merge_state.empty() && mergeable.has_value()) merge_state = *mergeable ? "clean" : "conflict";
+                if (auto failure = decide(merge_state)) return report(inv, *failure);
+                if (merge_state == "unknown" && wait_s > 0) {
+                    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(wait_s);
+                    bool settled = false;
+                    while (std::chrono::steady_clock::now() < deadline) {
+                        std::this_thread::sleep_for(std::chrono::seconds(2));
+                        auto again = read();
+                        if (!again) break;
+                        if (!again->data.contains("merge_state") || !again->data["merge_state"].is_string()) break;
+                        merge_state = again->data["merge_state"].get<std::string>();
+                        if (merge_state != "unknown" && !merge_state.empty()) {
+                            settled = true;
+                            if (auto failure = decide(merge_state)) return report(inv, *failure);
+                            break;
+                        }
+                    }
+                    if (!settled)
+                        return report(inv, backend::Error{backend::ErrCode::Conflict,
+                            std::format("pull request #{}'s mergeability was still unknown after {}s", vars["number"], wait_s),
+                            "read it with gitany pr get, or merge from the platform's web UI; nothing was merged"});
+                }
+            }
         }
         out = core::run_op(ctx.transport, res.b(), res.token, verb.op, vars, page, dry_run);
         break;
@@ -753,9 +834,14 @@ void run_verb(Invocation& inv, Context& ctx, const schema::Noun& noun, const sch
             set_data(inv, "requests", std::move(reqs));
             return;
         }
+        const bool replace = p.is_flag_set("replace");
+        if (p.is_flag_set("no-backup") && !replace)
+            return report(inv, backend::Error{backend::ErrCode::Usage, "--no-backup is only meaningful with --replace",
+                                              "pass --replace, or drop --no-backup"});
         nlohmann::json items = nlohmann::json::array();
         for (const auto& f : positionals) {
-            auto u = core::asset_upload(ctx.transport, res.b(), res.token, tgt.owner, tgt.repo, p.value("tag").value_or(""), f);
+            auto u = core::asset_upload(ctx.transport, res.b(), res.token, tgt.owner, tgt.repo, p.value("tag").value_or(""), f, false,
+                                        core::AssetUploadOptions{.replace = replace, .backup = !p.is_flag_set("no-backup")});
             nlohmann::json x;
             x["file"] = std::filesystem::path(os::fs::generic(f)).filename().string();
             if (!u) {
@@ -766,9 +852,14 @@ void run_verb(Invocation& inv, Context& ctx, const schema::Noun& noun, const sch
                 if (inv.exit_code == 0) report(inv, u.error());
                 else err(inv, std::format("{}: {}", x["file"].get<std::string>(), u.error().message));
             } else {
-                x["bytes"] = static_cast<long>(u->bytes);
-                x["url"]   = u->url;
-                x["ok"]    = true;
+                x["bytes"]  = static_cast<long>(u->bytes);
+                x["url"]    = u->url;
+                x["ok"]     = true;
+                x["action"] = u->action.empty() ? "uploaded" : u->action;
+                if (!u->previous_digest.empty()) {
+                    x["previous_digest"] = u->previous_digest;
+                    x["previous_size"]   = static_cast<long>(u->previous_bytes);
+                }
             }
             items.push_back(std::move(x));
         }
@@ -1189,25 +1280,6 @@ struct EventTransport final : net::Transport {
     }
     std::vector<std::string> extra_header_names() const override { return inner.extra_header_names(); }
 };
-
-// --agent-skill-doc (design §10): the command's skill — the instructions
-// of docs/agent-skills/<name>/SKILL.md — raw markdown on stdout, exit 0,
-// answered before any account, config or network work: a skill is an agent's
-// input, not the tool's answer, so no envelope wraps it. The frontmatter stays
-// in the file; the root's answer ends with the index built from all of them.
-// Skills cover the root and the first-level commands; a deeper command answers
-// its top-level skill. --help wins: the parser answers it before an action runs.
-bool skill_doc(Invocation& inv, std::string_view command, const cl::ParsedArgs& p) {
-    if (!p.is_flag_set("agent-skill-doc")) return false;
-    if (auto s = gitany::agent_skills::sheet(command)) {
-        output::write_stdout(gitany::agent_skills::body(*s));
-        if (command == "root") output::write_stdout(gitany::agent_skills::index(schema::command_order()));
-        return true;
-    }
-    err(inv, std::format("no skill for '{}'; the guards keep the skills and the command tree in step", command));
-    inv.exit_code = 2;
-    return true;
-}
 
 // --- global options → the invocation -------------------------------------------------------------
 
@@ -2265,6 +2337,9 @@ void flow_mirror(Invocation& inv, Context& ctx, const cl::ParsedArgs& p) {
     if (!text) return report(inv, text.error());
     auto steps = core::parse_plan(*text);
     if (!steps) return report(inv, steps.error());
+    const bool replace_all = p.is_flag_set("replace");
+    for (auto& step : *steps)
+        if (!step.replace_set) step.replace = replace_all;
     const bool dry_run = p.is_flag_set("dry-run");
     inv.meta.dry_run   = dry_run;
     if (steps->empty()) return report(inv, backend::Error{backend::ErrCode::Usage, "the plan names no step", "a plan entry names platform, org, repo and tag"});
@@ -2533,14 +2608,14 @@ const std::set<std::string, std::less<>>& builtin_commands(); // defined with th
 cl::App build_app(Invocation& inv, Context& ctx) {
     cl::App root("gitany");
     root.version(std::string(version))
-        .description("A static, multi-platform CLI — GitHub, GitLab, Gitee, GitCode. Output: --output-format human|json|ndjson; "
-                     "what each platform can do: gitany platforms; the command tree as data: gitany schema; "
-                     "a command's skill for agents: gitany <command> --agent-skill-doc")
-        .completion(cl::CompletionOptions{.command = "completion", .entry = "__complete", .group = std::string(schema::group_of("completion"))})
-        // The help reads in four groups and by name — schema::command_groups is
-        // the one table every listing reads — then the lines to copy and where
-        // to read on (cmdline 0.0.7).
-        .help_options(cl::HelpOptions{.order = cl::HelpOrder::alphabetical})
+        .description("One static CLI for GitHub, GitLab, Gitee, GitCode and your own platform: releases, assets, issues, pull requests and CI runs.")
+        // The completion command is a real command now (`gitany completion bash`), so
+        // the built-in one is off; the hidden entry a shell calls stays.
+        .completion(cl::CompletionOptions{.command = "", .entry = "__complete"})
+        // Two sections, no second level: SUBCOMMANDS and SELF MANAGEMENT. One table
+        // (schema::root_commands) is what the help, the bare run, the root skill's index
+        // and completion all read.
+        .help_options(cl::HelpOptions{.order = cl::HelpOrder::alphabetical, .groups_as_sections = true})
         .help_epilogue(
             "EXAMPLES:\n"
             "    gitany auth add work --platform github --token-stdin     the first step: an account\n"
@@ -2567,7 +2642,6 @@ cl::App build_app(Invocation& inv, Context& ctx) {
         .option(cl::Option("page").global(true).takes_value().value_type<long>().value_name("N").help("the first page a list reads"))
         .option(cl::Option("max-pages").global(true).takes_value().value_type<long>().value_name("N").help("the most pages a list reads"))
         .option(cl::Option("dry-run").global(true).help("print the requests a write verb would send (no credentials), send nothing"))
-        .option(cl::Option("agent-skill-doc").global(true).help("print the command's skill for agents (the instructions of its SKILL.md), before any account or network work; verb detail stays with --help and gitany schema"))
         .option(cl::Option("yes").short_name('y').global(true).help("skip the confirmation of a destructive verb"))
         .option(cl::Option("allow-query-auth").global(true).help("accept the unverified-header downgrade of a platform whose header form is unverified (refused in CI)"))
         .option(cl::Option("fail-fast").global(true).help("mirror: start no step after the first failure"))
@@ -2580,11 +2654,15 @@ cl::App build_app(Invocation& inv, Context& ctx) {
         .option(cl::Option("debug-tokens").global(true).help("release quarantined output instead of refusing it (refused in CI)"))
         .option(cl::Option("ci").global(true).help("state that this run is in CI: what a runner's logged output forbids is refused here too (--token, --debug-tokens, --allow-query-auth, GITANY_TLS_VERIFY=0)"));
 
+    cl::App self_cmd("self");
+    self_cmd.description("manage gitany itself: accounts, config, platforms, schema, aliases, completion, history, version");
+    self_cmd.group("SELF MANAGEMENT");
+    self_cmd.help_options(cl::HelpOptions{.order = cl::HelpOrder::alphabetical});
+
     cl::App auth_cmd("auth");
     auth_cmd.description("accounts (tokens never travel on argv)");
     auth_cmd.group(schema::group_of("auth"));
     auth_cmd.subcommand("list").description("the accounts, their scope and their token's state").action([&](const cl::ParsedArgs& p) {
-if (skill_doc(inv, "auth", p)) return;
                 if (!begin(inv, ctx, p)) return;
         Scoped h(ctx.log, inv, "auth.list");
         flow_auth_list(inv, ctx);
@@ -2600,7 +2678,6 @@ if (skill_doc(inv, "auth", p)) return;
         .option(cl::Option("default").help("the default for its platform and host"))
         .option(cl::Option("verify").help("ask the platform who the token is, now; the login is remembered"))
         .action([&](const cl::ParsedArgs& p) {
-if (skill_doc(inv, "auth", p)) return;
                         if (!begin(inv, ctx, p)) return;
             Scoped h(ctx.log, inv, "auth.add");
             flow_auth_add(inv, ctx, p);
@@ -2611,25 +2688,21 @@ if (skill_doc(inv, "auth", p)) return;
         .option(cl::Option("all").help("every account"))
         .option(cl::Option("allow-query-auth").help("accept the unverified-header downgrade (refused in CI)"))
         .action([&](const cl::ParsedArgs& p) {
-if (skill_doc(inv, "auth", p)) return;
                         if (!begin(inv, ctx, p)) return;
             Scoped h(ctx.log, inv, "auth.test");
             flow_auth_test(inv, ctx, p);
         });
     auth_cmd.subcommand("use").description("the default account for its platform and host").arg(cl::Arg("name").required()).action([&](const cl::ParsedArgs& p) {
-if (skill_doc(inv, "auth", p)) return;
                 if (!begin(inv, ctx, p)) return;
         Scoped h(ctx.log, inv, "auth.use");
         flow_auth_use(inv, ctx, p.positional(0));
     });
     auth_cmd.subcommand("remove").description("remove an account (--yes off a terminal)").arg(cl::Arg("name").required()).action([&](const cl::ParsedArgs& p) {
-if (skill_doc(inv, "auth", p)) return;
                 if (!begin(inv, ctx, p)) return;
         Scoped h(ctx.log, inv, "auth.remove");
         flow_auth_remove(inv, ctx, p);
     });
     auth_cmd.subcommand("rename").description("rename an account").arg(cl::Arg("from").required()).arg(cl::Arg("to").required()).action([&](const cl::ParsedArgs& p) {
-if (skill_doc(inv, "auth", p)) return;
                 if (!begin(inv, ctx, p)) return;
         Scoped h(ctx.log, inv, "auth.rename");
         flow_auth_rename(inv, ctx, p.positional(0), p.positional(1));
@@ -2637,13 +2710,11 @@ if (skill_doc(inv, "auth", p)) return;
     auth_cmd.subcommand("rotate").description("a new token for the same account (from stdin; a terminal is asked); the default and the pool membership stay")
         .arg(cl::Arg("name").required()).option(cl::Option("token-stdin").help("read the token from stdin (a terminal asks, unechoed)"))
         .action([&](const cl::ParsedArgs& p) {
-if (skill_doc(inv, "auth", p)) return;
                         if (!begin(inv, ctx, p)) return;
             Scoped h(ctx.log, inv, "auth.rotate");
             flow_auth_rotate(inv, ctx, p);
         });
     auth_cmd.subcommand("migrate").description("rewrite every plaintext token as a vault record").action([&](const cl::ParsedArgs& p) {
-if (skill_doc(inv, "auth", p)) return;
                 if (!begin(inv, ctx, p)) return;
         Scoped h(ctx.log, inv, "auth.migrate");
         flow_auth_migrate(inv, ctx);
@@ -2653,7 +2724,6 @@ if (skill_doc(inv, "auth", p)) return;
         .option(takes("account", "NAME", "the account"))
         .option(cl::Option("show-token").help("print it even on a terminal"))
         .action([&](const cl::ParsedArgs& p) {
-if (skill_doc(inv, "auth", p)) return;
                         if (!begin(inv, ctx, p, true)) return; // raw is the token's own form
             Scoped h(ctx.log, inv, "auth.token");
             flow_auth_token(inv, ctx, p);
@@ -2668,31 +2738,34 @@ if (skill_doc(inv, "auth", p)) return;
         own_verbs[tree.name] = std::move(names);
     };
     own(auth_cmd);
-    root.subcommand(std::move(auth_cmd));
+    root.subcommand(auth_cmd);
+    auto self_auth_cmd = auth_cmd;
+    self_auth_cmd.group("");
+    self_cmd.subcommand(std::move(self_auth_cmd));
 
     cl::App config_cmd("config");
     config_cmd.description("the settings (flag > env > config > default)");
     config_cmd.group(schema::group_of("config"));
     config_cmd.subcommand("get").description("a setting's effective value").arg(cl::Arg("key").required()).action([&](const cl::ParsedArgs& p) {
-if (skill_doc(inv, "config", p)) return;
                 if (!begin(inv, ctx, p)) return;
         Scoped h(ctx.log, inv, "config.get");
         flow_config_get(inv, ctx, p.positional(0));
     });
     config_cmd.subcommand("set").description("write a setting into the config").arg(cl::Arg("key").required()).arg(cl::Arg("value").required()).action([&](const cl::ParsedArgs& p) {
-if (skill_doc(inv, "config", p)) return;
                 if (!begin(inv, ctx, p)) return;
         Scoped h(ctx.log, inv, "config.set");
         flow_config_set(inv, ctx, p.positional(0), p.positional(1));
     });
     config_cmd.subcommand("list").description("every setting with its source").action([&](const cl::ParsedArgs& p) {
-if (skill_doc(inv, "config", p)) return;
                 if (!begin(inv, ctx, p)) return;
         Scoped h(ctx.log, inv, "config.list");
         flow_config_list(inv, ctx);
     });
     own(config_cmd);
-    root.subcommand(std::move(config_cmd));
+    root.subcommand(config_cmd);
+    auto self_config_cmd = config_cmd;
+    self_config_cmd.group("");
+    self_cmd.subcommand(std::move(self_config_cmd));
     // every resource noun: its verbs from the catalog. Declared after auth and
     // config: a group takes the place of its first command, and the first step
     // comes before the everyday nouns.
@@ -2719,7 +2792,6 @@ if (skill_doc(inv, "config", p)) return;
             const schema::Noun* n = &noun;
             const schema::Verb* vb = &verb;
             v.action([&inv, &ctx, n, vb](const cl::ParsedArgs& p) {
-                if (skill_doc(inv, n->name, p)) return;
                 if (!begin(inv, ctx, p, false, true)) return; // a verb rehearses: --dry-run plans it
                 run_verb(inv, ctx, *n, *vb, p);
             });
@@ -2731,37 +2803,35 @@ if (skill_doc(inv, "config", p)) return;
     cl::App platforms_cmd("platforms");
     platforms_cmd.group(schema::group_of("platforms"));
     platforms_cmd.description("the platforms gitany knows: the built-ins and the files under GITANY_HOME/platforms, what each serves, and the files refused").action([&](const cl::ParsedArgs& p) {
-if (skill_doc(inv, "platforms", p)) return;
                 if (!begin(inv, ctx, p)) return;
         Scoped h(ctx.log, inv, "platforms");
         flow_platforms(inv);
     });
     platforms_cmd.subcommand("show").description("one platform as data: its facts, declarations and rows (a built-in too, in the grammar a file states)").arg(cl::Arg("id").required()).action([&](const cl::ParsedArgs& p) {
-if (skill_doc(inv, "platforms", p)) return;
                 if (!begin(inv, ctx, p)) return;
         Scoped h(ctx.log, inv, "platforms.show");
         flow_platforms_show(inv, p.positional(0));
     });
     platforms_cmd.subcommand("validate").description("check a platform file against the grammar and the trust model (no network); exit 2 names the problems").arg(cl::Arg("file").required()).action([&](const cl::ParsedArgs& p) {
-if (skill_doc(inv, "platforms", p)) return;
                 if (!begin(inv, ctx, p)) return;
         Scoped h(ctx.log, inv, "platforms.validate");
         flow_platforms_validate(inv, p.positional(0));
     });
     platforms_cmd.subcommand("add").description("check a platform file, then install it as GITANY_HOME/platforms/<id>.toml (mode 0600)").arg(cl::Arg("file").required()).action([&](const cl::ParsedArgs& p) {
-if (skill_doc(inv, "platforms", p)) return;
                 if (!begin(inv, ctx, p)) return;
         Scoped h(ctx.log, inv, "platforms.add");
         flow_platforms_add(inv, ctx, p.positional(0));
     });
     platforms_cmd.subcommand("remove").description("remove an installed platform file (--yes off a terminal)").arg(cl::Arg("id").required()).action([&](const cl::ParsedArgs& p) {
-if (skill_doc(inv, "platforms", p)) return;
                 if (!begin(inv, ctx, p)) return;
         Scoped h(ctx.log, inv, "platforms.remove");
         flow_platforms_remove(inv, ctx, p, p.positional(0));
     });
     own(platforms_cmd);
-    root.subcommand(std::move(platforms_cmd));
+    root.subcommand(platforms_cmd);
+    auto self_platforms_cmd = platforms_cmd;
+    self_platforms_cmd.group("");
+    self_cmd.subcommand(std::move(self_platforms_cmd));
 
     // `schema [command]`: the command tree as data; a resource command names its envelope schema
     cl::App schema_cmd("schema");
@@ -2769,12 +2839,14 @@ if (skill_doc(inv, "platforms", p)) return;
     schema_cmd.description("the command tree as data (gitany schema), or a command's output schema (gitany schema release.list)")
         .arg(cl::Arg("command"))
         .action([&](const cl::ParsedArgs& p) {
-if (skill_doc(inv, "schema", p)) return;
                         if (!begin(inv, ctx, p)) return;
             Scoped h(ctx.log, inv, "schema");
             flow_schema(inv, *schema_root, p.positional(0));
         });
-    root.subcommand(std::move(schema_cmd));
+    root.subcommand(schema_cmd);
+    auto self_schema_cmd = schema_cmd;
+    self_schema_cmd.group("");
+    self_cmd.subcommand(std::move(self_schema_cmd));
 
     cl::App api_cmd("api");
     api_cmd.group(schema::group_of("api"));
@@ -2797,7 +2869,6 @@ if (skill_doc(inv, "schema", p)) return;
         .option(takes("user", "U", "the {user} placeholder"))
         .option(takes("id", "ID", "the {id} placeholder"))
         .action([&](const cl::ParsedArgs& p) {
-if (skill_doc(inv, "api", p)) return;
                         if (!begin(inv, ctx, p, true, true)) return; // raw is the platform's answer; --dry-run plans the request
             flow_api(inv, ctx, p);
         });
@@ -2807,8 +2878,8 @@ if (skill_doc(inv, "api", p)) return;
     mirror_cmd.group(schema::group_of("mirror"));
     mirror_cmd.description("run a plan: ensure releases, upload and verify assets, across platforms and accounts")
         .option(takes("plan", "FILE", "the plan: a JSON array of entries"))
+        .option(cl::Option("replace").help("replace a same-named asset with different bytes (a plan entry's \"replace\": false still wins)"))
         .action([&](const cl::ParsedArgs& p) {
-if (skill_doc(inv, "mirror", p)) return;
                         if (!begin(inv, ctx, p, false, true)) return; // --dry-run plans the steps
             flow_mirror(inv, ctx, p);
         });
@@ -2829,17 +2900,16 @@ if (skill_doc(inv, "mirror", p)) return;
         .option(cl::Option("purge").help("delete the history file (--yes)"))
         .option(cl::Option("yes").help("confirm --purge"))
         .action([&](const cl::ParsedArgs& p) {
-if (skill_doc(inv, "history", p)) return;
                         if (!begin(inv, ctx, p)) return;
             flow_history(inv, ctx, p);
         });
-    root.subcommand(std::move(history_cmd));
+    self_cmd.subcommand(history_cmd);
+    root.subcommand(history_cmd.hidden());
 
     cl::App alias_cmd("alias");
     alias_cmd.description("names that expand to gitany arguments — never a shell (config [alias])");
     alias_cmd.group(schema::group_of("alias"));
     alias_cmd.subcommand("list").description("the aliases and what they expand to").action([&](const cl::ParsedArgs& p) {
-if (skill_doc(inv, "alias", p)) return;
                 if (!begin(inv, ctx, p)) return;
         Scoped h(ctx.log, inv, "alias.list");
         nlohmann::json rows = nlohmann::json::array();
@@ -2858,7 +2928,6 @@ if (skill_doc(inv, "alias", p)) return;
         .arg(cl::Arg("name").required())
         .arg(cl::Arg("arguments").required().repeatable())
         .action([&](const cl::ParsedArgs& p) {
-if (skill_doc(inv, "alias", p)) return;
                         if (!begin(inv, ctx, p)) return;
             Scoped h(ctx.log, inv, "alias.set");
             const auto& words = p.positionals;
@@ -2879,7 +2948,6 @@ if (skill_doc(inv, "alias", p)) return;
             inv.human_override = std::format("{} = {}", words[0], args);
         });
     alias_cmd.subcommand("remove").description("remove an alias").arg(cl::Arg("name").required()).action([&](const cl::ParsedArgs& p) {
-if (skill_doc(inv, "alias", p)) return;
                 if (!begin(inv, ctx, p)) return;
         Scoped h(ctx.log, inv, "alias.remove");
         std::optional<std::string> text;
@@ -2892,28 +2960,43 @@ if (skill_doc(inv, "alias", p)) return;
         inv.human_override = std::format("alias {} removed", p.positional(0));
     });
     own(alias_cmd);
-    root.subcommand(std::move(alias_cmd));
+    self_cmd.subcommand(alias_cmd);
+    root.subcommand(alias_cmd.hidden());
+
+    cl::App completion_cmd("completion");
+    completion_cmd.description("print the shell completion script for bash, zsh, fish or powershell");
+    completion_cmd.arg(cl::Arg("shell").values({"bash", "zsh", "fish", "powershell"}).default_value("bash"));
+    completion_cmd.action([&](const cl::ParsedArgs& p) {
+        const auto shell = cl::shell_from_string(p.positional(0));
+        if (!shell)
+            return report(inv, backend::Error{backend::ErrCode::Usage, std::format("completion: '{}' is not a shell", p.positional(0)),
+                                              "pass bash, zsh, fish or powershell"});
+        if (!begin(inv, ctx, p)) return;
+        output::write_stdout(cl::completions::adapter(*shell, "gitany", "__complete"));
+        inv.human_rendered = true;
+    });
+    self_cmd.subcommand(completion_cmd);
+    root.subcommand(completion_cmd.hidden());
 
     cl::App version_cmd("version");
     version_cmd.group(schema::group_of("version"));
     version_cmd.description("the version").action([&](const cl::ParsedArgs& p) {
-if (skill_doc(inv, "version", p)) return;
                 if (!begin(inv, ctx, p)) return;
         Scoped h(ctx.log, inv, "version");
         set_data(inv, "raw", {{"version", version}, {"schema", output::schema_version}});
         inv.human_override = std::string(version);
     });
-    root.subcommand(std::move(version_cmd));
-    // The sheets need an action to hang off the root: `gitany --agent-skill-doc`
-    // (design §10). A bare tree keeps the parser's answer for a commandless
-    // run and adds where an agent goes next — the heuristic the sheets build on.
+    self_cmd.subcommand(version_cmd);
+    root.subcommand(version_cmd.hidden());
+    // A bare tree keeps the parser's answer for a commandless run and adds where
+    // an agent goes next. (The root's skill is answered by cmdline's flag hook
+    // before this action, so the two never race.)
     // A bare noun reaches the root's action too (it has none of its own), and so
     // does a word after a noun that is not one of its verbs: the answer names
     // that noun's own verbs. The first suite printed the root's commands there,
     // whatever was asked, and never named the word that was not a verb.
     root.action([&inv, own = std::move(own_verbs)](const cl::ParsedArgs& p) {
         const std::string command(p.subcommand_name());
-        if (skill_doc(inv, command.empty() ? "root" : command, p)) return;
         // the command's own verbs: a catalog noun's, or the tree's for one built by hand
         std::string verbs;
         for (const auto& n : schema::catalog)
@@ -2931,7 +3014,7 @@ if (skill_doc(inv, "version", p)) return;
             std::println(std::cerr, "gitany: a subcommand is required:");
             for (const auto group : schema::group_order()) {
                 std::string names;
-                for (const auto& [name, g] : schema::command_groups)
+                for (const auto& [name, g] : schema::root_commands)
                     if (g == group) names += (names.empty() ? "" : ", ") + std::string(name);
                 std::println(std::cerr, "  {:<22} {}", std::string(group) + ":", names);
             }
@@ -2940,6 +3023,8 @@ if (skill_doc(inv, "version", p)) return;
         std::println(std::cerr, "gitany: a command's skill for agents: gitany <command> --agent-skill-doc");
         inv.exit_code = 2;
     });
+    root.subcommand(self_cmd);
+    gitany::agent_skills::install(root);
     return root;
 }
 
@@ -3023,7 +3108,8 @@ int run(int argc, char* argv[]) {
     // the variables every command may read; the account pools name theirs per
     // platform and by number, a bounded set (design §6.6)
     std::vector<std::string> keys{"GITANY_TOKEN", "GITANY_PLATFORM", "GITANY_HOST", "GITANY_CONFIG", "GITANY_HOME", "HOME", "USERPROFILE", "CI",
-                                  "GITANY_TLS_VERIFY", "GITANY_CA_FILE", "GITANY_NO_HISTORY", "GITANY_REPO", "GITANY_OUTPUT_FORMAT", "GITANY_PARALLEL", "NO_COLOR"};
+                                  "GITANY_TLS_VERIFY", "GITANY_CA_FILE", "GITANY_NO_HISTORY", "GITANY_REPO", "GITANY_OUTPUT_FORMAT", "GITANY_PARALLEL", "NO_COLOR",
+                                  "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy", "NO_PROXY", "no_proxy"};
     for (const auto& key : keys)
         if (auto v = os::env::get(key); v && (!v->empty() || key == "CI")) env[key] = *v; // CI= (empty) is a CI too: the variable is what a runner sets
     inv.ci = env.contains("CI");
@@ -3095,16 +3181,6 @@ int run(int argc, char* argv[]) {
         }
         env["GITANY_TOKEN"] = argv_token;
     }
-    // `gitany completion --agent-skill-doc`: the completion machinery reads the arguments before any
-    // action of this program's runs, so the sheet — which the root's index points at by this very
-    // command — is answered here, before the parse. `--help` keeps its precedence.
-    if (args.size() > 1 && args[1] == "completion" && std::ranges::find(args, std::string_view{"--agent-skill-doc"}) != args.end() &&
-        std::ranges::find(args, std::string_view{"--help"}) == args.end() && std::ranges::find(args, std::string_view{"-h"}) == args.end()) {
-        if (auto s = gitany::agent_skills::sheet("completion")) {
-            output::write_stdout(gitany::agent_skills::body(*s));
-            return 0;
-        }
-    }
     if (inv.debug_tokens && inv.ci) {
         report(inv, backend::Error{backend::ErrCode::Usage, "--debug-tokens refused in CI: output is logged", "run locally, or read the quarantine file the warning names"});
         finish(inv);
@@ -3158,7 +3234,40 @@ int run(int argc, char* argv[]) {
                         parsed.settings.tls_verify;
     // [http] timeout: one read's bound. The transport names itself on every request (User-Agent: gitany/<version>):
     // GitHub's API refuses a request without one (src/net.cppm, detail::add_user_agent).
-    net::TinyTransport inner(verify, std::chrono::seconds{parsed.settings.timeout_s}, std::format("gitany/{}", version));
+    // The proxy: HTTPS_PROXY, then ALL_PROXY (either spelling), then the
+    // config; NO_PROXY the same way. It is never a flag (a proxy URL may carry
+    // user:password, and argv is visible). A URL that cannot be parsed is
+    // refused by the transport before the first request; NO_PROXY exempts a
+    // target per request.
+    std::string proxy_url = parsed.settings.proxy;
+    std::string proxy_source = "[http] proxy";
+    for (const std::string_view name : {"HTTPS_PROXY", "https_proxy"}) {
+        const auto it = env.find(std::string(name));
+        if (it != env.end() && !it->second.empty()) {
+            proxy_url = it->second;
+            proxy_source = std::string(name);
+            break;
+        }
+    }
+    if (proxy_url.empty())
+        for (const std::string_view name : {"ALL_PROXY", "all_proxy"}) {
+            const auto it = env.find(std::string(name));
+            if (it != env.end() && !it->second.empty()) {
+                proxy_url = it->second;
+                proxy_source = std::string(name);
+                break;
+            }
+        }
+    std::string no_proxy = parsed.settings.no_proxy;
+    for (const std::string_view name : {"NO_PROXY", "no_proxy"}) {
+        const auto it = env.find(std::string(name));
+        if (it != env.end()) {
+            no_proxy = it->second;
+            break;
+        }
+    }
+    net::TinyTransport inner(verify, std::chrono::seconds{parsed.settings.timeout_s}, std::format("gitany/{}", version),
+                             proxy_url, no_proxy, proxy_source);
     EventTransport     transport(inner, inv);
     auto               settings = parsed.history;
     if (env.contains("GITANY_NO_HISTORY")) settings.enabled = false;

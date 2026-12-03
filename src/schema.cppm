@@ -98,6 +98,9 @@ inline constexpr Opt workflow_opt{"workflow", '\0', "name", "only the runs of th
 inline constexpr Opt branch_opt{"branch", '\0', "branch", "only the runs of this branch", {}};
 inline constexpr Opt sha_opt{"sha", '\0', "sha", "only the runs on this commit", {}};
 inline constexpr Opt failed_flag{"failed", '\0', "", "only the jobs that did not pass", {}, false, true};
+inline constexpr Opt replace_flag{"replace", '\0', "", "replace an existing asset with the same name when its bytes differ (needs --yes off a terminal)", {}, false, true};
+inline constexpr Opt no_backup_flag{"no-backup", '\0', "", "with --replace: skip the backup of the old bytes (they become unrecoverable)", {}, false, true};
+inline constexpr Opt wait_mergeable_opt{"wait-mergeable", '\0', "SECONDS", "wait this long for the platform to compute mergeability (0: one read, no wait)", {}};
 
 // The options a verb cannot run without: refused before any request, named.
 inline constexpr Opt title_req_opt{"title", 't', "text", "the title", {}, true};
@@ -142,12 +145,13 @@ inline constexpr std::array release_edit_opts{name_opt, body_opt, body_file_opt,
 inline constexpr std::array tag_opt_only{tag_req_opt};
 inline constexpr std::array asset_verify_opts{tag_req_opt, manifest_req_opt};
 inline constexpr std::array asset_download_opts{tag_req_opt, out_opt};
+inline constexpr std::array asset_upload_opts{tag_req_opt, replace_flag, no_backup_flag};
 inline constexpr std::array pr_create_opts{title_req_opt, body_opt, body_file_opt, head_req_opt, base_req_opt, labels_opt_any};
 inline constexpr std::array issue_create_opts{title_req_opt, body_opt, body_file_opt, labels_opt_any};
 inline constexpr std::array edit_opts{title_opt, body_opt, body_file_opt};
 inline constexpr std::array comment_opts{body_opt, body_file_opt};
 inline constexpr std::array labels_opt_only{labels_opt};
-inline constexpr std::array pr_merge_opts{method_opt, expect_head_opt, subject_opt, body_opt};
+inline constexpr std::array pr_merge_opts{method_opt, expect_head_opt, subject_opt, body_opt, wait_mergeable_opt};
 inline constexpr std::array label_create_opts{color_opt, description_opt};
 inline constexpr std::array max_pages_opt_only{max_pages_opt};
 inline constexpr std::array run_list_opts{workflow_opt, branch_opt, sha_opt, limit_opt, page_opt};
@@ -198,7 +202,7 @@ inline constexpr std::array release_verbs{
 };
 
 inline constexpr std::array asset_verbs{
-    Verb{"upload", backend::Op::none, "upload files to the release at --tag", "upload", Flow::asset_upload, false, true, true, files_arg_only, tag_opt_only},
+    Verb{"upload", backend::Op::none, "upload files to the release at --tag (ensured: the same name and digest is unchanged; --replace overwrites)", "upload", Flow::asset_upload, false, true, true, files_arg_only, asset_upload_opts},
     Verb{"verify", backend::Op::none, "download the release's assets and compare them with --manifest", "verify", Flow::asset_verify, false, false, true, none_arg, asset_verify_opts},
     Verb{"list", backend::Op::assets_list, "the release's assets", "asset[]", Flow::op, false, false, true, none_arg, tag_opt_only},
     Verb{"download", backend::Op::none, "download <file> of the release (no credential on the download)", "action", Flow::asset_download, false, false, true,
@@ -215,9 +219,11 @@ inline constexpr std::array pr_verbs{
     Verb{"comment", backend::Op::pr_comment, "comment (--body or --body-file)", "action", Flow::op, false, true, true, number_arg_only, comment_opts},
     Verb{"comments", backend::Op::pr_comments, "the comments", "comment[]", Flow::op, false, false, true, number_arg_only, list_opts},
     Verb{"labels", backend::Op::pr_labels, "add the labels (--labels a,b)", "action", Flow::op, false, true, true, number_arg_only, labels_opt_only},
-    Verb{"merge", backend::Op::pr_merge, "merge the pull request (--method picks the way; --expect-head refuses a head that moved)", "action", Flow::op, true, true, true, number_arg_only, pr_merge_opts},
+    Verb{"merge", backend::Op::pr_merge, "merge the pull request (--method picks the way; a draft, a conflict or a moved head is refused before the merge)", "action", Flow::op, true, true, true, number_arg_only, pr_merge_opts},
     Verb{"close", backend::Op::pr_close, "close the pull request", "action", Flow::op, true, true, true, number_arg_only, none_opt},
     Verb{"reopen", backend::Op::pr_reopen, "reopen the pull request", "action", Flow::op, false, true, true, number_arg_only, none_opt},
+    Verb{"files", backend::Op::pr_files, "the files the pull request changes", "file[]", Flow::op, false, false, true, number_arg_only, list_opts},
+    Verb{"reviews", backend::Op::pr_reviews, "the reviews of the pull request (comments are discussion; reviews are state)", "review[]", Flow::op, false, false, true, number_arg_only, list_opts},
 };
 
 inline constexpr std::array issue_verbs{
@@ -297,44 +303,63 @@ inline constexpr Noun catalog[] = {
     {"workflow", "CI definitions and their triggers", rows::workflow_verbs},
 };
 
-// Where each command of the root sits, in the four groups a first reader walks
-// through — the first step, the everyday nouns, the platform's own surface,
-// the rest — and by name inside a group. One table for every place that lists
-// the commands: the help (cmdline 0.0.7's groups), the bare run's message, the
-// root skill's index, completion's candidates. Measured 2026-12-03: the first
-// suite listed the same 23 names in three orders.
-inline constexpr std::pair<std::string_view, std::string_view> command_groups[]{
-    {"auth", "START HERE"}, {"config", "START HERE"},
-    {"asset", "COMMON COMMANDS"}, {"branch", "COMMON COMMANDS"}, {"commit", "COMMON COMMANDS"}, {"issue", "COMMON COMMANDS"},
-    {"label", "COMMON COMMANDS"}, {"milestone", "COMMON COMMANDS"}, {"pr", "COMMON COMMANDS"}, {"release", "COMMON COMMANDS"},
-    {"repo", "COMMON COMMANDS"}, {"run", "COMMON COMMANDS"}, {"search", "COMMON COMMANDS"}, {"tag", "COMMON COMMANDS"},
-    {"workflow", "COMMON COMMANDS"},
-    {"api", "PLATFORMS AND AGENTS"}, {"mirror", "PLATFORMS AND AGENTS"}, {"platforms", "PLATFORMS AND AGENTS"},
-    {"schema", "PLATFORMS AND AGENTS"},
-    {"alias", "OTHER COMMANDS"}, {"completion", "OTHER COMMANDS"}, {"history", "OTHER COMMANDS"}, {"version", "OTHER COMMANDS"},
+// The two sections the root help prints, and the commands in each: the
+// everyday surface first, then the commands that manage gitany itself. `self`
+// is the one entry of its section; `auth`, `config`, `platforms` and `schema`
+// are also reachable as `gitany self <command>` but are listed here because
+// they are what a first run needs. `alias`, `completion`, `history` and
+// `version` are hidden root aliases of `self`'s commands (kept for scripts).
+// One table for every place that lists the root: help, the bare run's message,
+// the root skill's index, completion's candidates.
+inline constexpr std::pair<std::string_view, std::string_view> root_commands[]{
+    {"api", "SUBCOMMANDS"}, {"asset", "SUBCOMMANDS"}, {"auth", "SUBCOMMANDS"}, {"branch", "SUBCOMMANDS"},
+    {"commit", "SUBCOMMANDS"}, {"config", "SUBCOMMANDS"}, {"issue", "SUBCOMMANDS"}, {"label", "SUBCOMMANDS"},
+    {"milestone", "SUBCOMMANDS"}, {"mirror", "SUBCOMMANDS"}, {"platforms", "SUBCOMMANDS"}, {"pr", "SUBCOMMANDS"},
+    {"release", "SUBCOMMANDS"}, {"repo", "SUBCOMMANDS"}, {"run", "SUBCOMMANDS"}, {"schema", "SUBCOMMANDS"},
+    {"search", "SUBCOMMANDS"}, {"tag", "SUBCOMMANDS"}, {"workflow", "SUBCOMMANDS"},
+    {"self", "SELF MANAGEMENT"},
 };
 
-// The group a root command sits in; empty for a name the tree does not have.
+// `gitany self <command>`: the commands that manage the tool itself, in the
+// order its help lists them.
+inline constexpr std::string_view self_commands[]{
+    "alias", "auth", "completion", "config", "history", "platforms", "schema", "version",
+};
+
+// The root's visible commands, in the help's order: section by section, by
+// name inside a section.
+inline std::vector<std::string_view> root_command_names() {
+    return std::ranges::to<std::vector<std::string_view>>(
+        root_commands | std::views::transform([](const auto& row) { return row.first; }));
+}
+
+inline std::vector<std::string_view> self_command_names() {
+    return std::ranges::to<std::vector<std::string_view>>(self_commands);
+}
+
+// The group a visible root command sits in; empty for a name the tree does not
+// list (a hidden alias, a self child).
 inline constexpr std::string_view group_of(std::string_view command) {
-    for (const auto& [name, group] : command_groups)
+    for (const auto& [name, group] : root_commands)
         if (name == command) return group;
     return {};
 }
 
-// The groups in the order they are read: as the table first names them.
+// The sections in the order they are read.
 inline std::vector<std::string_view> group_order() {
     std::vector<std::string_view> out;
-    for (const auto& [name, group] : command_groups)
+    for (const auto& [name, group] : root_commands)
         if (std::ranges::find(out, group) == out.end()) out.push_back(group);
     return out;
 }
 
-// The commands in the help's order: group by group, by name inside a group.
+// The root's visible commands, in the help's order (the two sections, by name
+// inside each). What the root skill's index lists.
 inline std::vector<std::string_view> command_order() {
     std::vector<std::string_view> out;
     for (const auto group : group_order()) {
         std::vector<std::string_view> names;
-        for (const auto& [name, g] : command_groups)
+        for (const auto& [name, g] : root_commands)
             if (g == group) names.push_back(name);
         std::ranges::sort(names);
         out.insert(out.end(), names.begin(), names.end());
@@ -353,7 +378,9 @@ inline constexpr std::pair<backend::Op, std::string_view> flow_vars[] = {
     {backend::Op::asset_delete, "release_id"}, {backend::Op::asset_delete, "asset_id"}, // both read first
     {backend::Op::release_delete, "id"},                                          // the release's id, read first ("" when the platform deletes by tag)
     {backend::Op::asset_upload, "file"},                                          // the file's name
-    {backend::Op::asset_upload, "origin"},                                        // the instance's origin: the API base's scheme, host and port
+    {backend::Op::asset_upload, "origin"},
+    {backend::Op::asset_upload, "release_id"},                                    // a draft release read by list fallback
+    {backend::Op::assets_list, "release_id"},                                        // the instance's origin: the API base's scheme, host and port
     {backend::Op::repo_create, "name"},                                           // -R's repository name, as the body's member
     {backend::Op::workflow_start, "inputs"},                                      // the key=value arguments after the id, one per line
     {backend::Op::commit_checks, "ref"},   {backend::Op::commit_statuses, "ref"}, // the sha argument, as the platform's path spells it

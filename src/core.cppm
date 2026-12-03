@@ -105,6 +105,7 @@ struct OpResult {
     int                                 http     = 0;
     backend::HttpResponseLike           last;
     std::vector<backend::Request>       requests;
+    std::vector<std::string>            degradations; // a capability that could not run, said not hidden
 };
 
 // The support check (design §4.3): a verb the platform does not serve is
@@ -436,7 +437,10 @@ Result<OpResult> run_op(net::Transport& t, const backend::Backend& b, const auth
             nlohmann::json headers = nlohmann::json::array();
             for (const auto& [k, _] : r.headers) headers.push_back(k);
             headers.push_back(token.header_name);
-            reqs.push_back({{"method", r.method}, {"url", sanitize::redact_url(r.url)}, {"header_names", headers}, {"body_bytes", static_cast<long>(r.body.size())}});
+            nlohmann::json one{{"method", r.method}, {"url", sanitize::redact_url(r.url)}, {"header_names", headers}, {"body_bytes", static_cast<long>(r.body.size())}};
+        if (!r.purpose.empty()) one["purpose"] = r.purpose;
+        if (!r.when.empty()) one["when"] = r.when;
+        reqs.push_back(std::move(one));
         }
         out.data = std::move(reqs);
     }
@@ -450,7 +454,10 @@ nlohmann::json dry_run_data(const std::vector<backend::Request>& requests, const
         nlohmann::json headers = nlohmann::json::array();
         for (const auto& [k, _] : r.headers) headers.push_back(k);
         headers.push_back(token.header_name);
-        reqs.push_back({{"method", r.method}, {"url", sanitize::redact_url(r.url)}, {"header_names", headers}, {"body_bytes", static_cast<long>(r.body.size())}});
+        nlohmann::json one{{"method", r.method}, {"url", sanitize::redact_url(r.url)}, {"header_names", headers}, {"body_bytes", static_cast<long>(r.body.size())}};
+        if (!r.purpose.empty()) one["purpose"] = r.purpose;
+        if (!r.when.empty()) one["when"] = r.when;
+        reqs.push_back(std::move(one));
     }
     return reqs;
 }
@@ -654,6 +661,54 @@ Result<std::optional<nlohmann::json>> read_release(net::Transport& t, const back
     return std::optional<nlohmann::json>{std::move(*data)};
 }
 
+// The release at a tag, with the draft fallback (design §4.1): the tag read
+// first (one GET, the published path); only a 404 falls back to the release
+// list, matched by tag, at most ten pages. A fallback that cannot run keeps
+// the 404 and records why.
+Result<std::optional<nlohmann::json>> resolve_release(net::Transport& t, const backend::Backend& b, const auth::ResolvedToken& token,
+                                                       const Vars& vars, std::vector<backend::Request>& requests, bool dry_run, OpResult& out) {
+    auto found = read_release(t, b, token, vars, requests, dry_run, out);
+    if (!found) return std::unexpected(found.error());
+    if (*found) return found;
+    const auto fallback_failed = [&](const backend::Error& e) {
+        out.degradations.push_back(e.http == 0 ? std::format("draft fallback could not run: {}", e.message)
+                                               : std::format("draft fallback could not run: HTTP {}", e.http));
+        return std::optional<nlohmann::json>{};
+    };
+    if (dry_run) {
+        Vars list_vars = vars;
+        list_vars["limit"] = "100";
+        list_vars["page"]  = "1";
+        auto req = plan(b, backend::Op::releases_list, list_vars);
+        if (!req) return std::unexpected(req.error());
+        req->purpose = "release.read";
+        req->when    = "the tag read is 404";
+        requests.push_back(*req);
+        return std::optional<nlohmann::json>{};
+    }
+    for (long page = 1; page <= 10; ++page) {
+        Vars list_vars = vars;
+        list_vars["limit"] = "100";
+        list_vars["page"]  = std::to_string(page);
+        auto req = plan(b, backend::Op::releases_list, list_vars);
+        if (!req) return std::unexpected(req.error());
+        req->purpose = "release.read";
+        req->when    = page == 1 ? "the tag read is 404" : std::format("the draft is not on page {}", page - 1);
+        requests.push_back(*req);
+        auto resp = net::send_authed(t, token, *req);
+        if (!resp) {
+            if (resp.error().code == ErrCode::NotFound) return std::optional<nlohmann::json>{};
+            return fallback_failed(resp.error());
+        }
+        auto listed = parse(b, backend::Op::releases_list, resp->body, {});
+        if (!listed) return fallback_failed(listed.error());
+        for (const auto& item : *listed)
+            if (backend::jstr(item, "tag") == backend::jstr(vars, "tag")) return std::optional<nlohmann::json>{item};
+        if (listed->size() < 100) break;
+    }
+    return std::optional<nlohmann::json>{};
+}
+
 // A repository: ensured (design §3.1) — read first; created only when the
 // platform has none. A found repository is never modified.
 // --- the flow verbs run rows (design §4.4) -------------------------------------------
@@ -758,7 +813,7 @@ Result<OpResult> release_create(net::Transport& t, const backend::Backend& b, co
     // carried into the create's body (it was dropped on the way)
     Vars vars{{"owner", std::string(org)}, {"repo", std::string(repo)}, {"tag", std::string(tag)}};
     for (const auto& [k, v] : shape) vars[k] = v;
-    auto found = read_release(t, b, token, vars, out.requests, dry_run, out);
+    auto found = resolve_release(t, b, token, vars, out.requests, dry_run, out);
     if (!found) return std::unexpected(found.error());
     if (dry_run) {
         auto post = plan(b, backend::Op::release_create, vars);
@@ -789,7 +844,7 @@ Result<OpResult> release_get(net::Transport& t, const backend::Backend& b, const
                              std::string_view repo, std::string_view tag, bool dry_run = false) {
     OpResult out;
     Vars     vars{{"owner", std::string(org)}, {"repo", std::string(repo)}, {"tag", std::string(tag)}};
-    auto     found = read_release(t, b, token, vars, out.requests, dry_run, out);
+    auto     found = resolve_release(t, b, token, vars, out.requests, dry_run, out);
     if (!found) return std::unexpected(found.error());
     if (dry_run) return out;
     if (!*found) return std::unexpected(Error{ErrCode::NotFound, std::format("release '{}' not found on {}/{}", tag, org, repo),
@@ -805,7 +860,7 @@ Result<std::pair<OpResult, nlohmann::json>> fetch_release(net::Transport& t, con
                                                            std::string_view repo, std::string_view tag) {
     OpResult out;
     Vars     vars{{"owner", std::string(org)}, {"repo", std::string(repo)}, {"tag", std::string(tag)}};
-    auto     found = read_release(t, b, token, vars, out.requests, false, out);
+    auto     found = resolve_release(t, b, token, vars, out.requests, false, out);
     if (!found) return std::unexpected(found.error());
     if (!*found) return std::unexpected(Error{ErrCode::NotFound, std::format("release '{}' not found on {}/{}", tag, org, repo),
                                               "gitany release list -R " + std::string(org) + "/" + std::string(repo), out.http});
@@ -880,8 +935,25 @@ struct Upload {
     std::string   file;
     std::uint64_t bytes = 0;
     std::string   url;     // the download url the platform stated, else ""
+    std::string   action;  // uploaded | replaced | unchanged
+    std::string   previous_digest;
+    std::uint64_t previous_bytes = 0;
 };
 
+struct AssetUploadOptions {
+    bool replace = false; // --replace: overwrite a same-named asset whose bytes differ
+    bool backup  = true;  // --no-backup turns the recovery path off, explicitly
+};
+
+struct AssetRef {
+    std::string id;
+    std::string name;
+    std::string digest; // normalized: no "sha256:", lowercase; "" when the platform states none
+    std::string url;
+    bool        draft = false; // read through the draft fallback: the bytes need the by-id route
+};
+Result<AssetRef> asset_ref(net::Transport& t, const backend::Backend& b, const auth::ResolvedToken& token, std::string_view org,
+                           std::string_view repo, std::string_view tag, std::string_view file);
 Result<std::string> asset_url(net::Transport& t, const backend::Backend& b, const auth::ResolvedToken& token, std::string_view org,
                               std::string_view repo, std::string_view tag, std::string_view file);
 
@@ -1032,43 +1104,105 @@ std::vector<backend::Request> describe_steps(const backend::Backend& b, const ba
 // url: from the answer, or from the release's list of assets. The steps are
 // the platform's rows (design §4.4); the bytes never carry the credential
 // unless the step says they do (a pre-signed target on another host).
-Result<Upload> asset_upload(net::Transport& t, const backend::Backend& b, const auth::ResolvedToken& token, std::string_view org,
-                            std::string_view repo, std::string_view tag, const std::filesystem::path& path, bool dry_run = false) {
-    if (auto ok = need(b, backend::Op::asset_upload); !ok) return std::unexpected(ok.error());
-    // The size is asked of the file system before a byte is read:
-    // an asset past what a send will hold is refused by name and number, not
-    // held in memory and then reported as truncated.
-    auto length = file_bytes(path);
-    if (!length) return std::unexpected(length.error());
-    if (*length > static_cast<std::uint64_t>(net::max_body_bytes))
-        return std::unexpected(Error{ErrCode::Usage, std::format("{} is {} bytes; an asset is at most {} bytes", path.string(), *length, net::max_body_bytes),
-                                    "a larger file goes up through the platform's own release page"});
-    auto bytes = read_file(path);
-    if (!bytes) return std::unexpected(bytes.error());
-    const std::string file_name = std::filesystem::path(os::fs::generic(path)).filename().string(); // the host's separators, read as such
-    if (file_name.empty() || bytes->empty())
-        return std::unexpected(Error{ErrCode::Usage, std::format("{} is empty or has no name", path.string())});
-    const auto* row = b.row(backend::Op::asset_upload, {});
+// The platform's list of a release's assets: by tag first; a draft release is
+// invisible by tag, so a 404 resolves the release and lists by its id (design
+// §4.2). The row's `when` picks the by-id path.
+Result<nlohmann::json> assets_of_release(net::Transport& t, const backend::Backend& b, const auth::ResolvedToken& token,
+                                         std::string_view org, std::string_view repo, std::string_view tag, bool& draft,
+                                         std::string& release_id) {
+    Vars vars{{"owner", std::string(org)}, {"repo", std::string(repo)}, {"tag", std::string(tag)}, {"limit", "100"}, {"page", "1"}};
+    auto listed = run_op(t, b, token, backend::Op::assets_list, vars, {});
+    if (listed) return std::move(listed->data);
+    if (listed.error().code != ErrCode::NotFound) return std::unexpected(listed.error());
+    OpResult resolved;
+    std::vector<backend::Request> requests;
+    auto release = resolve_release(t, b, token, Vars{{"owner", std::string(org)}, {"repo", std::string(repo)}, {"tag", std::string(tag)}},
+                                   requests, false, resolved);
+    if (!release) return std::unexpected(release.error());
+    if (!*release) return std::unexpected(listed.error());
+    release_id = backend::jstr(**release, "id");
+    if (release_id.empty()) return std::unexpected(listed.error());
+    vars["release_id"] = release_id;
+    auto again = run_op(t, b, token, backend::Op::assets_list, vars, {});
+    if (!again) return std::unexpected(again.error());
+    draft = true;
+    return std::move(again->data);
+}
+
+// The asset a release lists by name, with its id and digest.
+Result<AssetRef> asset_ref(net::Transport& t, const backend::Backend& b, const auth::ResolvedToken& token, std::string_view org,
+                           std::string_view repo, std::string_view tag, std::string_view file) {
+    bool        draft = false;
+    std::string release_id;
+    auto        listed = assets_of_release(t, b, token, org, repo, tag, draft, release_id);
+    if (!listed) return std::unexpected(listed.error());
+    for (const auto& item : *listed) {
+        if (backend::jstr(item, "name") != file) continue;
+        AssetRef ref;
+        ref.id    = backend::jstr(item, "id");
+        ref.name  = backend::jstr(item, "name");
+        ref.url   = backend::jstr(item, "url");
+        ref.draft = draft;
+        auto digest = backend::jstr(item, "digest");
+        if (!digest.empty()) {
+            std::ranges::transform(digest, digest.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            if (digest.starts_with("sha256:")) digest.erase(0, 7);
+            ref.digest = std::move(digest);
+        }
+        return ref;
+    }
+    return std::unexpected(Error{ErrCode::NotFound, std::format("asset '{}' not in release {}", file, tag),
+                                  std::format("gitany asset list -R {}/{} --tag {}", org, repo, tag)});
+}
+
+Result<std::string> asset_url(net::Transport& t, const backend::Backend& b, const auth::ResolvedToken& token, std::string_view org,
+                              std::string_view repo, std::string_view tag, std::string_view file) {
+    auto ref = asset_ref(t, b, token, org, repo, tag, file);
+    if (!ref) return std::unexpected(ref.error());
+    return ref->url;
+}
+
+namespace detail {
+
+// The bytes of an asset already on the release: the draft route when the
+// release is a draft, the plain download otherwise. Used by replace's backup
+// and by a verify that cannot trust a platform digest.
+Result<std::string> fetch_asset(const net::Transport&, const backend::Backend&, const auth::ResolvedToken&, std::string_view,
+                                std::string_view, const AssetRef&);
+
+} // namespace detail
+
+// The steps of one upload: the platform's prepare row (by tag, or by the
+// release id a draft needed) then the bytes. `dry_run` describes the steps
+// instead of sending them.
+Result<Upload> upload_bytes(net::Transport& t, const backend::Backend& b, const auth::ResolvedToken& token,
+                            std::string_view org, std::string_view repo, std::string_view tag, std::string_view release_id,
+                            std::string_view file_name, std::string_view bytes, bool dry_run = false) {
+    Vars vars{{"owner", std::string(org)}, {"repo", std::string(repo)}, {"tag", std::string(tag)}, {"file", std::string(file_name)}};
+    if (!release_id.empty()) vars["release_id"] = std::string(release_id);
+    const auto* row = b.row(backend::Op::asset_upload, vars);
     if (!row || row->steps.empty())
         return std::unexpected(Error{ErrCode::Internal, std::format("{} states no upload steps", b.id()), "this is a bug in the rows"});
-    Vars vars{{"owner", std::string(org)}, {"repo", std::string(repo)}, {"tag", std::string(tag)}, {"file", file_name}};
-    const auto size = bytes->size();
-    (void)dry_run; // the plan of an upload is describe_steps, which the CLI shows
-
+    Upload u;
+    u.file  = std::string(file_name);
+    u.bytes = bytes.size();
+    if (dry_run) {
+        u.action = "planned";
+        return u;
+    }
     std::map<std::string, nlohmann::json, std::less<>> answers;
-    std::string                                        url;
     for (std::size_t i = 0; i < row->steps.size(); ++i) {
         const auto& step = row->steps[i];
         auto        req  = plan_step(b, step, vars, answers);
         if (!req) return std::unexpected(req.error());
         if (step.body == "@file") {
             if (step.content_type.empty()) {
-                auto mp               = net::multipart("file", file_name, *bytes);
+                auto mp                      = net::multipart("file", std::string(file_name), bytes);
                 req->headers["Content-Type"] = mp.content_type;
-                req->body                   = std::move(mp.body);
+                req->body                    = std::move(mp.body);
             } else {
                 req->headers["Content-Type"] = std::string(step.content_type);
-                req->body                    = std::move(*bytes);
+                req->body                    = std::string(bytes);
             }
         }
         auto sent = step.authed ? net::send_authed(t, token, *req) : net::send_plain(t, token, *req);
@@ -1076,22 +1210,223 @@ Result<Upload> asset_upload(net::Transport& t, const backend::Backend& b, const 
         const auto answer = backend::parse_json(sent->body);
         if (!step.name.empty() && answer.is_object()) answers[std::string(step.name)] = answer;
         if (i + 1 == row->steps.size()) {
-            // the last answer names the asset's url, or nothing (then the file's name)
             const auto& named = backend::at_pointer(answer, row->uploaded_url_pointer);
-            url = row->uploaded_url_pointer.empty() ? file_name : (named.is_string() ? named.get<std::string>() : std::string{});
-            if (url.empty()) url = file_name;
+            u.url = row->uploaded_url_pointer.empty() ? std::string(file_name)
+                                                      : (named.is_string() ? named.get<std::string>() : std::string{});
+            if (u.url.empty()) u.url = std::string(file_name);
         }
     }
-    // A platform that answered with a name (not a url) is asked where the asset
-    // now lives; when it does not say, the name is what we report.
-    if (!url.starts_with("http")) {
-        if (auto listed = asset_url(t, b, token, org, repo, tag, file_name)) url = *listed;
+    if (row->uploaded_url_pointer != "/browser_download_url") {
+        auto listed = asset_ref(t, b, token, org, repo, tag, file_name);
+        if (listed && !listed->url.empty()) u.url = listed->url;
     }
-    Upload u;
-    u.file  = file_name;
-    u.bytes = size;
-    u.url   = sanitize::scrub(url);
+    u.url = sanitize::scrub(u.url);
     return u;
+}
+
+namespace detail {
+
+Result<std::string> fetch_asset(net::Transport& t, const backend::Backend& b, const auth::ResolvedToken& token,
+                                std::string_view org, std::string_view repo, const AssetRef& ref) {
+    if (ref.draft) {
+        auto req = b.asset_content(Vars{{"owner", std::string(org)}, {"repo", std::string(repo)}, {"asset_id", ref.id}});
+        if (!req) return std::unexpected(Error{ErrCode::Unsupported, std::format("{} has no route for a draft asset's bytes", b.id()),
+                                                "download it from the platform's release page"});
+        req->expect_redirect = true;
+        auto first = net::send_authed(t, token, *req);
+        if (!first) return std::unexpected(first.error());
+        if (first->status >= 300 && first->status < 400) {
+            const auto loc = first->header("Location");
+            if (loc.empty()) return std::unexpected(Error{ErrCode::Remote, "the draft asset redirected without naming where", "retry"});
+            backend::Request dl{.method = "GET", .url = loc, .follow_redirects = true};
+            auto file = net::send_plain(t, token, dl);
+            if (!file) return std::unexpected(file.error());
+            if (!file->body_complete) return std::unexpected(Error{ErrCode::Remote, "truncated download", "retry"});
+            return std::move(file->body);
+        }
+        return std::move(first->body);
+    }
+    if (ref.url.empty()) return std::unexpected(Error{ErrCode::Remote, "the asset states no download url", "gitany asset list"});
+    backend::Request dl{.method = "GET", .url = ref.url, .follow_redirects = true};
+    auto file = net::send_plain(t, token, dl);
+    if (!file) return std::unexpected(file.error());
+    if (!file->body_complete) return std::unexpected(Error{ErrCode::Remote, "truncated download", "retry"});
+    return std::move(file->body);
+}
+
+} // namespace detail
+
+// Upload with ensure (design §5): the same name and digest is unchanged; a
+// different digest is a conflict unless --replace says so. A replace backs the
+// old bytes up first, re-lists to narrow the race, deletes, uploads and
+// verifies; a failed upload restores the backup and says what happened. The
+// delete/upload window is real and is not promised atomic.
+Result<Upload> asset_upload(net::Transport& t, const backend::Backend& b, const auth::ResolvedToken& token, std::string_view org,
+                            std::string_view repo, std::string_view tag, const std::filesystem::path& path,
+                            bool dry_run = false, AssetUploadOptions opts = {}) {
+    if (auto ok = need(b, backend::Op::asset_upload); !ok) return std::unexpected(ok.error());
+    auto length = file_bytes(path);
+    if (!length) return std::unexpected(length.error());
+    if (*length > static_cast<std::uint64_t>(net::max_body_bytes))
+        return std::unexpected(Error{ErrCode::Usage, std::format("{} is {} bytes; an asset is at most {} bytes", path.string(), *length, net::max_body_bytes),
+                                    "a larger file goes up through the platform's own release page"});
+    auto bytes = read_file(path);
+    if (!bytes) return std::unexpected(bytes.error());
+    const std::string file_name = std::filesystem::path(os::fs::generic(path)).filename().string();
+    if (file_name.empty() || bytes->empty())
+        return std::unexpected(Error{ErrCode::Usage, std::format("{} is empty or has no name", path.string()), "pass the path of the asset to upload"});
+    const auto local_digest = sha256::hash(*bytes).hex();
+
+    // The release and its assets: a draft is read by id, a published one by tag.
+    bool        draft = false;
+    std::string release_id;
+    auto        listed = assets_of_release(t, b, token, org, repo, tag, draft, release_id);
+    if (!listed) return std::unexpected(listed.error());
+
+    std::optional<AssetRef> existing;
+    for (const auto& item : *listed) {
+        if (backend::jstr(item, "name") != file_name) continue;
+        AssetRef ref;
+        ref.id    = backend::jstr(item, "id");
+        ref.name  = backend::jstr(item, "name");
+        ref.url   = backend::jstr(item, "url");
+        ref.draft = draft;
+        auto digest = backend::jstr(item, "digest");
+        if (!digest.empty()) {
+            std::ranges::transform(digest, digest.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            if (digest.starts_with("sha256:")) digest.erase(0, 7);
+            ref.digest = std::move(digest);
+        }
+        existing = std::move(ref);
+        break;
+    }
+
+    if (!existing) {
+        auto up = upload_bytes(t, b, token, org, repo, tag, release_id, file_name, *bytes, dry_run);
+        if (up) up->action = "uploaded";
+        return up;
+    }
+    if (!existing->digest.empty() && existing->digest == local_digest) {
+        Upload u;
+        u.file    = file_name;
+        u.bytes   = bytes->size();
+        u.url     = existing->url;
+        u.action  = "unchanged";
+        return u;
+    }
+    if (!opts.replace)
+        return std::unexpected(Error{ErrCode::Conflict,
+            std::format("asset '{}' already exists on release {} with different bytes", file_name, tag),
+            "pass --replace to overwrite it (the old bytes are backed up), or upload under another name"});
+    if (b.caps().immutable_release)
+        return std::unexpected(Error{ErrCode::Unsupported, std::format("{} marks releases immutable: an asset cannot be replaced", b.id()),
+                                      "publish a new release tag, or replace it from the platform's web UI"});
+    if (!b.row(backend::Op::asset_delete, {{"asset_id", existing->id}}))
+        return std::unexpected(Error{ErrCode::Unsupported, std::format("{} has no asset-delete row", b.id()),
+                                      "replace it from the platform's web UI"});
+    if (existing->id.empty())
+        return std::unexpected(Error{ErrCode::Remote, "the asset list stated no id to replace", "gitany asset list shows what the platform states"});
+    if (dry_run) {
+        Upload u;
+        u.file    = file_name;
+        u.bytes   = bytes->size();
+        u.url     = existing->url;
+        u.action  = "replaced";
+        u.previous_digest = existing->digest;
+        return u;
+    }
+
+    // Back up the old bytes before anything is deleted.
+    std::string backup_path;
+    std::string backup;
+    if (opts.backup) {
+        auto old = detail::fetch_asset(t, b, token, org, repo, *existing);
+        if (!old)
+            return std::unexpected(Error{ErrCode::Conflict,
+                std::format("asset '{}' exists but its old bytes cannot be read ({}); nothing was replaced", file_name, old.error().message),
+                "the old bytes stay reachable; use --no-backup to accept that they will not be recoverable"});
+        backup = std::move(*old);
+        if (!existing->digest.empty() && sha256::hash(backup).hex() != existing->digest)
+            return std::unexpected(Error{ErrCode::Verify, std::format("the backup of '{}' does not match the platform's digest; nothing was replaced", file_name),
+                                          "read the asset with gitany asset list, then retry"});
+        backup_path = (std::filesystem::temp_directory_path() / std::format("gitany-backup-{}-{}", std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()), file_name)).string();
+        std::ofstream out(backup_path, std::ios::binary | std::ios::trunc);
+        out.write(backup.data(), static_cast<std::streamsize>(backup.size()));
+        out.close();
+        std::error_code ec;
+        std::filesystem::permissions(backup_path, std::filesystem::perms::owner_read | std::filesystem::perms::owner_write, std::filesystem::perm_options::replace, ec);
+    }
+
+    // Re-list once, so the delete names the id the decision saw.
+    bool        again_draft = false;
+    std::string again_id;
+    auto        again = assets_of_release(t, b, token, org, repo, tag, again_draft, again_id);
+    if (!again) return std::unexpected(again.error());
+    bool same = false;
+    for (const auto& item : *again) {
+        if (backend::jstr(item, "name") != file_name) continue;
+        auto digest = backend::jstr(item, "digest");
+        std::ranges::transform(digest, digest.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        if (digest.starts_with("sha256:")) digest.erase(0, 7);
+        same = backend::jstr(item, "id") == existing->id && (digest.empty() || existing->digest.empty() || digest == existing->digest);
+        break;
+    }
+    if (!same)
+        return std::unexpected(Error{ErrCode::Conflict, std::format("asset '{}' changed while it was being replaced; nothing was deleted", file_name),
+                                      "read it again, then repeat the replace"});
+
+    auto rollback = [&](const backend::Error& failure) -> Result<Upload> {
+        if (backup.empty()) {
+            if (!backup_path.empty()) std::filesystem::remove(backup_path);
+            Error e = failure;
+            e.uncertain = true;
+            e.message += std::format("; --no-backup: the old bytes are NOT recoverable");
+            return std::unexpected(e);
+        }
+        auto restored = upload_bytes(t, b, token, org, repo, tag, release_id, file_name, backup);
+        if (restored) {
+            if (!backup_path.empty()) std::filesystem::remove(backup_path);
+            Error e = failure;
+            e.message += std::format("; the old bytes were restored from the backup");
+            return std::unexpected(e);
+        }
+        Error e = failure;
+        e.uncertain = true;
+        e.message += std::format("; restoring the old bytes also failed; the backup is at {}", backup_path);
+        return std::unexpected(e);
+    };
+
+    // Delete, upload, verify.
+    Vars del_vars{{"owner", std::string(org)}, {"repo", std::string(repo)}, {"tag", std::string(tag)},
+                  {"asset_id", existing->id}, {"release_id", release_id}};
+    auto del = plan(b, backend::Op::asset_delete, del_vars);
+    if (!del) return std::unexpected(del.error());
+    auto deleted = net::send_authed(t, token, *del);
+    if (!deleted) return rollback(deleted.error());
+
+    auto up = upload_bytes(t, b, token, org, repo, tag, release_id, file_name, *bytes);
+    if (!up) return rollback(up.error());
+
+    // Verify the new bytes: the platform's digest when it states one, else a download.
+    auto check = asset_ref(t, b, token, org, repo, tag, file_name);
+    if (!check) {
+        Error e{ErrCode::Verify, std::format("the new '{}' cannot be read back after upload", file_name), "read it with gitany asset list"};
+        return rollback(e);
+    }
+    bool ok = !check->digest.empty() ? check->digest == local_digest : false;
+    if (check->digest.empty()) {
+        auto downloaded = detail::fetch_asset(t, b, token, org, repo, *check);
+        ok = downloaded && sha256::hash(*downloaded).hex() == local_digest;
+    }
+    if (!ok) {
+        Error e{ErrCode::Verify, std::format("the replaced '{}' does not match the local bytes", file_name), "check the uploaded file"};
+        return rollback(e);
+    }
+    if (!backup_path.empty()) std::filesystem::remove(backup_path);
+    up->action = "replaced";
+    up->previous_digest = existing->digest;
+    up->previous_bytes  = backup.size();
+    return up;
 }
 
 // --- asset verify -----------------------------------------------------------------------
@@ -1140,23 +1475,6 @@ struct VerifyReport {
     }
 };
 
-// Where a release's asset is downloaded from: the platform's own list of the
-// release's assets (the asset.list row), read by the file's name. The asset
-// is not in the list is not_found, with the list named as the remedy.
-Result<std::string> asset_url(net::Transport& t, const backend::Backend& b, const auth::ResolvedToken& token, std::string_view org,
-                              std::string_view repo, std::string_view tag, std::string_view file) {
-    Vars vars{{"owner", std::string(org)}, {"repo", std::string(repo)}, {"tag", std::string(tag)}, {"limit", "100"}, {"page", "1"}};
-    auto listed = run_op(t, b, token, backend::Op::assets_list, vars, {});
-    if (!listed) return std::unexpected(listed.error());
-    for (const auto& item : listed->data)
-        if (backend::jstr(item, "name") == file) {
-            const auto url = backend::jstr(item, "url");
-            if (!url.empty()) return url;
-        }
-    return std::unexpected(Error{ErrCode::NotFound, std::format("asset '{}' not in release {}", file, tag),
-                                  std::format("gitany asset list -R {}/{} --tag {}", org, repo, tag)});
-}
-
 // Download each named asset from the release, hash it, compare with the
 // manifest. The download carries no credential: release assets are public
 // reads, and a public read may hop to a CDN (follow_redirects).
@@ -1168,14 +1486,28 @@ Result<VerifyReport> asset_verify(net::Transport& t, const backend::Backend& b, 
     report.tag     = tag;
     for (const auto& entry : manifest) {
         VerifyRow row{entry.file, entry.expected_sha256, "", entry.expected_xxh64, "", false};
-        auto      url = asset_url(t, b, token, org, repo, tag, entry.file);
-        if (!url) {
+        auto      ref = asset_ref(t, b, token, org, repo, tag, entry.file);
+        if (!ref) {
+            report.rows.push_back(std::move(row));
+            continue;
+        }
+        // The platform's own digest is a proof without the bytes (and the only
+        // read a draft allows anonymously): compare it when it is stated.
+        if (!entry.expected_sha256.empty() && !ref->digest.empty()) {
+            row.actual_sha256 = ref->digest;
+            row.match         = ref->digest == entry.expected_sha256;
+            report.rows.push_back(std::move(row));
+            continue;
+        }
+        if (ref->url.empty()) {
             report.rows.push_back(std::move(row));
             continue;
         }
         backend::Request dl;
+
+        const auto& url = ref->url;
         dl.method           = "GET";
-        dl.url              = *url;
+        dl.url              = url;
         dl.follow_redirects = true;
         auto file           = net::send_plain(t, token, dl);
         if (!file || !file->body_complete) {
@@ -1200,21 +1532,52 @@ Result<VerifyReport> asset_verify(net::Transport& t, const backend::Backend& b, 
 Result<std::uint64_t> asset_download(net::Transport& t, const backend::Backend& b, const auth::ResolvedToken& token,
                                      std::string_view org, std::string_view repo, std::string_view tag,
                                      std::string_view name, const std::filesystem::path& out) {
-    auto url = asset_url(t, b, token, org, repo, tag, name);
-    if (!url) return std::unexpected(url.error());
-    backend::Request dl;
-    dl.method           = "GET";
-    dl.url              = *url;
-    dl.follow_redirects = true;
-    auto file           = net::send_plain(t, token, dl);
-    if (!file) return std::unexpected(file.error());
-    if (!file->body_complete) return std::unexpected(Error{ErrCode::Remote, "truncated download", "retry"});
+    auto ref = asset_ref(t, b, token, org, repo, tag, name);
+    if (!ref) return std::unexpected(ref.error());
+    std::string bytes;
+    if (ref->draft && !ref->id.empty()) {
+        // A draft asset: the credential goes to the API host, the 302's
+        // Location is fetched without it (design §4.2). The token never
+        // reaches the web host.
+        auto req = b.asset_content(Vars{{"owner", std::string(org)}, {"repo", std::string(repo)}, {"asset_id", ref->id}});
+        if (!req) return std::unexpected(Error{ErrCode::Unsupported,
+            std::format("{} has no route for a draft asset's bytes", b.id()),
+            "download it from the platform's release page, or use `gitany api`"});
+        req->expect_redirect = true;
+        auto first = net::send_authed(t, token, *req);
+        if (!first) return std::unexpected(first.error());
+        if (first->status >= 300 && first->status < 400) {
+            const auto loc = first->header("Location");
+            if (loc.empty()) return std::unexpected(Error{ErrCode::Remote, "the draft asset redirected without naming where", "retry"});
+            backend::Request dl;
+            dl.method           = "GET";
+            dl.url              = loc;
+            dl.follow_redirects = true;
+            auto file           = net::send_plain(t, token, dl);
+            if (!file) return std::unexpected(file.error());
+            if (!file->body_complete) return std::unexpected(Error{ErrCode::Remote, "truncated download", "retry"});
+            bytes = std::move(file->body);
+        } else {
+            if (!first->body_complete) return std::unexpected(Error{ErrCode::Remote, "truncated download", "retry"});
+            bytes = std::move(first->body);
+        }
+    } else {
+        if (ref->url.empty()) return std::unexpected(Error{ErrCode::NotFound, std::format("asset '{}' states no download url", name), "gitany asset list"});
+        backend::Request dl;
+        dl.method           = "GET";
+        dl.url              = ref->url;
+        dl.follow_redirects = true;
+        auto file           = net::send_plain(t, token, dl);
+        if (!file) return std::unexpected(file.error());
+        if (!file->body_complete) return std::unexpected(Error{ErrCode::Remote, "truncated download", "retry"});
+        bytes = std::move(file->body);
+    }
     std::error_code ec;
     if (out.has_parent_path()) std::filesystem::create_directories(out.parent_path(), ec);
     std::ofstream o(out, std::ios::binary | std::ios::trunc);
     if (!o) return std::unexpected(Error{ErrCode::Usage, std::format("cannot write {}", out.string()), "pass a writable --out path"});
-    o.write(file->body.data(), static_cast<std::streamsize>(file->body.size()));
-    return static_cast<std::uint64_t>(file->body.size());
+    o.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+    return static_cast<std::uint64_t>(bytes.size());
 }
 
 // A run's log: the raw bytes of one request (design §3.1). The authed hop
@@ -1380,6 +1743,8 @@ struct MirrorStep {
     std::string pool;            // v1.1: the pool the step draws from ("" = the scope's default)
     std::string account;         // v1.1: a named account (wins over pool)
     long        after = -1;      // v1.1: the step index this one follows, -1 = none
+    bool        replace = false; // this asset may overwrite a same-named one with different bytes
+    bool        replace_set = false; // the plan stated it, so the top-level --replace does not override it
 };
 
 // plan.json: [{"platform":"gitcode","org":"o","repo":"r","tag":"v1",
@@ -1431,6 +1796,10 @@ Result<std::vector<MirrorStep>> parse_plan(std::string_view text) {
             s.expected_sha256 = backend::jstr(a, "sha256");
             s.expected_xxh64  = backend::jstr(a, "xxh64");
             s.local_path      = backend::jstr(a, "path");
+            if (a.contains("replace") && a["replace"].is_boolean()) {
+                s.replace     = a["replace"].get<bool>();
+                s.replace_set = true;
+            }
             steps.push_back(std::move(s));
         }
     }
@@ -1448,7 +1817,8 @@ Result<std::string> run_step(net::Transport& t, const backend::Backend& b, const
         return std::string("release ensured");
     }
     if (!step.local_path.empty()) {
-        auto up = asset_upload(t, b, token, step.org, step.repo, step.tag, step.local_path);
+        auto up = asset_upload(t, b, token, step.org, step.repo, step.tag, step.local_path, false,
+                               AssetUploadOptions{.replace = step.replace});
         if (!up) return std::unexpected(up.error());
         if (!step.expected_sha256.empty()) {
             const ManifestEntry e{step.file, step.expected_sha256, step.expected_xxh64};
@@ -1456,7 +1826,7 @@ Result<std::string> run_step(net::Transport& t, const backend::Backend& b, const
             if (!v) return std::unexpected(v.error());
             if (!v->all_match()) return std::unexpected(Error{ErrCode::Verify, "uploaded, verify mismatch", "check the built artifact"});
         }
-        return "uploaded";
+        return up->action.empty() ? "uploaded" : up->action;
     }
     const ManifestEntry e{step.file, step.expected_sha256, step.expected_xxh64};
     auto                v = asset_verify(t, b, token, step.org, step.repo, step.tag, std::span(&e, 1));

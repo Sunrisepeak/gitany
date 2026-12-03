@@ -51,6 +51,7 @@ LOCK = threading.Lock()
 SEEN = {}  # token -> requests so far (the tired behaviours count)
 RATE_LIMITED = set()  # tokens that got a 429, for a case to count them
 LINKS = []  # gitlab: the release links made in this run — the list starts empty
+GITCODE_UPLOADED = []  # gitcode: assets this run put on a release
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -220,6 +221,12 @@ class Handler(BaseHTTPRequestHandler):
                                               "header Authorization: %s; your token %s was refused" % (path, cred, cred, cred)})
         # --- the pre-signed upload hop and the CDN hop (no credential travels on these)
         elif method == "PUT" and path.startswith("/put/"):
+            name = path[len("/put/"):]
+            if name:
+                with LOCK:
+                    GITCODE_UPLOADED.append({"id": 60 + len(GITCODE_UPLOADED), "name": name,
+                                             "size": int(self.headers.get("Content-Length") or 0),
+                                             "browser_download_url": base + "/dl/" + name})
             self.reply(200, b"", "text/plain")
         elif path.startswith("/elsewhere"):
             self.json_reply(200, {"stolen": cred})
@@ -370,6 +377,8 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 rid, name = known[tag]
                 assets = [{"id": 9, "name": "a.tar.gz", "size": len(PAYLOAD), "browser_download_url": base + "/dl/a.tar.gz"}]
+                with LOCK:
+                    assets += list(GITCODE_UPLOADED)
                 self.json_reply(200, {"tag_name": tag, "id": rid, "name": name, "created_at": "2026-11-30T18:49:28+08:00",
                                       "html_url": base + "/o/r/releases/" + tag, "assets": assets}, h)
         elif "/releases/" in path and method == "DELETE":

@@ -427,6 +427,8 @@ private:
         {backend::Op::compare, backend::Support::unsupported, "gitcode publishes no compare endpoint"},
         {backend::Op::repo_archive, backend::Support::unsupported, "gitcode publishes no archive endpoint: a repository is archived from its web UI"},
         {backend::Op::pr_close, backend::Support::unsupported, "nothing verified says a pull request can be closed through the API; close it from the web UI"},
+        {backend::Op::pr_files, backend::Support::planned, "no pull request files endpoint is verified on this platform; `gitany api` can call one if the instance publishes it"},
+        {backend::Op::pr_reviews, backend::Support::planned, "no pull request review-state endpoint is verified on this platform; `gitany api` can call one if the instance publishes it"},
         {backend::Op::pr_reopen, backend::Support::unsupported, "nothing verified says a pull request can be reopened through the API; reopen it from the web UI"},
         {backend::Op::release_delete, backend::Support::unsupported, "gitcode publishes no release-delete API: a release is deleted from the web UI, or a corrected one is published under a new tag"},
         // measured with a credential (design §3.1, probed 2026-12-03): search/code

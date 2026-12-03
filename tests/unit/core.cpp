@@ -11,6 +11,7 @@ import gitany.backend;
 import gitany.core;
 import gitany.net;
 import gitany.output;
+import gitany.sha256;
 
 using namespace gitany::backend;
 // A `<<` operand is evaluated before expect() sees the condition, so a message
@@ -355,13 +356,13 @@ UTest core_suite{"core", [] {
         expect(eq(r->data["action"], std::string("found")));
         expect(eq(r->data["id"], std::string("77")));
         Fake t2;
-        t2.script = {fail(404, R"({"message":"Not Found Release"})"), ok(R"({"tag_name":"v2","id":"78","name":"v2","body":""})")};
+        t2.script = {fail(404, R"({"message":"Not Found Release"})"), ok("[]"), ok(R"({"tag_name":"v2","id":"78","name":"v2","body":""})")};
         auto r2 = gitany::core::release_create(t2, *b, tok(), "o", "r", "v2", {{"title", "One"}, {"body", "the notes"}});
         expect(static_cast<bool>(r2));
-        expect(eq(t2.sent.size(), std::size_t{2}));
-        expect(eq(t2.sent[1].method, std::string("POST")));
+        expect(eq(t2.sent.size(), std::size_t{3}));
+        expect(eq(t2.sent[2].method, std::string("POST")));
         // what the user asked the release to be reaches the platform (it was dropped on the way)
-        expect(eq(t2.sent[1].body, std::string(R"({"body":"the notes","name":"One","tag_name":"v2"})"))) << t2.sent[1].body;
+        expect(eq(t2.sent[2].body, std::string(R"({"body":"the notes","name":"One","tag_name":"v2"})"))) << t2.sent[2].body;
         expect(eq(r2->data["action"], std::string("created")));
     };
 
@@ -376,11 +377,11 @@ UTest core_suite{"core", [] {
         expect(eq(t.sent[1].url, std::string("https://api.github.com/repos/o/r/releases/77")));
         expect(eq(t.sent[1].method, std::string("DELETE")));
         Fake t2;
-        t2.script = {fail(404, "{}")};
+        t2.script = {fail(404, "{}"), ok("[]")};
         auto r2 = gitany::core::release_delete(t2, *b, tok(), "o", "r", "nope");
         expect(!r2);
         expect(eq(r2.error().code, ErrCode::NotFound));
-        expect(eq(t2.sent.size(), std::size_t{1})) << "nothing deleted on a name alone";
+        expect(eq(t2.sent.size(), std::size_t{2})) << "the tag read and the fallback list; nothing was deleted";
         auto gc = gitany::backend::make("gitcode");
         auto r3 = gitany::core::release_delete(t, *gc, tok(), "o", "r", "v1");
         expect(!r3);
@@ -429,7 +430,9 @@ UTest core_suite{"core", [] {
     "upload asks where the bytes go, then PUTs them there without the credential"_test = [] {
         no_retries();
         Fake t;
-        t.script = {ok(R"({"url":"https://obs.example.com/put/a.tar.gz?Signature=abc","headers":{"x-obs-acl":"public-read"}})"), ok(""), ok(R"({"tag_name":"v1","id":"77","assets":[{"name":"a.tar.gz","browser_download_url":"https://dl.example.com/a.tar.gz"}]})")};
+        t.script = {ok(R"({"tag_name":"v1","id":"77","assets":[]})"),
+                    ok(R"({"url":"https://obs.example.com/put/a.tar.gz?Signature=abc","headers":{"x-obs-acl":"public-read"}})"), ok(""),
+                    ok(R"({"tag_name":"v1","id":"77","assets":[{"name":"a.tar.gz","browser_download_url":"https://dl.example.com/a.tar.gz"}]})")};
         auto b = gitany::backend::make("gitcode");
         std::filesystem::path dir  = std::filesystem::temp_directory_path() / "gitany-core-upload-test";
         std::filesystem::create_directories(dir);
@@ -439,11 +442,11 @@ UTest core_suite{"core", [] {
         std::error_code ec;
         std::filesystem::remove_all(dir, ec);
         expect(fatal(static_cast<bool>(up))) << why(up);
-        expect(eq(t.sent.size(), std::size_t{3}));
-        expect(eq(t.sent[1].url, std::string("https://obs.example.com/put/a.tar.gz?Signature=abc")));
-        expect(!t.sent[1].headers.count("Authorization")) << "the pre-signed hop carries no credential";
-        expect(eq(t.sent[1].headers.at("x-obs-acl"), std::string("public-read")));
-        expect(eq(t.sent[1].body, std::string("the bytes")));
+        expect(eq(t.sent.size(), std::size_t{4}));
+        expect(eq(t.sent[2].url, std::string("https://obs.example.com/put/a.tar.gz?Signature=abc")));
+        expect(!t.sent[2].headers.count("Authorization")) << "the pre-signed hop carries no credential";
+        expect(eq(t.sent[2].headers.at("x-obs-acl"), std::string("public-read")));
+        expect(eq(t.sent[2].body, std::string("the bytes")));
         expect(eq(up->url, std::string("https://dl.example.com/a.tar.gz")));
     };
 
@@ -459,12 +462,13 @@ UTest core_suite{"core", [] {
         // the request's own, a name that is not a header name is not a header
         {
             Fake t;
-            t.script = {ok(R"({"url":"https://obs.example.com/put","headers":{"x-obs-acl":"public-read","Host":"evil.example","content-length":"1","Transfer-Encoding":"chunked","Connection":"close","Cookie":"a=b","Bad Name":"v","X-Ok":"1"}})"),
+            t.script = {ok(R"({"tag_name":"v1","id":"77","assets":[]})"),
+                        ok(R"({"url":"https://obs.example.com/put","headers":{"x-obs-acl":"public-read","Host":"evil.example","content-length":"1","Transfer-Encoding":"chunked","Connection":"close","Cookie":"a=b","Bad Name":"v","X-Ok":"1"}})"),
                         ok(""), ok(R"({"tag_name":"v1","id":"77","assets":[]})")};
             auto up = gitany::core::asset_upload(t, *b, tok(), "o", "r", "v1", file);
             expect(fatal(static_cast<bool>(up))) << why(up);
-            expect(fatal(eq(t.sent.size(), std::size_t{3})));
-            const auto& put = t.sent[1].headers;
+            expect(fatal(eq(t.sent.size(), std::size_t{4})));
+            const auto& put = t.sent[2].headers;
             expect(eq(put.at("x-obs-acl"), std::string("public-read")));
             expect(eq(put.at("X-Ok"), std::string("1")));
             for (const std::string name : {"host", "content-length", "transfer-encoding", "connection", "cookie", "Bad Name"})
@@ -474,22 +478,24 @@ UTest core_suite{"core", [] {
         {
             // a platform answer that names the credential header is hostile: the step is refused, nothing is sent
             Fake t;
-            t.script = {ok(R"({"url":"https://obs.example.com/put","headers":{"Authorization":"Bearer someone-elses"}})")};
+            t.script = {ok(R"({"tag_name":"v1","id":"77","assets":[]})"),
+                        ok(R"({"url":"https://obs.example.com/put","headers":{"Authorization":"Bearer someone-elses"}})")};
             auto up = gitany::core::asset_upload(t, *b, tok(), "o", "r", "v1", file);
             expect(fatal(!up)) << "the step is refused";
             expect(eq(up.error().code, ErrCode::Remote)) << up.error().message;
             expect(up.error().message.find("Authorization") != std::string::npos) << up.error().message;
-            expect(eq(t.sent.size(), std::size_t{1})) << "the prepare request alone was sent";
+            expect(eq(t.sent.size(), std::size_t{2})) << "the list and the prepare; nothing was put";
         }
         {
             // a line break in an answer-named header's value would start a header of
             // the answer's choosing on the credential-free hop
             Fake t;
-            t.script = {ok(R"({"url":"https://obs.example.com/put","headers":{"X-Ok":"1\r\nAuthorization: Bearer x"}})")};
+            t.script = {ok(R"({"tag_name":"v1","id":"77","assets":[]})"),
+                        ok(R"({"url":"https://obs.example.com/put","headers":{"X-Ok":"1\r\nAuthorization: Bearer x"}})")};
             auto up = gitany::core::asset_upload(t, *b, tok(), "o", "r", "v1", file);
             expect(fatal(!up)) << "the step is refused";
             expect(up.error().message.find("line break") != std::string::npos) << up.error().message;
-            expect(eq(t.sent.size(), std::size_t{1})) << "the prepare request alone was sent";
+            expect(eq(t.sent.size(), std::size_t{2})) << "the list and the prepare; nothing was put";
         }
         // an asset past what a send holds is refused before a byte is read
         {
@@ -522,18 +528,20 @@ UTest core_suite{"core", [] {
         t.secret       = token;
         t.allowed_hosts = {"gitlab.com"};
         Fake fake;
-        fake.script = {ok(R"({"id":7,"url":"/uploads/3f2a91c0/a.tar.gz","full_path":"/-/project/5/uploads/3f2a91c0/a.tar.gz"})"),
-                       ok(R"({"id":3,"name":"a.tar.gz","url":"https://gitlab.com/-/project/5/uploads/3f2a91c0/a.tar.gz"})")};
+        fake.script = {ok("[]"),
+                       ok(R"({"id":7,"url":"/uploads/3f2a91c0/a.tar.gz","full_path":"/-/project/5/uploads/3f2a91c0/a.tar.gz"})"),
+                       ok(R"({"id":3,"name":"a.tar.gz","url":"https://gitlab.com/-/project/5/uploads/3f2a91c0/a.tar.gz"})"),
+                       ok(R"([{"id":3,"name":"a.tar.gz","url":"https://gitlab.com/-/project/5/uploads/3f2a91c0/a.tar.gz"}])")};
         auto b  = gitany::backend::make("gitlab");
         auto up = gitany::core::asset_upload(fake, *b, t, "o", "r", "v1", file);
         std::error_code ec;
         fs::remove_all(dir, ec);
         expect(fatal(static_cast<bool>(up))) << why(up);
-        expect(eq(fake.sent.size(), std::size_t{2})) << "the bytes, then the link";
-        expect(eq(fake.sent[0].url, std::string("https://gitlab.com/api/v4/projects/o%2Fr/uploads")));
-        expect(eq(fake.sent[1].url, std::string("https://gitlab.com/api/v4/projects/o%2Fr/releases/v1/assets/links")));
-        expect(eq(fake.sent[1].headers.at("PRIVATE-TOKEN"), token)) << "the link is made with the credential";
-        expect(eq(fake.sent[1].body, std::string(R"({"name":"a.tar.gz","url":"https://gitlab.com/-/project/5/uploads/3f2a91c0/a.tar.gz"})"))) << fake.sent[1].body;
+        expect(eq(fake.sent.size(), std::size_t{4})) << "the list, the bytes, the link, the read-back";
+        expect(eq(fake.sent[1].url, std::string("https://gitlab.com/api/v4/projects/o%2Fr/uploads")));
+        expect(eq(fake.sent[2].url, std::string("https://gitlab.com/api/v4/projects/o%2Fr/releases/v1/assets/links")));
+        expect(eq(fake.sent[2].headers.at("PRIVATE-TOKEN"), token)) << "the link is made with the credential";
+        expect(eq(fake.sent[2].body, std::string(R"({"name":"a.tar.gz","url":"https://gitlab.com/-/project/5/uploads/3f2a91c0/a.tar.gz"})"))) << fake.sent[2].body;
         expect(eq(up->url, std::string("https://gitlab.com/-/project/5/uploads/3f2a91c0/a.tar.gz"))) << "the link's answer names the asset";
     };
 
@@ -551,15 +559,17 @@ UTest core_suite{"core", [] {
         t.allowed_hosts = {"gitlab.com"};
         Fake fake;
         // the answer's path closes the string and opens a member: raw, it would have made the body the answer's
-        fake.script = {ok(R"({"url":"/uploads/x","full_path":"/-/project/5/uploads/x\",\"admin\":\"1","path":""})"),
-                       ok(R"({"id":3,"name":"a.tar.gz","url":"https://gitlab.com/x"})")};
+        fake.script = {ok("[]"),
+                       ok(R"({"url":"/uploads/x","full_path":"/-/project/5/uploads/x\",\"admin\":\"1","path":""})"),
+                       ok(R"({"id":3,"name":"a.tar.gz","url":"https://gitlab.com/x"})"),
+                       ok(R"([{"id":3,"name":"a.tar.gz","url":"https://gitlab.com/x"}])")};
         auto b  = gitany::backend::make("gitlab");
         auto up = gitany::core::asset_upload(fake, *b, t, "o", "r", "v1", file);
         std::error_code ec;
         fs::remove_all(dir, ec);
         expect(fatal(static_cast<bool>(up))) << why(up);
-        expect(fatal(eq(fake.sent.size(), std::size_t{2}))) << "the bytes, then the link";
-        const auto link = nlohmann::json::parse(fake.sent[1].body);
+        expect(fatal(eq(fake.sent.size(), std::size_t{4}))) << "list, bytes, link, read-back";
+        const auto link = nlohmann::json::parse(fake.sent[2].body);
         expect(eq(link.at("url").get<std::string>(), std::string(R"j(https://gitlab.com/-/project/5/uploads/x","admin":"1)j"))) << fake.sent[1].body;
         expect(eq(link.size(), std::size_t{2})) << fake.sent[1].body << ": the answer opened no member";
     };
@@ -617,5 +627,68 @@ UTest core_suite{"core", [] {
         expect(eq(rl.reset_epoch, std::optional<long long>{1796097127}));
         auto none = gitany::net::rate_limit_state(*gitany::backend::find("gitcode"), resp);
         expect(!none.remaining) << "gitcode states none in the registry";
+    };
+
+    "a draft release is found by the release list, and a fallback failure keeps the 404"_test = [] {
+        no_retries();
+        Fake t;
+        t.script = {fail(404, R"({"message":"Not Found"})"),
+                    ok(R"([{"id":77,"tag_name":"v1","draft":true,"name":"draft"}])")};
+        auto b = gitany::backend::make("github");
+        gitany::core::OpResult out;
+        std::vector<Request> requests;
+        auto found = gitany::core::resolve_release(t, *b, tok(), repo({{"tag", "v1"}}), requests, false, out);
+        expect(fatal(found.has_value())) << why(found);
+        expect(fatal(found->has_value()));
+        expect(eq((*found)->at("draft").get<bool>(), true));
+        expect(eq((*found)->at("id"), std::string("77")));
+        expect(eq(requests.size(), std::size_t{2})) << "the tag read, then one list page";
+        expect(eq(requests[1].url.find("/releases?per_page=100&page=1") != std::string::npos, true)) << requests[1].url;
+
+        Fake tired;
+        tired.script = {fail(404, "{}"), fail(429, "{}")};
+        gitany::core::OpResult degraded;
+        std::vector<Request> more;
+        auto none = gitany::core::resolve_release(tired, *b, tok(), repo({{"tag", "v1"}}), more, false, degraded);
+        expect(fatal(none.has_value()));
+        expect(!none->has_value()) << "the 404 stands";
+        expect(eq(degraded.degradations.empty(), false)) << "the fallback says why it did not run";
+    };
+
+    "an upload is ensured: same digest unchanged, different digest conflict, --replace marked"_test = [] {
+        no_retries();
+        namespace fs = std::filesystem;
+        const fs::path dir = fs::temp_directory_path() / "gitany-core-ensure-test";
+        fs::create_directories(dir);
+        const fs::path file = dir / "a.tar.gz";
+        { std::ofstream out(file, std::ios::binary); out << "the bytes"; }
+        const auto digest = gitany::sha256::hash("the bytes").hex();
+        auto b = gitany::backend::make("github");
+
+        Fake same;
+        same.script = {ok(std::format(R"({{"assets":[{{"id":9,"name":"a.tar.gz","digest":"sha256:{}","browser_download_url":"https://dl/a.tar.gz"}}]}})", digest))};
+        auto unchanged = gitany::core::asset_upload(same, *b, tok(), "o", "r", "v1", file);
+        expect(fatal(static_cast<bool>(unchanged))) << why(unchanged);
+        expect(eq(unchanged->action, std::string("unchanged")));
+        expect(eq(same.sent.size(), std::size_t{1})) << "zero writes";
+
+        Fake different;
+        different.script = {ok(R"({"assets":[{"id":9,"name":"a.tar.gz","digest":"sha256:0000","browser_download_url":"https://dl/a.tar.gz"}]})")};
+        auto conflict = gitany::core::asset_upload(different, *b, tok(), "o", "r", "v1", file);
+        expect(fatal(!conflict));
+        expect(eq(conflict.error().code, ErrCode::Conflict));
+        expect(conflict.error().remedy.find("--replace") != std::string::npos) << conflict.error().remedy;
+        expect(eq(different.sent.size(), std::size_t{1})) << "conflict before a write";
+
+        different.script = {ok(R"({"assets":[{"id":9,"name":"a.tar.gz","digest":"sha256:0000","browser_download_url":"https://dl/a.tar.gz"}]})"),
+                            ok(R"({"assets":[{"id":9,"name":"a.tar.gz","digest":"sha256:0000","browser_download_url":"https://dl/a.tar.gz"}]})"),
+                            ok(""), ok(R"({"upload_url":"https://api.github.com/repos/o/r/releases/1/assets{?name}"})"),
+                            ok(R"({"browser_download_url":"https://dl/a.tar.gz"})"),
+                            ok(std::format(R"({{"assets":[{{"id":10,"name":"a.tar.gz","digest":"sha256:{}","browser_download_url":"https://dl/a.tar.gz"}}]}})", digest))};
+        auto replaced = gitany::core::asset_upload(different, *b, tok(), "o", "r", "v1", file, false,
+                                                   gitany::core::AssetUploadOptions{.replace = true, .backup = false});
+        expect(fatal(static_cast<bool>(replaced))) << why(replaced);
+        expect(eq(replaced->action, std::string("replaced")));
+        fs::remove_all(dir);
     };
 }};

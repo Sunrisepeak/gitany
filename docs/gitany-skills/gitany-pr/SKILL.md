@@ -30,8 +30,17 @@ $ gitany pr create --head feature/x --base main --title "x" --body "what changed
 - `pr edit` takes `--title`, `--body`, `--body-file` — at least one; `pr comment` takes
   `--body` or `--body-file`. Keep long prose out of argv: `--body-file -` reads stdin.
 - `pr labels N --labels a,b` adds labels; the labels themselves are `gitany label --agent-skill-doc`'s.
+- `pr get N` carries `draft`, `mergeable`, `merge_state`, `files_changed` and `commits` beside the
+  discussion fields; a null means the platform has not said, never false. A list states only `draft`.
+- `pr files N` lists the changed files (`path`, `previous_path`, `status`, `additions`, `deletions`,
+  `changes`); `pr reviews N` lists review state (`user`, `state`, `submitted_at`, `body`). Comments
+  are the discussion; reviews are state.
 - `pr merge N --method squash` picks the way where the platform has more than one (GitHub: merge,
   squash, rebase; GitLab: merge, squash); a platform that states one way refuses the others by name.
+- `pr merge` reads the request first: a draft, a merged/closed one, a conflict/blocked/behind
+  state, or an unset mergeability is refused before the merge. `--wait-mergeable S` re-reads every
+  2 s while the platform is still computing; a platform that states no mergeability is left to decide
+  (and refuses `--wait-mergeable` by name).
 - `pr merge N --expect-head <sha>` reads the request first and merges nothing when its head is
   another commit (exit 8): the change moved since it was read.
 - `pr merge N --subject <text> --body <text>` name the commit the merge lands (GitHub's

@@ -72,6 +72,12 @@ constexpr Step upload_steps[]{
     {.name = "put", .method = "POST", .query = "name={file}", .body = "@file", .content_type = "application/octet-stream",
      .url_from = "prepare./upload_url", .url_cut = "{"},
 };
+constexpr Step upload_steps_by_id[]{
+    {.name = "prepare", .method = "GET", .path = "repos/{owner}/{repo}/releases/{release_id}", .headers = accept},
+    {.name = "put", .method = "POST", .query = "name={file}", .body = "@file", .content_type = "application/octet-stream",
+     .url_from = "prepare./upload_url", .url_cut = "{"},
+};
+constexpr Header asset_content_headers[]{{"Accept", "application/octet-stream"}};
 
 // [{name, commit:{sha}, protected}] — tags and branches.
 constexpr FieldMap ref_fields[] = {
@@ -107,6 +113,7 @@ constexpr FieldMap asset_fields[] = {
     {"id", "/id", id},
     {"name", "/name", text},
     {"size", "/size", size},
+    {"digest", "/digest", text},
     {"url", "/browser_download_url", text},
 };
 // A pull request or an issue: one shape (REST › Pull requests / Issues).
@@ -126,6 +133,43 @@ constexpr FieldMap discussion_fields[] = {
     {"url", "/html_url", text},
     {"created_at", "/created_at", rfc3339},
     {"updated_at", "/updated_at", rfc3339},
+    {"body", "/body", text},
+};
+// The review surface: the discussion shape plus what a get reports. A list
+// states only `draft`; the rest stay null (never false).
+constexpr FieldMap pr_fields[] = {
+    {"id", "/id", id},
+    {"number", "/number", id},
+    {"title", "/title", text},
+    {"state", "/state", state},
+    {"user", "/user/login", text},
+    {"head", "/head/ref", text},
+    {"base", "/base/ref", text},
+    {"head_sha", "/head/sha", text},
+    {"merged", "/merged_at", present},
+    {"draft", "/draft", boolean},
+    {"mergeable", "/mergeable", boolean},
+    {"merge_state", "/mergeable_state|/mergeable", merge_state},
+    {"files_changed", "/changed_files", number},
+    {"commits", "/commits", number},
+    {"labels", "/labels", names},
+    {"url", "/html_url", text},
+    {"created_at", "/created_at", rfc3339},
+    {"updated_at", "/updated_at", rfc3339},
+    {"body", "/body", text},
+};
+constexpr FieldMap file_fields[] = {
+    {"path", "/filename", text},
+    {"previous_path", "/previous_filename", text},
+    {"status", "/status", text},
+    {"additions", "/additions", number},
+    {"deletions", "/deletions", number},
+    {"changes", "/changes", number},
+};
+constexpr FieldMap review_fields[] = {
+    {"user", "/user/login", text},
+    {"state", "/state", review_state},
+    {"submitted_at", "/submitted_at", rfc3339},
     {"body", "/body", text},
 };
 constexpr FieldMap repo_fields[] = {
@@ -263,6 +307,11 @@ public:
     // Not measured: the shapes are the reference's.
     std::span<const OpSpec> ops() const override { return rows_; }
     std::span<const backend::SupportDecl> support() const override { return unsupported_; }
+    std::optional<Request> asset_content(const Vars& v) const override {
+        Request r = request("GET", repo_path(v) + "/releases/assets/" + std::string(url_encode(var(v, "asset_id"))), false);
+        r.headers[std::string(rows::asset_content_headers[0].name)] = std::string(rows::asset_content_headers[0].value);
+        return r;
+    }
 
 private:
     // A GET to `path` (already encoded) with `query` rendered from the vars.
@@ -338,7 +387,11 @@ private:
              .fields = rows::release_fields, .headers = rows::accept},
             // Releases › Get a release by tag name: the assets are the release's `assets`.
             {.op = Op::assets_list, .method = "GET", .path = "repos/{owner}/{repo}/releases/tags/{tag}",
-             .items = "/assets", .fields = rows::asset_fields, .headers = rows::accept},
+             .items = "/assets", .fields = rows::asset_fields, .headers = rows::accept, .when = "!release_id"},
+            // A draft release is invisible by tag; its assets are read by the id the
+            // release list fallback found (design §4.2).
+            {.op = Op::assets_list, .method = "GET", .path = "repos/{owner}/{repo}/releases/{release_id}/assets",
+             .query = rows::list_query, .page = link_next, .fields = rows::asset_fields, .headers = rows::accept, .when = "release_id"},
             // Release assets › Delete a release asset: DELETE /releases/assets/{id}.
             {.op = Op::asset_delete, .method = "DELETE", .path = "repos/{owner}/{repo}/releases/assets/{asset_id}",
              .headers = rows::accept},
@@ -354,14 +407,21 @@ private:
             // Release assets › Upload: the release object names the asset endpoint as a uri
             // template (".../assets{?name,label}"); the bytes go there, to another host,
             // without the credential (rows::upload_steps).
-            {.op = Op::asset_upload, .steps = rows::upload_steps, .uploaded_url_pointer = "/browser_download_url"},
+            {.op = Op::asset_upload, .when = "!release_id", .steps = rows::upload_steps, .uploaded_url_pointer = "/browser_download_url"},
+            {.op = Op::asset_upload, .when = "release_id", .steps = rows::upload_steps_by_id, .uploaded_url_pointer = "/browser_download_url"},
             // Pull requests › List pull requests; `state` is open | closed | all.
             {.op = Op::pr_list, .method = "GET", .path = "repos/{owner}/{repo}/pulls",
              .query = "per_page={#limit}&page={#page}&state={state}", .page = link_next,
-             .fields = rows::discussion_fields, .post = Post::pr_state, .headers = rows::accept},
+             .fields = rows::pr_fields, .post = Post::pr_state, .headers = rows::accept},
             // Pull requests › Get a pull request.
             {.op = Op::pr_get, .method = "GET", .path = "repos/{owner}/{repo}/pulls/{number}",
-             .fields = rows::discussion_fields, .post = Post::pr_state, .headers = rows::accept},
+             .fields = rows::pr_fields, .post = Post::pr_state, .headers = rows::accept},
+            // Pull requests › List a pull request's files (the patch itself is not output).
+            {.op = Op::pr_files, .method = "GET", .path = "repos/{owner}/{repo}/pulls/{number}/files",
+             .query = rows::list_query, .page = link_next, .fields = rows::file_fields, .headers = rows::accept},
+            // Pull requests › List a pull request's reviews.
+            {.op = Op::pr_reviews, .method = "GET", .path = "repos/{owner}/{repo}/pulls/{number}/reviews",
+             .query = rows::list_query, .page = link_next, .fields = rows::review_fields, .headers = rows::accept},
             // Pull requests › Create a pull request.
             {.op = Op::pr_create, .method = "POST", .path = "repos/{owner}/{repo}/pulls",
              .body = R"({{"title":{title},"head":{head},"base":{base},"body":{body}}})",

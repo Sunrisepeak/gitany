@@ -123,6 +123,33 @@ constexpr FieldMap discussion_fields[] = {
     {"updated_at", "/updated_at", rfc3339},
     {"body", "/description", text},
 };
+constexpr FieldMap pr_fields[] = {
+    {"id", "/id", id},
+    {"number", "/iid", id},
+    {"title", "/title", text},
+    {"state", "/state", state},
+    {"user", "/author/username", text},
+    {"head", "/source_branch", text},
+    {"base", "/target_branch", text},
+    {"head_sha", "/sha", text},
+    {"merged", "/merged_at", present},
+    {"draft", "/draft", boolean},
+    {"merge_state", "/detailed_merge_status", merge_state},
+    {"files_changed", "/changes_count", number},
+    {"labels", "/labels", names},
+    {"url", "/web_url", text},
+    {"created_at", "/created_at", rfc3339},
+    {"updated_at", "/updated_at", rfc3339},
+    {"body", "/description", text},
+};
+constexpr FieldMap file_fields[] = {
+    {"path", "/new_path|/old_path", text},
+    {"previous_path", "/old_path", text},
+    {"status", "", change_status},
+    {"additions", "/additions", number},
+    {"deletions", "/deletions", number},
+    {"changes", "/changes", number},
+};
 constexpr FieldMap repo_fields[] = {
     {"id", "/id", id},
     {"name", "/path_with_namespace|/path", base_name},
@@ -251,6 +278,7 @@ private:
         // 2026-12-03), so its shape waits for a credential.
         {backend::Op::commit_checks, backend::Support::unsupported, "gitlab states a commit's results as commit statuses, not as check runs"},
         {backend::Op::commit_statuses, backend::Support::planned, "the commit statuses route answers 401 to an anonymous probe; the shape is unverified until probed with a credential"},
+        {backend::Op::pr_reviews, backend::Support::unsupported, "GitLab has no review state; approvals are another endpoint (GET .../approvals), so gitany does not pretend they are reviews"},
     };
     // The words of --method this platform serves for a merge.
     static constexpr backend::ValuesDecl option_values_[] = {
@@ -337,10 +365,15 @@ private:
             {.op = Op::asset_upload, .steps = rows::upload_steps, .uploaded_url_pointer = "/url"},
             // Merge requests › List merge requests; `state` is opened | closed | all.
 {.op = Op::pr_list, .method = "GET", .path = "projects/{project}/merge_requests", .query = rows::state_query,
-                         .page = next_header, .fields = rows::discussion_fields, .post = Post::pr_state, .vars = rows::state_opened},
+                         .page = next_header, .fields = rows::pr_fields, .post = Post::pr_state, .vars = rows::state_opened},
             // Merge requests › Get single merge request.
             {.op = Op::pr_get, .method = "GET", .path = "projects/{project}/merge_requests/{number}",
-             .fields = rows::discussion_fields, .post = Post::pr_state},
+             .fields = rows::pr_fields, .post = Post::pr_state},
+            // Merge requests › List a merge request's changed files. `/changes` is
+            // one page on every version; `/diffs` pages but is newer than some
+            // self-managed instances (design §6.2).
+            {.op = Op::pr_files, .method = "GET", .path = "projects/{project}/merge_requests/{number}/changes",
+             .items = "/changes", .fields = rows::file_fields},
             // Merge requests › Create merge request.
             {.op = Op::pr_create, .method = "POST", .path = "projects/{project}/merge_requests",
              .body = R"({{"title":{title},"source_branch":{head},"target_branch":{base},"description":{body}}})",

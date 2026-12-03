@@ -34,8 +34,11 @@ $ gitany release create v1.2.0 --name "1.2.0" --body "the 1.2.0 notes" -R github
   `--prerelease`, `--latest` (the release users get by default; GitHub's own member — elsewhere
   the refusal names it).
 - A draft is unpublished: `release edit <tag> --draft false` is the last step of shipping.
+- `release get/edit/delete` read a draft too: a 404 by tag falls back to the release list,
+  matched by tag for at most ten pages. A fallback that cannot run keeps the 404 and says why in
+  `meta.degradations`. There is no `release publish`: `--draft false` is the publication.
 - `release delete` is destructive: `--yes` off a terminal, and it reads the release first.
-- `release get`'s `assets` field carries the upload targets the platform handed out;
+- `release get` does not nest assets: `asset list --tag <tag>` is the assets' entry point;
   `gitany asset --agent-skill-doc` builds on them.
 
 ## Scenarios

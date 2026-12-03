@@ -135,7 +135,7 @@ gitany mirror --agent-skill-doc           # 一个命令的 skill
 ```
 
 多个 agent 可同时工作而互不阻塞:各自使用独立账号(`--account`);home 目录中的共享状态仅追加、无锁。文件见
-[agent skills](docs/agent-skills/README.md)。
+[agent skills](docs/gitany-skills/README.md)。
 
 ### 添加新平台
 

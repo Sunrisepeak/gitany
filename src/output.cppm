@@ -127,6 +127,48 @@ inline constexpr Field discussion_fields[] = {
 inline constexpr std::string_view pr_columns[]        = {"number", "state", "title", "head", "base", "user"};
 inline constexpr std::string_view issue_columns[]     = {"number", "state", "title", "user"};
 
+// A pull request is a discussion plus what review needs: draft, mergeability,
+// and the change's size. A list states only `draft` (the platform's other
+// fields are a get); a null is "not observed", never false.
+inline constexpr Field pr_fields[] = {
+    {"id", "string|null", Class::base, "the platform's own id"},
+    {"number", "string|null", Class::base, "what the web UI puts in the path"},
+    {"title", "string|null", Class::base, ""},
+    {"state", "string|null", Class::base, "open | closed | merged | other"},
+    {"head", "string|null", Class::base, "the source branch"},
+    {"base", "string|null", Class::base, "the target branch"},
+    {"head_sha", "string|null", Class::base, "the commit of the head"},
+    {"merged", "boolean|null", Class::base, "whether it was merged"},
+    {"draft", "boolean|null", Class::base, "whether the platform calls it a draft"},
+    {"mergeable", "boolean|null", Class::base, "null = the platform has not said"},
+    {"merge_state", "string|null", Class::base, "clean | conflict | blocked | behind | draft | unstable | unknown | other"},
+    {"files_changed", "number|null", Class::base, "how many files the change touches"},
+    {"commits", "number|null", Class::base, "how many commits the head adds"},
+    {"labels", "array", Class::base, "the labels' names, as the platform orders them"},
+    {"url", "string|null", Class::base, ""},
+    {"created_at", "string|null", Class::base, "UTC RFC 3339"},
+    {"updated_at", "string|null", Class::base, "UTC RFC 3339"},
+    {"body", "string|null", Class::base, "the text, as written"},
+};
+
+inline constexpr Field file_fields[] = {
+    {"path", "string", Class::base, "the file's path after the change"},
+    {"previous_path", "string|null", Class::base, "where a rename came from"},
+    {"status", "string", Class::base, "added | modified | removed | renamed | copied | changed | other"},
+    {"additions", "number|null", Class::base, "lines added"},
+    {"deletions", "number|null", Class::base, "lines deleted"},
+    {"changes", "number|null", Class::base, "lines changed"},
+};
+inline constexpr std::string_view file_columns[] = {"path", "status", "additions", "deletions"};
+
+inline constexpr Field review_fields[] = {
+    {"user", "string|null", Class::base, "who reviewed"},
+    {"state", "string", Class::base, "approved | changes_requested | commented | pending | dismissed | other"},
+    {"submitted_at", "string|null", Class::base, "UTC RFC 3339"},
+    {"body", "string|null", Class::base, "the review's text"},
+};
+inline constexpr std::string_view review_columns[] = {"user", "state", "submitted_at"};
+
 inline constexpr Field repo_fields[] = {
     {"id", "string|null", Class::base, "the platform's repository id"},
     {"name", "string", Class::base, ""},
@@ -249,7 +291,9 @@ inline constexpr Resource resources[] = {
     {"commit", "a commit", tables::commit_fields, tables::commit_columns},
     {"release", "a release", tables::release_fields, tables::release_columns},
     {"asset", "an asset of a release", tables::asset_fields, tables::asset_columns},
-    {"pr", "a pull request (GitLab: a merge request)", tables::discussion_fields, tables::pr_columns},
+    {"pr", "a pull request (GitLab: a merge request)", tables::pr_fields, tables::pr_columns},
+    {"file", "one file of a pull request's change", tables::file_fields, tables::file_columns},
+    {"review", "one review of a pull request", tables::review_fields, tables::review_columns},
     {"issue", "an issue", tables::discussion_fields, tables::issue_columns},
     {"repo", "a repository", tables::repo_fields, tables::repo_columns},
     {"compare", "two refs compared", tables::compare_fields, tables::compare_columns},

@@ -394,6 +394,8 @@ private:
         {backend::Op::compare, backend::Support::unsupported, "gitee publishes no compare endpoint"},
         {backend::Op::repo_archive, backend::Support::unsupported, "gitee publishes no archive endpoint: a repository is archived from its web UI"},
         {backend::Op::pr_close, backend::Support::unsupported, "nothing verified says a pull request can be closed through the API; close it from the web UI"},
+        {backend::Op::pr_files, backend::Support::planned, "no pull request files endpoint is verified on this platform; `gitany api` can call one if the instance publishes it"},
+        {backend::Op::pr_reviews, backend::Support::planned, "no pull request review-state endpoint is verified on this platform; `gitany api` can call one if the instance publishes it"},
         // probes (design §3.1): the v5 search serves repositories and issues;
         // no pull-request or code search is published.
         {backend::Op::search_prs, backend::Support::unsupported, "gitee publishes no pull-request search endpoint (the v5 search serves repositories and issues)"},
