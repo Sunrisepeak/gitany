@@ -106,8 +106,8 @@ flowchart LR
 - 新增单元先说明它为何不能并入现有单元。`backends/model` 独立:分区必须看见主接口、主接口又重导出分区,分区直接
   导入主接口会使模块图成环。`query` 独立:一门语言需要自己的解析器与测试。`pool` 独立:执行器有自己的时钟与传输缝。
 - 单元私有的实现放 `module :private;` 片段。
-- 不属于 `.cppm` 的两处:`src/main.cpp`(mcpp 的测试程序会链接包内目标对象,模块化的 `main` 与 mtest 的入口重复)与
-  `src/agent-skills.cppm` 在全局模块片段 `#include` 生成的 `sheets.h`,模块单元中唯一的一处 `#include`。
+- 不属于 `.cppm` 的一处:`src/main.cpp`(mcpp 的测试程序会链接包内目标对象,模块化的 `main` 与 mtest 的入口重复)。
+  `src/agent-skills.cppm` import 构建期生成的 `gitany.skills` module;没有头文件,也没有 `#include`。
 - `src/` 与 `tests/` 里没有平台宏,也没有系统头:平台判断用 `mcpplibs.os` 的编译期常量配 `if constexpr`,OS 操作走
   它的调用,运行时才知道的事实在运行时询问。
 
@@ -573,8 +573,9 @@ See also。根 skill 是地图,末尾是由二进制生成的索引。仓库的 
 flag 由 cmdline 0.1.0 的可选 `agent_skills` 模块在解析后、动作前回答,所以不需要账号与网络;范围是根与命令树的
 第一级(`self.auth` 退回 `auth`,根/`self` 的索引由命令表生成)。项目根的 `build.mcpp` 只调用
 `mcpplibs.mplugin.cmdline::embed_default()`(runtime 包 reexport 的构建插件),由它扫描
-`docs/gitany-skills/`、校验格式、LF 归一、生成 `sheet[]` 头并注册 rerun;`gitany.agent_skills` 在全局模块片段
-include 生成的头,把根与 `self` 的命令表交给 `install_default`。生成物在 `target/` 下。
+`docs/gitany-skills/`、校验格式、LF 归一,生成 `gitany.skills` 这个 C++ module(`sheet[]` 表)并用
+`mcpp::source` 加入构建;`gitany.agent_skills` import 它,把根与 `self` 的命令表交给 `install_default`。
+没有头文件、没有 include 路径,生成物在 `target/` 下。运行期的 `install_runtime` 只是开发期回退,发布不用。
 
 ### 10.3 守卫
 

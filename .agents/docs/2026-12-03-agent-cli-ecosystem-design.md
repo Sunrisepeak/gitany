@@ -24,7 +24,7 @@ gitany 自身的架构仍以 [architecture.md](architecture.md) 为准；本文�
 | 仓库 | 角色 | 本文的设计 |
 |---|---|---|
 | [Sunrisepeak/gitany](https://github.com/Sunrisepeak/gitany) | 应用：命令树、动作、平台适配、skill 内容 | A–D 的 issue 修复；F 的 `self` 与根 help；消费 cmdline（runtime + build feature） |
-| [mcpplibs/cmdline](https://github.com/mcpplibs/cmdline) | 解析器、help、内置构建 helper | G 的运行时 hook/help/`agent_skills`；H 的 `mcpplibs.mplugin.cmdline`（默认路径/布局/一键 embed）；删 xmake、README 最简 |
+| [mcpplibs/cmdline](https://github.com/mcpplibs/cmdline) | 解析器、help、内置构建 helper | G 的运行时 hook/help/`agent_skills`；H 的 `mcpplibs.mplugin.cmdline`（默认路径/布局，生成 C++ module 而非头文件）；删 xmake、README 最简 |
 | [mcpp-community/mcpp-plugins](https://github.com/mcpp-community/mcpp-plugins) | 官方构建插件 | 不改：保留通用 `tools-embed`；skills 的默认/自定义 helper 放进 cmdline，不新增官方工具 |
 | [mcpp-community/mcpp-index](https://github.com/mcpp-community/mcpp-index) | 包索引 | I 的版本、feature、lock 与发布顺序 |
 | [mcpp-community/mcpp](https://github.com/mcpp-community/mcpp) | 构建工具 | 不改；`build.mcpp` 与插件 surface 已够用 |
@@ -894,7 +894,7 @@ if (skill_doc(inv, "auth", p)) return;
 | 通用渲染 | cmdline core | `HelpOptions.groups_as_sections`、字母序、组顺序、尾注 |
 | Agent Skills 约定 | cmdline 可选模块 | flag 名、原始 markdown、根索引、缺 sheet 的退出码 |
 | 内容与路径 | 应用 | 命令树、描述、skill 正文、`self` 路径映射 |
-| 构建期嵌入 | cmdline `mcpp/cmdline/` 的 `mcpplibs.mplugin.cmdline` | 扫描、校验、LF、生成表；默认路径/布局一键 |
+| 构建期嵌入 | cmdline `mcpp/cmdline/` 的 `mcpplibs.mplugin.cmdline` | 扫描、校验、LF，生成 C++ module（`<app>.skills`）里的表；默认路径/布局一键 |
 
 “启发式帮助”再拆一次：
 
@@ -952,7 +952,7 @@ void install(App& app, SkillDocOptions options);
   stdout、返回 0；没有就 stderr + 2。frontmatter 不进输出，helper 不解析它。
 - 正文末尾按路径追加 `index(path)`（返回值，helper 负责拼接）；应用决定哪些路径有索引、索引长什么样
   （gitany 的根 20 行、`self` 8 行）。
-- helper **不读文件、不解析 frontmatter、不嵌入**；它只认“路径 → 正文”的函数。
+- helper **不读文件、不解析 frontmatter、不嵌入**；它只认“路径 → 正文”的函数。`install_default` 读构建期生成的表；`install_runtime` 是开发期回退，直接读标准布局，发布不推荐。
 - `--help` 优先；`--agent-skill-doc` 在账号/网络之前；“config 之前”是 F 的第二步（§10.2），不是 helper 能单独保证的。
 - 作为可选模块/feature：不调用 `install` 的 CLI 没有这个 flag，也没有额外依赖；调用者只多一个模块。
 - 为什么放 cmdline：它共享 `App`/`ParsedArgs`/路径，薄；为什么不做进 core：Agent Skills 是外部约定，
@@ -968,7 +968,7 @@ void install(App& app, SkillDocOptions options);
 | skills 这种数据文件的扫描、校验、嵌入 | cmdline `mcpp/cmdline/` 的 build plugin，`build.mcpp` 调用 | 可以；这是构建期数据生成，runtime 包 reexport |
 | 用构建期生成整棵命令树/动作/help | 代码生成器 + DSL | 不做；丢类型安全、动作与调试，收益不抵成本 |
 
-所以：**cmdline 的运行时可选能力用 feature；构建期数据用 cmdline `mcpp/cmdline/` 的 build plugin（runtime 包 reexport，`build.mcpp` 引入），不放进 mcpp-plugins，也不让构建插件决定解析器。** `build.mcpp` 是 mcpp 的构建插件面；它适合调用
+所以：**cmdline 的运行时可选能力用 feature；构建期数据用 cmdline `mcpp/cmdline/` 的 build plugin（runtime 包 reexport，`build.mcpp` 引入），不放进 mcpp-plugins，也不让构建插件决定解析器。构建期生成的是 C++ module（`<app>.skills`），不是头文件：开发者只 import module，不碰 include 路径。** `build.mcpp` 是 mcpp 的构建插件面；它适合调用
 helper 生成 `sheets` 头，不适合决定“cmdline 里要不要有某个类”。
 
 ### 10.5 兼容与版本
@@ -1044,16 +1044,20 @@ cmdline::agent_skills::install_default(app, gitany::skills::sheets,
   `AGENTS.md`（根-only）；扫描、校验、LF 归一、
   按内容比较、确定性排序，生成 `sheet[]` 表（key、data、size），注册 `rerun_if_changed`；输出在
   `target/` 下，不进仓库。
-- 生成表的行是 `{key, data, size}`；`install_default` 用模板/span 按这三个字段读，不要求 cmdline 的头里出现
-  应用自己的 `sheet` 类型（header 是应用 include 的，cmdline 不能 include 它）。
-- `install_default()`：注册 `--agent-skill-doc`；按路径找 exact key，找不到就逐段退回（`self.auth.add` →
+- 生成物是一个 **C++ module**（默认 `<app>.skills`，`export namespace <app>::skills`）：行是
+  `{key, data, size}`，`install_default` 用模板按这三个字段读。build plugin 用 `mcpp::source` 把生成的
+  `.cppm` 加入构建，不写头文件、不碰 include 路径。
+- `install_default()`（推荐，表在二进制里）：注册 `--agent-skill-doc`；按路径找 exact key，找不到就逐段退回（`self.auth.add` →
   `self.auth` → `auth`，`pr.create` → `pr`）；根的正文末尾按
   `root_commands` 生成一行一命令索引；`self` 的索引用 `self_commands`（不给就写在 `gitany-self` 的正文里）。
   **它不扫描、不猜哪些 sheet 是 self 孩子**：根/self 的可见集合是应用的命令表，由应用传进来；
   索引只列存在的 sheet，缺的留给构建期的回退 warning，不在运行期报错。简单 CLI 不传 `root_commands` 时按所有
   无点的 key 生成根索引；不传 `self_commands` 时 self 索引由正文自带。
 - 两个函数都不需要应用写 staging、CRLF、排序、rerun 表；默认 tier 的 `build.mcpp` 只有三行，运行期只多
-  一个 span 参数。
+  一个生成的 module import 和表参数。
+- **运行期读取是可选回退，不是默认。** `install_runtime(app, options)` 在 install 时从
+  `docs/<app>-skills` 读同一布局，适合开发与自带文档的程序；发布二进制不推荐（二进制与 skill 可能版本不一致）。
+  默认路径是构建期 module，`--agent-skill-doc` 不读文件、不查环境。
 
 ### 11.3 自定义：路径、布局、key、索引
 
@@ -1169,9 +1173,9 @@ sources = ["src/skills.cppm"]
 - 迁移（一步到位）：`docs/agent-skills/*` → `docs/gitany-skills/*`；`docs/agent-skills/README.md`、
   `build.mcpp`、`tests/unit/skills.cpp`、`.agents/docs/architecture.md`、`AGENTS.md`、README、skill 正文里的
   路径同一 PR 一起改；相对链接深度不变，不保留旧目录。
-- 测试：`mcpp/cmdline/tests/` 放一个最小的 fixture 项目（自己的 `mcpp.toml` + `build.mcpp`），覆盖默认/自定义
+- 测试：`mcpp/cmdline/` 的 fixture 项目（自己的 `mcpp.toml` + `build.mcpp`），覆盖默认/自定义
   路径、AGENTS 回退、标准目录缺根、CRLF、缺 frontmatter、超长、重复 key、空正文、`self` key；确定性；未变化
-  不重写；旧 `build.mcpp` 与新 `embed_default` 输出字节相同；`mcpp pack` 后二进制仍答 skill；回退时构建期有
+  不重写；生成的是 `.cppm` module，不产生 `.h`；`mcpp pack` 后二进制仍答 skill；回退时构建期有
   一条明确的 warning。fixture 在 Linux/macOS/Windows 三条腿跑。
 - 不做：生成命令树/动作/选项；控制解析器；运行时读文件；网络下载；把 skill 正文变成非 C++ 字符串常量的数据。
 
@@ -1214,7 +1218,7 @@ sources = ["src/skills.cppm"]
 
 1. **默认是约定，不是策略。** 默认路径/布局/索引让新 CLI 一个函数就能开启；每一项都能用 `options` 覆盖，
    不把应用钉死在库的目录结构上。
-2. **构建期只产数据。** `mcpplibs.mplugin.cmdline` 扫描/校验/生成头，不生成命令树、动作或选项；解析器仍是 C++，
+2. **构建期只产数据。** `mcpplibs.mplugin.cmdline` 扫描/校验/生成一个 C++ module（不是头文件），不生成命令树、动作或选项；解析器仍是 C++，
    类型安全与调试信息不被构建期代码生成破坏。
 3. **运行时库不依赖构建系统。** `cmdline` 的 runtime 模块不 imports `mcpp`；build plugin 在 `mcpp/cmdline/` 的独立包，
    由 runtime 包 reexport，`host-module`。cmdline 只支持 mcpp；xmake 文件/文档/配置删除。
@@ -1235,7 +1239,7 @@ sources = ["src/skills.cppm"]
 | 子命令分组、一层布局、字母序、尾注 | cmdline runtime core | 纯渲染，跨应用 |
 | `--help`/`--version` 之外的自定义“动作前应答” | cmdline runtime core | 通用时序，不绑定 Agent Skills |
 | Agent Skills 的 flag 名、正文、根索引约定 | cmdline `agent-skills` 可选模块 | 与 `App`/`ParsedArgs` 同栈，薄 |
-| skill 的扫描、校验、LF、嵌入 | cmdline `mcpp/cmdline/` 的 `mcpplibs.mplugin.cmdline` | runtime 包 reexport；版本成对；默认路径/布局一键 |
+| skill 的扫描、校验、LF、嵌入 | cmdline `mcpp/cmdline/` 的 `mcpplibs.mplugin.cmdline` | runtime 包 reexport；版本成对；默认路径/布局一键；产物是 module 不是头文件 |
 | 默认路径与标准布局 | cmdline build helper | 约定由库给，应用可 `options` 覆盖 |
 | skill 正文、命令分组、每命令一句话 | gitany | 产品内容 |
 | 通用 `tools-embed` | mcpp-plugins（不改） | 仍是其他数据嵌入的工具；本 helper 不用它 |
@@ -1253,7 +1257,7 @@ sources = ["src/skills.cppm"]
 
 ```text
 cmdline runtime ───────────────> gitany binary
-cmdline mcpp/cmdline/plugin ──> build.mcpp ──> sheets header ──> gitany binary
+cmdline mcpp/cmdline/plugin ──> build.mcpp ──> generated C++ module ──> gitany binary
 mcpp-index ──> cmdline 0.1.0 features ──> gitany mcpp.toml + mcpp.lock
 ```
 
@@ -1263,7 +1267,7 @@ mcpp-index ──> cmdline 0.1.0 features ──> gitany mcpp.toml + mcpp.lock
   迁移与 F 同 PR 一次完成，不做旧路径的双读/过渡。不 fork、不把 helper 挪回 mcpp-plugins。
 - **兼容**：cmdline 0.0.7 的 API 不变；gitany 旧命令拼写仍是隐藏别名；旧 skill 路径可作自定义 root。
 - **CI**：cmdline 的 runtime/build 两套测试；gitany 七条腿与 lock；跨仓库集成用已发布版本，不用路径依赖。
-- **安全/可复现**：skills 是静态文档，构建期读仓库文件，无网络/无 token；生成头确定性、LF 归一；
+- **安全/可复现**：skills 是静态文档，构建期读仓库文件，无网络/无 token；生成的 `.cppm` 确定性、LF 归一；
   `mcpp pack` 不额外收集。
 
 ## 13. 文档与 skill 的连带修正
@@ -1412,7 +1416,7 @@ runtime/build 测试在 Linux/macOS/Windows 三条腿跑。
 | PR 字段 | `src/backends/github.cppm:112`（`discussion_fields`） |
 | 输出形状 | `src/output.cppm:91`（release）、`:104`（asset）、`:112`（discussion/pr/issue） |
 | 根 help | `src/schema.cppm:310`（当前 `command_groups`，目标 `root_commands` + `self_commands`）、`src/cli.cppm:2539`（`help_options`）、`:2932`（裸运行）、`:1985`（`gitany schema` 尾行）、`src/agent-skills.cppm:75`（根索引） |
-| skill 嵌入 | `build.mcpp`（当前 staging/CRLF/embed，目标 cmdline `mcpp/cmdline/` 的 `embed_default`/`embed`）、`src/agent-skills.cppm`（resolver） |
+| skill 嵌入 | `build.mcpp`（目标 cmdline `mcpp/cmdline/` 的 `embed_default`/`embed`，生成 `.cppm` module）、`src/agent-skills.cppm`（import 生成 module） |
 | 根 help 的测试 | `tests/e2e/cli.cpp:178`（当前四个标题，目标两个）、`:195`（裸运行）、`tests/unit/skills.cpp:102`（当前 23/order/groups，目标 20/8/24/25） |
 | cmdline（另一仓库） | `src/cmdline.cppm`（`HelpOptions`、`listed`、`snapshot`）、目标 `src/agent_skills.cppm` 可选模块 |
 | cmdline build（另一仓库） | 目标 `src/build/skills.cppm`；只用 `mcpp` 的 build API，自己写 header |
@@ -1470,7 +1474,7 @@ cmdline 0.1.0（0.0.7 的分组行为保留为 `groups_as_sections = false` 的�
 | 8 | 发布 | 只说 cmdline 0.0.8，没写 mcpp-index/回退与双依赖边 | §12 版本表、顺序、feature、回退；§14.1 跨仓库 PR | 版本号与时间 |
 | 9 | 时序 | 声称 skill 在配置/账号之前，但 gitany 先建 Context 再 `run`，且 `build_app` 需要 Context | §10.2 改成 `parse` → `answer_flags` → Context → `run(parsed)`；把“config 之前”拆成第二步（`build_tree`/`bind_actions`） | 是否值得为 config 拆树 |
 | 10 | UX | 根 19 个 SUBCOMMANDS 仍长；隐藏别名降低可发现性 | `self` 一行、组内字母序；旧拼写兼容但不列；开放问题留使用数据 | 是否下沉 platforms/schema |
-| 11 | 安全 | 构建期读文档、嵌入头、隐藏别名是否引入新面 | 静态文档、无网络/无 token；生成头确定性；隐藏别名不改变凭据边界 | 无 |
+| 11 | 安全 | 构建期读文档、嵌入头、隐藏别名是否引入新面 | 静态文档、无网络/无 token；生成的 module 确定性；隐藏别名不改变凭据边界 | 无 |
 | 12 | 测试/发布 | 跨仓库测试、lock、回退是否说清 | §12 顺序/回退；§14.2 矩阵；fixture/CI；旧 API 不变量 | gitany 是真实消费者 |
 | 13 | 构建系统 | cmdline 仍保留 xmake 文档/配置，与“只支持 mcpp”含糊 | §11.7：删 xmake 文件/README 两节/`.xmake`；README 最简；CI 只 mcpp | xmake 用户的迁移声明 |
 | 14 | 目录/回退 | `rules/` 不够直观；没有 skills 的项目怎么起步？ | 插件放 `mcpp/cmdline`；默认标准目录优先，缺失时用 build.mcpp 同目录 `AGENTS.md` 根-only；docs 英文优先 | AGENTS.md 的语义/长度 |
@@ -1488,7 +1492,7 @@ cmdline 0.1.0（0.0.7 的分组行为保留为 `groups_as_sections = false` 的�
 parse 前特判删掉。但 gitany 的 `build_app(inv, ctx)` 又要求先有 Context；所以“config 之前”比“账号之前”
 多一次拆树（`build_tree` → `bind_actions`），本文把它列为 F 的第二步，不和第一刀混在一起。
 
-**构建期。** `build.mcpp` 是 mcpp 的官方构建插件面，能做的是“跑程序、生成头、声明依赖”；它不能决定
+**构建期。** `build.mcpp` 是 mcpp 的官方构建插件面，能做的是“跑程序、生成 module、声明依赖”；它不能决定
 `App` 里有没有某个方法。可选代码用 package feature；可选数据用 cmdline `mcpp/cmdline/` 的 build plugin：默认路径/布局
 `embed_default()` 一键，`embed(options)` 自定义。把命令树/动作生成出来会丢类型安全、动作闭包和调试信息，
 收益不抵成本，列为非目标。
@@ -1518,7 +1522,7 @@ auth/config/platforms/schema + self）；`self` 可见 8。`completion` 从 cmdl
 根；`alias`/`completion`/`history`/`version` 低频，收进 `self`。代价是隐藏别名让“规范路径”有两个；先用
 文档与 `self --help` 引导，开放问题保留“何时删”。
 
-**安全。** skills 是仓库里的静态 markdown，构建期读文件、生成头；运行期不读文件、不发网络、不碰 token。
+**安全。** skills 是仓库里的静态 markdown，构建期读文件、生成 module；运行期不读文件、不发网络、不碰 token。
 隐藏别名不改变凭据边界。**`--agent-skill-doc` 不走信封，也不经过平台答案的净化路径**：技能是 agent 的输入，
 现有实现就是原样正文；安全靠“仓库内容经过 review”+ 新增一条构建/单测守卫，用 `sanitize` 的凭据形状扫描
 skill 正文，命中就失败（不是运行期改写）。这条要在 §13 的守卫里写明，不能假设输出净化会兜底。构建头的

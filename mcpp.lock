@@ -68,10 +68,9 @@ programs = ["build:mcpplibs.openkal-platform@0.32.1"]
 
 [package."cmdline"]
 namespace = "mcpplibs"
-version = "0.0.7"
-source  = "index+mcpplibs@0.0.7"
-hash    = "fnv1a:f5015adab7dc2f88"
-targets = ["aarch64-macos", "aarch64-openkal", "x86_64-linux-musl", "x86_64-openkal", "x86_64-windows-msvc"]
+version = "0.1.0"
+source  = "index+mcpplibs@0.1.0"
+hash    = "fnv1a:ed3f1edab3b8ca06"
 
 [package."openkal"]
 namespace = "mcpplibs"

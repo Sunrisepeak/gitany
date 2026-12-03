@@ -1,7 +1,7 @@
-// The build program: the Agent Skills under docs/gitany-skills/ become one
-// sheet[] table in the binary. mcpplibs.mplugin.cmdline (re-exported by the
-// cmdline dependency) owns the scan, the format checks, LF normalization, the
-// generated header and its rerun declarations; this file only says "defaults".
+// The build program: docs/gitany-skills/ becomes the generated C++ module
+// `gitany.skills` (a sheet[] table), so the skills are in the binary and no
+// header (and no runtime file read) is involved. The plugin comes from the
+// cmdline dependency's re-export.
 import mcpplibs.mplugin.cmdline;
 
 int main() { return mcpplibs::mplugin::cmdline::embed_default() ? 0 : 1; }

@@ -19,8 +19,8 @@ the two differ, the linked document holds.
 
 ## Code
 
-- **`.cppm` only** — never `.cpp`, `.h`, `.hpp`. Two recorded exceptions (design §2.3): `src/main.cpp`
-  (`main()` alone) and the generated `sheets.h` that `src/agent-skills.cppm` includes (design §10.2).
+- **`.cppm` only** — never `.cpp`, `.h`, `.hpp`. One recorded exception (design §2.3): `src/main.cpp`
+  (`main()` alone). The skills are a generated C++ module (`gitany.skills`), not a header.
 - **An import names the module that defines a type**, not one that forwards it: `import std;`,
   `import gitany.<x>;`, the mcpplibs modules. Dependencies come from mcpp-index first; header-only
   libraries do not enter the tree; what the index lacks is a minimal `.cppm` here.
