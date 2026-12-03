@@ -227,15 +227,17 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          path: dist
-          merge-multiple: true
-      # The release notes of this version, docs/release-notes/<version>.md, when the tree has it
+      # The release notes of this version, docs/release-notes/<version>.md, when the tree has it.
+      # The checkout comes FIRST: it cleans the workspace (`Deleting the contents of ...`, clean:
+      # true), so a download before it is deleted (run 47001450146; issue #11).
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           sparse-checkout: docs/release-notes
           sparse-checkout-cone-mode: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          path: dist
+          merge-multiple: true
 
       - name: Draft release v${{ needs.descriptor.outputs.version }}
         env:
@@ -244,7 +246,12 @@ jobs:
         run: |
           shopt -s nullglob
           assets=(dist/gitany-*.tar.gz dist/gitany-*.okb dist/SHA256SUMS dist/gitany.lua)
-          for a in "${assets[@]}"; do echo "asset: $a"; done
+          # A literal name stays in the array even when the file is not there; name the miss here
+          # instead of letting `gh` print something else about it.
+          for a in "${assets[@]}"; do
+            [ -f "$a" ] || { echo "::error::missing asset: $a"; exit 1; }
+            echo "asset: $a"
+          done
           if gh release view "v$VERSION" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             echo "release v$VERSION exists; refusing to change its assets"; exit 1
           fi
