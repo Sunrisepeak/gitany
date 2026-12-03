@@ -97,7 +97,9 @@ struct Platform {
                                    {"GITANY_TLS_VERIFY", "0"}, // the platform's certificate is self-signed
                                    {"GITANY_OUTPUT_FORMAT", std::nullopt},
                                    {"CI", std::nullopt},
-                                   {"GITANY_REPO", std::nullopt}};
+                                   {"GITANY_REPO", std::nullopt},
+                                   {"HTTPS_PROXY", std::nullopt}, {"https_proxy", std::nullopt}, {"ALL_PROXY", std::nullopt},
+                                   {"all_proxy", std::nullopt}, {"NO_PROXY", std::nullopt}, {"no_proxy", std::nullopt}};
         for (const std::string_view k : {"GITANY_TOKEN", "GITANY_PLATFORM", "GITANY_HOST", "GITANY_TOKEN_GITHUB", "GITANY_HOST_GITHUB", "GITANY_TOKEN_GITLAB",
                                          "GITANY_HOST_GITLAB", "GITANY_TOKEN_GITEE", "GITANY_HOST_GITEE", "GITANY_TOKEN_GITCODE", "GITANY_HOST_GITCODE"})
             env.push_back({std::string(k), std::nullopt});
@@ -432,18 +434,18 @@ E2E replay{"replay", [] {
         const auto dir = platform.dir("upload");
         const std::string bytes(4096, 'x');
         {
-            std::ofstream f(dir / "a.tar.gz", std::ios::binary);
+            std::ofstream f(dir / "b.tar.gz", std::ios::binary);
             f << bytes;
         }
-        auto r = platform.gitcode({"asset", "upload", "a.tar.gz", "-R", "o/r", "--tag", "v1", "--json"}, dir);
+        auto r = platform.gitcode({"asset", "upload", "b.tar.gz", "-R", "o/r", "--tag", "v1", "--json"}, dir);
         expect(fatal(e2e::succeeded(r))) << show(r);
-        expect(eq(document(r)["data"][0]["file"], "a.tar.gz"));
+        expect(eq(document(r)["data"][0]["file"], "b.tar.gz"));
         expect(eq(document(r)["data"][0]["bytes"], 4096)) << r.out;
         expect(eq(mentions(r, token), false));
         const auto        reqs = platform.requests(); // owned here: the pointer below must not dangle
         const nlohmann::json* put = nullptr;
         for (const auto& q : reqs)
-            if (q["method"] == "PUT" && q["path"].template get<std::string>().starts_with("/put/a.tar.gz")) put = &q;
+            if (q["method"] == "PUT" && q["path"].template get<std::string>().starts_with("/put/b.tar.gz")) put = &q;
         expect(fatal(put != nullptr)) << "no PUT reached the signed url";
         expect(eq((*put)["authorization"].is_null(), true)); // our token never travels with the bytes
         expect(eq((*put)["x_obs_acl"] == "public-read", true)); // the platform's headers travel verbatim
@@ -545,11 +547,11 @@ E2E replay{"replay", [] {
     "an answer that names a header with a line break in its value is refused before the credential-free hop"_test = [&] {
         if (platform.base.empty()) skip(platform.why_not());
         const auto dir   = platform.dir("crlf-header");
-        const auto file  = dir / "a.tar.gz";
+        const auto file  = dir / "crlf.tar.gz";
         write_text(file, "the asset's bytes");
         const std::string crlf = "CRLF" + token.substr(4); // CRLF-prefixed, credential-shaped
         const auto        before = platform.requests().size();
-        auto up = platform.gitcode({"asset", "upload", "a.tar.gz", "-R", "o/r", "--tag", "v1", "--json"}, dir, crlf);
+        auto up = platform.gitcode({"asset", "upload", "crlf.tar.gz", "-R", "o/r", "--tag", "v1", "--json"}, dir, crlf);
         expect(fatal(e2e::exited(up, 5))) << show(up) << "the platform's answer is hostile: remote";
         expect(mentions(up, "line break")) << up.out;
         expect(eq(mentions(up, crlf), false)) << "the credential never reaches the output";
@@ -561,12 +563,12 @@ E2E replay{"replay", [] {
         const auto        dir = platform.dir("poison");
         const std::string poison = "POISON" + token.substr(6); // POISON-prefixed, credential-shaped
         {
-            std::ofstream f(dir / "a.tar.gz", std::ios::binary);
+            std::ofstream f(dir / "poison.tar.gz", std::ios::binary);
             f << "bytes";
         }
         const auto before = platform.requests().size();
         // the upload target the release names
-        auto up = platform.github({"asset", "upload", "a.tar.gz", "-R", "o/r", "--tag", "v1", "--json"}, dir, {{"GITANY_TOKEN_GITHUB", poison}});
+        auto up = platform.github({"asset", "upload", "poison.tar.gz", "-R", "o/r", "--tag", "v1", "--json"}, dir, {{"GITANY_TOKEN_GITHUB", poison}});
         expect(fatal(e2e::exited(up, 2))) << show(up);
         expect(mentions(up, "userinfo")) << show(up);
         expect(eq(document(up)["error"]["kind"], "usage")) << up.out;
@@ -979,10 +981,9 @@ E2E replay{"replay", [] {
     "a pool hands a rate-limited account's work to a fresh one: every step lands, the tired token is never retried in a loop"_test = [&] {
         if (platform.base.empty()) skip(platform.why_not());
         const auto dir = platform.dir("pool");
-        const std::string bytes(2048, 'z');
         {
-            std::ofstream f(dir / "a.tar.gz", std::ios::binary);
-            f << bytes;
+            std::ofstream f(dir / "mirror.tar.gz", std::ios::binary);
+            f << payload;
         }
         fs::path cfg = dir / "config.toml";
         {
@@ -995,8 +996,8 @@ E2E replay{"replay", [] {
         std::filesystem::permissions(cfg, std::filesystem::perms::owner_read | std::filesystem::perms::owner_write, std::filesystem::perm_options::replace, ec);
         {
             std::ofstream plan(dir / "plan.json");
-            plan << R"([{"platform":"gitcode","org":"o","repo":"r","tag":"v1","pool":"mirror","assets":[{"file":"a.tar.gz","sha256":")"
-                 << gitany::sha256::hash(payload).hex() << R"(","path":"a.tar.gz"}]},
+            plan << R"([{"platform":"gitcode","org":"o","repo":"r","tag":"v1","pool":"mirror","assets":[{"file":"mirror.tar.gz","replace":true,"sha256":")"
+                 << gitany::sha256::hash(payload).hex() << R"(","path":"mirror.tar.gz"}]},
                        {"platform":"gitcode","org":"o","repo":"r","tag":"v0","pool":"mirror","after":0,"assets":[]}])";
         }
         auto dry = platform.run({"mirror", "--plan", "plan.json", "--dry-run", "--json"}, dir, {{"GITANY_CONFIG", cfg.string()}, {"TIRED_TOKEN", tired}, {"FRESH_TOKEN", fresh}});

@@ -11,7 +11,7 @@ the two differ, the linked document holds.
 |---|---|---|
 | `src/` | one module unit per file, flat: `cli`, `schema`, `core`, `net`, `output`, `sanitize`, `auth`, `vault`, `config`, `history`, `pool`, `target`, `query`; `backends/` is one directory of partitions, a partition per built-in platform | a single-file module gets no directory of its own; a new unit first argues why it cannot join an existing one; unit-local helpers live after `module :private;` |
 | `docs/` (+ `*.zh-CN.md`) | how to use what a release implements: [the index](docs/README.md), [the contract](docs/contract.md), [platform files](docs/platforms.md) | English and Chinese in parity |
-| `docs/agent-skills/` | the skills behind `gitany <command> --agent-skill-doc` | Agent Skills format, English, ≤ 100 lines; `build.mcpp` embeds them |
+| `docs/gitany-skills/` | the skills behind `gitany <command> --agent-skill-doc` | Agent Skills format, English, ≤ 100 lines; `build.mcpp` embeds them |
 | `tests/unit/`, `tests/e2e/` | mtest cases beside the subject; the binary as its users run it (an isolated HOME, a fake platform over TLS) | a case names the behaviour it asserts; a case lacking what a machine holds says `skip` with the reason — CI asserts none did |
 | `.agents/docs/architecture.md` | the design: goals, architecture, every subsystem, the trade-offs | one document, pure design; it changes in the pull request that changes the design |
 | `.agents/skills/` | the procedures for agents on this repository | [contributing](.agents/skills/gitany-contributing/SKILL.md), [an issue](.agents/skills/gitany-report-issue/SKILL.md), [a release](.agents/skills/gitany-publish-release/SKILL.md), [a mirror workflow](.agents/skills/gitany-mirror-workflow/SKILL.md) |
@@ -19,8 +19,8 @@ the two differ, the linked document holds.
 
 ## Code
 
-- **`.cppm` only** — never `.cpp`, `.h`, `.hpp`. Two recorded exceptions (design §2.3): `src/main.cpp`
-  (`main()` alone) and the generated `sheets.h` that `src/agent-skills.cppm` includes (design §10.2).
+- **`.cppm` only** — never `.cpp`, `.h`, `.hpp`. One recorded exception (design §2.3): `src/main.cpp`
+  (`main()` alone). The skills are a generated C++ module (`gitany.skills`), not a header.
 - **An import names the module that defines a type**, not one that forwards it: `import std;`,
   `import gitany.<x>;`, the mcpplibs modules. Dependencies come from mcpp-index first; header-only
   libraries do not enter the tree; what the index lacks is a minimal `.cppm` here.
@@ -84,6 +84,6 @@ Structural — a change that weakens one needs a change to the design (§8.1) an
 
 - [The contributing skill](.agents/skills/gitany-contributing/SKILL.md) — the whole workflow, what a
   change touches, what is refused.
-- [The skills](docs/agent-skills/README.md) — `gitany --agent-skill-doc` is the map, `gitany <command>
+- [The skills](docs/gitany-skills/README.md) — `gitany --agent-skill-doc` is the map, `gitany <command>
   --agent-skill-doc` one command.
 - [Platform files](docs/platforms.md), [the documentation](docs/README.md), [the architecture design](.agents/docs/architecture.md).

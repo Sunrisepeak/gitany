@@ -126,7 +126,7 @@ UTest backend_suite{"platform", [] {
             // the workflow entity and check runs. (The assertion found gitcode's pr.reopen
             // undeclared: the code of the time refused it with no fact.)
             const std::size_t expected = std::string_view(r.id) == "github"   ? 2
-                                         : std::string_view(r.id) == "gitlab" ? 6
+                                         : std::string_view(r.id) == "gitlab" ? 7
                                          : std::string_view(r.id) == "gitee"  ? 7
                                                                               : 10; // gitcode
             expect(eq(unsupported, expected)) << std::string(r.id);
@@ -752,7 +752,8 @@ UTest backend_suite{"platform", [] {
         expect(eq(milestone.at("number"), std::string("2")));
         expect(eq(milestone.at("due_on"), std::string("2026-12-01T06:00:00Z"))) << "an offset is read, the time is UTC";
         auto empty = parse(*gh, Op::pr_get, "{}");
-        expect(keys_are(empty, {"id", "number", "title", "state", "user", "head", "base", "head_sha", "merged", "labels", "url", "created_at", "updated_at", "body"}));
+        expect(keys_are(empty, {"id", "number", "title", "state", "user", "head", "base", "head_sha", "merged", "draft", "mergeable",
+                                "merge_state", "files_changed", "commits", "labels", "url", "created_at", "updated_at", "body"}));
         for (const auto& item : empty.items()) expect(item.value().is_null()) << item.key();
     };
 

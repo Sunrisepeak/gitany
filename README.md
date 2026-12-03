@@ -140,7 +140,7 @@ gitany mirror --agent-skill-doc           # one command's skill
 ```
 
 Several agents work at once without blocking: scope each to its own account (`--account`); the home's shared
-state is append-only, nothing locks. The files: [agent skills](docs/agent-skills/README.md).
+state is append-only, nothing locks. The files: [agent skills](docs/gitany-skills/README.md).
 
 ### Adding a platform
 

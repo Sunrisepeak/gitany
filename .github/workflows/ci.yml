@@ -18,7 +18,7 @@ on:
     # A change to documentation alone builds and tests nothing: no test reads the
     # content of these paths. The agent skills are not documentation here: they are
     # compiled into the binary (build.mcpp) and every example of theirs is rehearsed
-    # by the tests, so docs/agent-skills/ is not ignored; nor is .agents/skills/, which
+    # by the tests, so docs/gitany-skills/ is not ignored; nor is .agents/skills/, which
     # the skills link (a missing target is a red guard). Only the root's files, the
     # pages under docs/ and the design are. A push to main always runs.
     paths-ignore:

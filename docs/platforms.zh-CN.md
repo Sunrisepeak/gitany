@@ -5,7 +5,7 @@
 一份平台文件用 gitany 的语言描述一个 HTTPS API:API 在哪、它的 token 可以到达哪些主机、token 走哪个头,
 以及每个动词用到的操作各一行。四个内置平台就是用同一套语法写成的 —— `gitany platforms show gitee`
 会把其中一个按文件打印出来 —— 所以你自己的平台就是在内置平台的基础上改。命令见
-[platforms skill](agent-skills/gitany-platforms/SKILL.md)。
+[platforms skill](gitany-skills/gitany-platforms/SKILL.md)。
 
 ## 流程
 

@@ -38,6 +38,9 @@ $ gitany mirror --plan <plan.json> --parallel 6
   account's budget never fails another's step (`gitany auth --agent-skill-doc`).
 - A step that failed in transport is reported `uncertain` and never retried: check the target
   before running that entry again (`gitany history --agent-skill-doc` says which).
+- An asset entry may say `"replace": true`; the top-level `--replace` is the default for entries
+  that do not state it. A same-named asset with different bytes fails that step with 8 unless
+  replace is on; the summary says `uploaded`, `replaced` or `unchanged`.
 - Each step writes a `mirror.*` event to the log; the summary says what was ensured, uploaded,
   verified, and what failed with which account.
 

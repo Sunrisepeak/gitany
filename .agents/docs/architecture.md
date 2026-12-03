@@ -106,8 +106,8 @@ flowchart LR
 - 新增单元先说明它为何不能并入现有单元。`backends/model` 独立:分区必须看见主接口、主接口又重导出分区,分区直接
   导入主接口会使模块图成环。`query` 独立:一门语言需要自己的解析器与测试。`pool` 独立:执行器有自己的时钟与传输缝。
 - 单元私有的实现放 `module :private;` 片段。
-- 不属于 `.cppm` 的两处:`src/main.cpp`(mcpp 的测试程序会链接包内目标对象,模块化的 `main` 与 mtest 的入口重复)与
-  `src/agent-skills.cppm` 在全局模块片段 `#include` 生成的 `sheets.h`,模块单元中唯一的一处 `#include`。
+- 不属于 `.cppm` 的一处:`src/main.cpp`(mcpp 的测试程序会链接包内目标对象,模块化的 `main` 与 mtest 的入口重复)。
+  `src/agent-skills.cppm` import 构建期生成的 `gitany.skills` module;没有头文件,也没有 `#include`。
 - `src/` 与 `tests/` 里没有平台宏,也没有系统头:平台判断用 `mcpplibs.os` 的编译期常量配 `if constexpr`,OS 操作走
   它的调用,运行时才知道的事实在运行时询问。
 
@@ -123,8 +123,8 @@ flowchart LR
 | `tag` · `branch` | list · create(`--ref`)· delete |
 | `commit` | get · list · compare(`--base` · `--head`)· checks |
 | `release` | list · create · get · edit · delete |
-| `asset` | upload · verify · list · download · delete |
-| `pr` | list · get · create · edit · comment · comments · labels · merge · close · reopen |
+| `asset` | upload(`--replace` · `--no-backup`)· verify · list · download · delete |
+| `pr` | list · get · create · edit · comment · comments · labels · merge · close · reopen · files · reviews |
 | `issue` | list · get · create · edit · comment · comments · close · reopen |
 | `label` · `milestone` | list;`label` 另有 create · delete |
 | `run` | list(`--workflow` · `--branch` · `--sha`)· view · jobs · cancel · retry(`--failed`)· logs · artifacts |
@@ -132,7 +132,9 @@ flowchart LR
 | `search` | repo · issue · pr · code |
 | `mirror` | `--plan <file>`(Flow,§7.6) |
 | `api` | 透传(§3.4) |
-| `auth` · `config` · `platforms` · `schema` · `history` · `alias` · `completion` · `version` | 工具命令 |
+| `auth` · `config` · `platforms` · `schema` | 工具命令,根上可见 |
+| `self` | `alias` · `auth` · `completion` · `config` · `history` · `platforms` · `schema` · `version`;根只列 `self` 一节 |
+| 根 help | 两组、无二级:`SUBCOMMANDS`(19)与 `SELF MANAGEMENT`(`self`);`alias`/`completion`/`history`/`version` 是根的隐藏别名 |
 
 **三层模型。** 类型化名词:目录的 `noun.verb` 加每个平台一行与支持声明。编排动词(Flow):core 中的过程逻辑,单独
 设计,如 `mirror`、`run watch`(§7.7)。长尾透传:`gitany api`,同一凭据与净化边界,承接单平台的特性(讨论、CI 变量、
@@ -147,7 +149,7 @@ flowchart LR
 | create | `ensure`(repo、release、tag、branch):已存在则不修改,`action: found`,退出 0;`--on-exists fail` 收紧为 8。`always`:pr、issue、comment | 是 | — |
 | update · edit | 只写显式给出的字段;`create` 永不修改已存在的对象 | 是 | — |
 | delete · merge · close · reopen | 先取后删;状态迁移 | 是 | 是 |
-| upload · verify · download | 上传先问再传;verify 计算摘要并比对 | upload 是 | — |
+| upload · verify · download | upload 先列资产:同名同 digest = `unchanged`、不同 = 8、`--replace` 才备份→删→传→验;verify 有平台 digest 时不下载,否则计算比对;download 草稿走 authed 302 + 无凭据跳转 | upload 是 | — |
 
 一个被声明的选项,要么改变请求,要么命令按名拒绝它;守卫是遍历目录的表驱动单测。
 
@@ -462,7 +464,7 @@ worker 在该作用域的 Slot 里选下一个可用的,即 ready 且令牌桶�
 
 408、5xx、传输失败:幂等的 Job(GET、HEAD)在同一 Slot 重试至多 3 次,退避 0.5 s · 2ⁿ 加 jitter,尊重 `Retry-After`;
 非幂等的 Job 不重试。重试只在传输层做一层,池的冷却是另一层。传输每线程一个 `HttpClient` 的实例;请求体的上限
-256 MiB;不读环境里的代理。
+256 MiB;代理、`NO_PROXY` 与代理认证见 §8.2。
 
 ### 7.5 不确定结果
 
@@ -508,6 +510,10 @@ POST、PUT、DELETE 发出后连接断开时,远端可能已经做了:不盲重�
 - 任何请求体命中解析出的 token 值即拒绝发送。`headers_from` 过滤掉 `Authorization` 等头,被丢的是 `Authorization`
   时整步拒绝。
 - TLS 默认校验;`GITANY_TLS_VERIFY=0` 是大声的降级,CI 中拒绝。
+- **代理只来自环境与配置。** `HTTPS_PROXY` > `ALL_PROXY` > `[http] proxy`;`NO_PROXY` 同序。支持 `http`、`https`、
+  `socks5`、`socks5h`(`socks://` 读作 `socks5h`);解析失败在发请求前拒绝,绝不回落直连。代理 URL 的 userinfo 只
+  交给传输层做 `Proxy-Authorization`,日志与错误只打印 `scheme://host:port`。重定向不重新选路(TLS 端到端,代理
+  看不到 `Authorization`)。没有 `--proxy`:argv 对 `ps` 可见。
 
 ### 8.3 出口净化
 
@@ -555,7 +561,7 @@ POST、PUT、DELETE 发出后连接断开时,远端可能已经做了:不盲重�
 
 ### 10.1 结构
 
-`docs/agent-skills/<name>/SKILL.md`,`name` 是 `gitany-<command>`,根是 `gitany`;frontmatter 是 `name`、
+`docs/gitany-skills/<name>/SKILL.md`,`name` 是 `gitany-<command>`,根是 `gitany`;frontmatter 是 `name`、
 `description`、`license`;每份不超过 100 行,英文。正文五段:Start here、Heuristics、Scenarios、Reference、
 See also。根 skill 是地图,末尾是由二进制生成的索引。仓库的 `.agents/skills/` 放面向任务的 SOP,不编入。
 兄弟 skill 之间只以命令相指(`gitany <command> --agent-skill-doc`,离线可用、与二进制同版本):相对路径只在仓库里
@@ -564,9 +570,12 @@ See also。根 skill 是地图,末尾是由二进制生成的索引。仓库的 
 ### 10.2 输出与嵌入
 
 `gitany <command> --agent-skill-doc` 打印该命令 skill 的正文:原文到 stdout,退出 0,不走信封;`--help` 优先;
-范围是根与命令树的第一级。项目根的 `build.mcpp` 调用 mcpp 官方的插件 `tools-embed`,以 `table()` 把每份 skill
-生成为 `gitany.skills` 的模块;`gitany.agent_skills` 在全局模块片段 include 生成的头。生成物在 `target/` 下;
-编入前 CRLF 归一为 LF。
+flag 由 cmdline 0.1.0 的可选 `agent_skills` 模块在解析后、动作前回答,所以不需要账号与网络;范围是根与命令树的
+第一级(`self.auth` 退回 `auth`,根/`self` 的索引由命令表生成)。项目根的 `build.mcpp` 只调用
+`mcpplibs.mplugin.cmdline::embed_default()`(runtime 包 reexport 的构建插件),由它扫描
+`docs/gitany-skills/`、校验格式、LF 归一,生成 `gitany.skills` 这个 C++ module(`sheet[]` 表)并用
+`mcpp::source` 加入构建;`gitany.agent_skills` import 它,把根与 `self` 的命令表交给 `install_default`。
+没有头文件、没有 include 路径,生成物在 `target/` 下。运行期的 `install_runtime` 只是开发期回退,发布不用。
 
 ### 10.3 守卫
 
@@ -582,7 +591,8 @@ See also。根 skill 是地图,末尾是由二进制生成的索引。仓库的 
 ### 11.1 依赖
 
 依赖从 mcpp-index 取模块化的库,以 `import` 使用;头文件的库不进依赖树;索引没有的,以最小的 `.cppm` 留在本仓库,
-或向上游贡献后替换:`nlohmann.json`、`marzer.tomlplusplus`、mcpplibs 的 `cmdline`、`os`、`tinyhttps`、
+或向上游贡献后替换:`nlohmann.json`、`marzer.tomlplusplus`、mcpplibs 的 `cmdline` 0.1.0(含 `agent-skills` feature 与
+`mcpp/cmdline` 构建插件)、`os`、`tinyhttps`、
 `mwrap.xxhash`、`mwrap.mbedtls`,mtest 是测试的框架。语言的基线是 C++23;C++26 的特性在有具体的设计需要、且两个
 编译器都支持时才采用。OpenKal 的镜像中标准库的 `path` 是 POSIX 的文法:需要拆解的路径经 `os::fs::absolute` 与
 `os::fs::generic` 取通用的拼写。

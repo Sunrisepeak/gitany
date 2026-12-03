@@ -106,6 +106,8 @@ struct Settings {
     long        timeout_s     = 300;
     long        retries       = 3;
     bool        tls_verify    = true;
+    std::string proxy;         // [http] proxy; env HTTPS_PROXY/ALL_PROXY wins
+    std::string no_proxy;      // [http] no_proxy; env NO_PROXY wins
 };
 
 // `gitany alias`: a name that expands to gitany arguments, never a shell (design
@@ -151,6 +153,8 @@ inline constexpr KeyInfo config_keys[] = {
     {"http", "timeout", "integer", "300", "", "a command's total budget, seconds"},
     {"http", "retries", "integer", "3", "", "idempotent retries on 408/429/5xx"},
     {"http", "tls_verify", "boolean", "true", "GITANY_TLS_VERIFY", "certificate verification; off is a recorded degradation"},
+    {"http", "proxy", "string", "", "HTTPS_PROXY", "the proxy (http, https, socks5, socks5h); HTTPS_PROXY/ALL_PROXY win"},
+    {"http", "no_proxy", "string", "", "NO_PROXY", "hosts that bypass the proxy: a host, a domain suffix, *"},
     {"history", "enabled", "boolean", "true", "GITANY_NO_HISTORY", "the operation history"},
     {"history", "level", "enum:ops,names,minimal", "ops", "", "how much of a target the history names"},
     {"history", "max_entries", "integer", "2000", "", "past this the oldest steps go"},
@@ -283,6 +287,13 @@ inline void parse_settings(const toml::table& tbl, ParsedConfig& out) {
             else if (table == "http" && key == "tls_verify") {
                 if (const auto* b = value.as_boolean()) s.tls_verify = b->get();
                 else out.errors.push_back("[http]: 'tls_verify' is not a boolean");
+            } else if (type == "string") {
+                if (const auto* v = value.as_string()) {
+                    if (table == "http" && key == "proxy") s.proxy = v->get();
+                    else if (table == "http" && key == "no_proxy") s.no_proxy = v->get();
+                } else {
+                    out.errors.push_back(std::format("[{}]: '{}' is not a string", table, key));
+                }
             }
         }
     }

@@ -52,6 +52,10 @@ help(cmdline 0.0.7 的分组与尾注 EXAMPLES / LEARN MORE)、裸运行的报�
 组内字母序、裸运行的分组提示、`gitany issue` / `gitany auth` / 拼错的动词三种回答;`tests/unit/skills.cpp`
 断言每个命令有分组、每个分组有 sheet、根索引按这张表的顺序。
 
+> 2026-12-03 晚更新:根 help 的方向改为**两组、一层**(`SUBCOMMANDS` / `SELF MANAGEMENT`),每个命令一句话;
+> 见 [agent CLI ecosystem design](2026-12-03-agent-cli-ecosystem-design.md) §9。F 落地后本节四组被取代,
+> 届时把本节 status 改成指向 §9,不要保留两份当前方案。
+
 ## 2. cmdline 0.0.7:分组与顺序
 
 **已完成(2026-12-03)。** mcpplibs/cmdline#15 合并为 `e7760f47`(squash),标签 `v0.0.7`,GitHub release `0.0.7`;

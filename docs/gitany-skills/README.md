@@ -31,7 +31,7 @@ by relative link). Links are relative to the skill's own directory.
 
 ## How they reach an agent
 
-`build.mcpp` embeds `docs/agent-skills/*/SKILL.md` (`gitany-<command>/` keyed by the command,
+`build.mcpp` embeds `docs/gitany-skills/*/SKILL.md` (`gitany-<command>/` keyed by the command,
 `gitany/` as the root's). The binary prints a skill's instructions and, for the root, appends
 the index built from every frontmatter — the format's progressive disclosure: the names and
 descriptions first, one skill's instructions when it is the one.

@@ -26,6 +26,7 @@ export module gitany.net;
 import std;
 import gitany.auth;
 import gitany.backend;
+import gitany.proxy;
 import gitany.sanitize;
 import mcpplibs.mwrap.xxhash;
 import mcpplibs.tinyhttps;
@@ -116,6 +117,10 @@ inline backend::Error classify(const backend::Request& r, const backend::HttpRes
         e.code   = ErrCode::Auth;
         e.remedy = "check the token's validity and scopes: gitany auth test <account>";
         break;
+    case 407:
+        e.code   = ErrCode::Auth;
+        e.remedy = "the proxy requires authentication: put user:password in HTTPS_PROXY (config [http] proxy), never on argv";
+        break;
     case 429:
     case 403:
         if (out.status == 429 || rate_limited_403) {
@@ -202,8 +207,10 @@ public:
     // `user_agent` is what every request names itself with — the CLI hands in
     // `gitany/<version>`, the transport does not know the program's version;
     // empty adds none.
-    explicit TinyTransport(bool verify_tls = true, std::chrono::seconds timeout = {}, std::string user_agent = {})
-        : verify_tls_(verify_tls), timeout_(timeout), user_agent_(std::move(user_agent)) {}
+    explicit TinyTransport(bool verify_tls = true, std::chrono::seconds timeout = {}, std::string user_agent = {},
+                           std::string proxy = {}, std::string no_proxy = {}, std::string proxy_source = "HTTPS_PROXY")
+        : verify_tls_(verify_tls), timeout_(timeout), user_agent_(std::move(user_agent)), proxy_(std::move(proxy)),
+          no_proxy_(std::move(no_proxy)), proxy_source_(std::move(proxy_source)) {}
 
     std::vector<std::string> extra_header_names() const override {
         return user_agent_.empty() ? std::vector<std::string>{} : std::vector<std::string>{"User-Agent"};
@@ -222,11 +229,26 @@ public:
         detail::add_user_agent(req.headers, user_agent_);
         req.body    = r.body;
 
+        // NO_PROXY is per target: a proxy that exempts this host is not used,
+        // and an unreadable proxy URL is refused before a byte is sent.
+        std::string proxy_url;
+        std::string proxy_display;
+        if (!proxy_.empty()) {
+            const auto chosen = proxy::for_url(r.url, proxy_, no_proxy_, proxy_source_);
+            if (!chosen)
+                return std::unexpected(backend::Error{backend::ErrCode::Usage, "proxy: " + chosen.error(),
+                                                      "fix [http] proxy / HTTPS_PROXY (http, https, socks5, socks5h), or add the host to NO_PROXY"});
+            if (*chosen) {
+                proxy_url     = (*chosen)->url;
+                proxy_display = (*chosen)->display;
+            }
+        }
         tinyhttps::HttpClientConfig cfg;
         cfg.maxRedirects         = r.follow_redirects ? 3 : 0;
         cfg.maxResponseBodyBytes = max_body_bytes;
         cfg.verifySsl            = verify_tls_;
         cfg.extraCaFile          = r.ca_file; // trusted beside the system's roots (design §8.5)
+        if (!proxy_url.empty()) cfg.proxy = proxy_url; // CONNECT for https targets; SOCKS for socks5
         if (timeout_ > std::chrono::seconds::zero()) {
             const auto ms = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(timeout_).count());
             cfg.readTimeoutMs    = ms;
@@ -238,7 +260,8 @@ public:
         // connection spares the next request its handshake.
         const int slot = r.follow_redirects ? 1 : 0;
         thread_local std::map<std::string, std::optional<tinyhttps::HttpClient>> clients[2];
-        auto&      client = clients[slot][r.ca_file];
+        const std::string client_key = r.ca_file + "\n" + proxy_url;
+        auto&      client = clients[slot][client_key];
         if (!client) client.emplace(cfg);
         const auto began = std::chrono::steady_clock::now();
         auto       resp  = client->send(req);
@@ -256,7 +279,9 @@ public:
             auto e = classify(r, out);
             // tinyhttps puts the path in its text when a CA file cannot be read
             // or holds no certificate; say which knob, before anyone turns verification off
-            if (out.status == 0 && !r.ca_file.empty() && resp.statusText.find(r.ca_file) != std::string::npos)
+            if (out.status == 0 && !proxy_display.empty())
+                e.remedy = std::format("the proxy {} could not reach {}: check {} / NO_PROXY", proxy_display, r.url, proxy_source_);
+            else if (out.status == 0 && !r.ca_file.empty() && resp.statusText.find(r.ca_file) != std::string::npos)
                 e.remedy = std::format("the CA file '{}' cannot be read or holds no certificate; fix it ([host.<name>] ca_file / GITANY_CA_FILE)", r.ca_file);
             // an image with no root store (openkal on Windows reads none) fails before it adds
             // the extra CA; the roots are then named in SSL_CERT_FILE
@@ -272,6 +297,9 @@ private:
     bool                verify_tls_;
     std::chrono::seconds timeout_;
     std::string          user_agent_;
+    std::string          proxy_;
+    std::string          no_proxy_;
+    std::string          proxy_source_;
 };
 
 // The retry policy of the thread (design §7.4): idempotent requests are retried

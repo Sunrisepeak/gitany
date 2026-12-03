@@ -160,12 +160,15 @@ enum class Op : std::uint64_t {
     // statuses where it states only those.
     commit_checks   = 1ull << 60,
     commit_statuses = 1ull << 61,
+    // the review surface (design §6): a pull request's files and its reviews.
+    pr_files        = 1ull << 62,
+    pr_reviews      = 1ull << 63,
 };
 
 // Every op of the table, bit 0 to bit 39: what a platform's rows and its
 // declarations together must cover (design §4.3) — the built-ins are
 // asserted against it, a platform file is validated against it.
-inline constexpr std::array<Op, 62> ops_all{{
+inline constexpr std::array<Op, 64> ops_all{{
     Op::tags_list,
     Op::tag_create,
     Op::tag_delete,
@@ -228,6 +231,8 @@ inline constexpr std::array<Op, 62> ops_all{{
     Op::job_retry,
     Op::commit_checks,
     Op::commit_statuses,
+    Op::pr_files,
+    Op::pr_reviews,
 }};
 
 constexpr Op  operator|(Op a, Op b) { return static_cast<Op>(static_cast<std::uint64_t>(a) | static_cast<std::uint64_t>(b)); }
@@ -248,6 +253,8 @@ inline std::string to_string(Op op) {
     case Op::job_retry:       return "job.retry";
     case Op::commit_checks:   return "commit.checks";
     case Op::commit_statuses: return "commit.statuses";
+    case Op::pr_files:        return "pr.files";
+    case Op::pr_reviews:      return "pr.reviews";
     case Op::search_repos:  return "search.repo";
     case Op::search_issues: return "search.issue";
     case Op::search_prs:    return "search.pr";
@@ -330,6 +337,9 @@ enum class Conv : std::uint8_t {
     names,     // an array of objects (or of strings) -> their names, an array of strings
     epoch_ms,    // milliseconds since the epoch (a platform's timestamp; 0 = none) -> UTC "YYYY-MM-DDTHH:MM:SSZ"
     result_word, // a status word that names a result, in whatever case -> success | failure | cancelled | skipped | timed_out; null for any other word
+    merge_state, // a platform's mergeability word -> clean | conflict | blocked | behind | draft | unstable | unknown | other
+    review_state,// a review state -> approved | changes_requested | commented | pending | dismissed | other
+    change_status, // a change object's new_file/deleted_file/renamed_file -> added | removed | renamed | modified | changed
 };
 
 struct FieldMap {
@@ -819,6 +829,37 @@ inline nlohmann::json convert(const nlohmann::json& v, Conv c) {
         }
         return nullptr;
     }
+    case Conv::merge_state: {
+        std::string word = v.is_string() ? v.get<std::string>() : std::string{};
+        std::ranges::transform(word, word.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        if (word == "clean" || word == "mergeable") return std::string("clean");
+        if (word == "dirty" || word == "conflict" || word == "conflicts") return std::string("conflict");
+        if (word == "blocked" || word == "not_approved" || word == "ci_must_pass" || word == "discussions_not_resolved" || word == "not_mergeable")
+            return std::string("blocked");
+        if (word == "behind" || word == "need_rebase") return std::string("behind");
+        if (word == "draft" || word == "draft_status") return std::string("draft");
+        if (word == "unstable" || word == "has_hooks" || word == "unchecked" || word == "checking") return std::string("unstable");
+        if (word == "unknown" || word == "preparing" || word.empty()) return std::string("unknown");
+        return std::string("other");
+    }
+    case Conv::review_state: {
+        std::string word = v.is_string() ? v.get<std::string>() : std::string{};
+        std::ranges::transform(word, word.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        if (word == "approved") return std::string("approved");
+        if (word == "changes_requested" || word == "changes requested") return std::string("changes_requested");
+        if (word == "commented" || word == "comment") return std::string("commented");
+        if (word == "pending") return std::string("pending");
+        if (word == "dismissed") return std::string("dismissed");
+        return std::string("other");
+    }
+    case Conv::change_status: {
+        if (!v.is_object()) return nlohmann::json();
+        if (v.value("new_file", false) || v.value("new", false)) return std::string("added");
+        if (v.value("deleted_file", false) || v.value("deleted", false)) return std::string("removed");
+        if (v.value("renamed_file", false) || v.value("renamed", false)) return std::string("renamed");
+        if (v.value("copied_file", false) || v.value("copied", false)) return std::string("copied");
+        return std::string("modified");
+    }
     case Conv::result_word: {
         // Measured 2026-12-03: gitlab spells a pipeline's or a job's result in its status
         // (success, failed, canceled, skipped); gitcode spells it in capitals (COMPLETED,
@@ -1031,6 +1072,11 @@ struct Request {
     // are not, and a transport failure after sending them leaves the remote
     // state unknown (design §7.5).
     bool idempotent() const { return method != "POST" && method != "PATCH"; }
+    // A dry-run plan says why a request exists, and when it is conditional
+    // (a draft fallback's list runs only when the tag read was 404). Empty on
+    // a request a verb plans as itself.
+    std::string purpose;
+    std::string when;
 };
 
 // The transport's answer in this module's own vocabulary — what a plan's
@@ -1188,6 +1234,9 @@ public:
     // is being converted; when all four are rows, the pairs go.
     virtual std::span<const OpSpec> ops() const { return {}; }
     // The row of an op whose `when` holds for these variables; the first one.
+    // A draft release's asset is read by its id with the credential, a route
+    // no verb's row states (design §4.2). Empty: the platform has no draft.
+    virtual std::optional<Request> asset_content(const Vars&) const { return std::nullopt; }
     const OpSpec* row(Op op, const Vars& vars = {}) const {
         for (const auto& r : ops()) {
             if (r.op != op || !holds(r.when, vars)) continue;

@@ -9,7 +9,7 @@ license: Apache-2.0
 One CLI for GitHub, GitLab, Gitee, GitCode and the platforms a TOML file describes. Every
 answer is one envelope (`gitany.v1`); every write rehearses with `--dry-run`; a token never
 reaches argv or a URL. The repository is https://github.com/Sunrisepeak/gitany; every link
-below is relative to this skill's directory, `docs/agent-skills/gitany/`.
+below is relative to this skill's directory, `docs/gitany-skills/gitany/`.
 
 ## The rules
 
@@ -30,6 +30,7 @@ below is relative to this skill's directory, `docs/agent-skills/gitany/`.
 | read a repository | `repo get` → `commit list` → `release list` → `run list` | `gitany repo --agent-skill-doc`, `gitany commit --agent-skill-doc`, `gitany release --agent-skill-doc`, `gitany run --agent-skill-doc` |
 | propose a change | `issue create` → push a branch (git) → `pr create` → `pr labels` → `pr merge` | `gitany issue --agent-skill-doc`, `gitany pr --agent-skill-doc`, `gitany label --agent-skill-doc` |
 | ship a release | `tag create` → `release create` → `asset upload` → `asset verify` → `release edit --draft false` | `gitany tag --agent-skill-doc`, `gitany release --agent-skill-doc`, `gitany asset --agent-skill-doc` |
+| manage the tool | `gitany self auth`, `gitany self config`, `gitany self platforms`, `gitany self schema`, `gitany self history` | `gitany self --agent-skill-doc` |
 | mirror everywhere | accounts and a plan → `mirror --dry-run` → `mirror` → `history` | `gitany mirror --agent-skill-doc`, `gitany history --agent-skill-doc` |
 | watch CI | `run list` → `run view` → `run logs` → `workflow start` | `gitany run --agent-skill-doc`, `gitany workflow --agent-skill-doc` |
 | find something | `search repo`, `search issue`, `search pr`, `search code` | `gitany search --agent-skill-doc` |
@@ -48,6 +49,9 @@ each description, ends this skill.
   before an answer is parsed.
 - One account per agent (`--account`) keeps rate budgets apart; a pool spreads a mirror's steps.
 - Every list pages alike: `--limit`, `--page`, `--max-pages`. `--json` for anything parsed.
+- A draft release is read by tag through a list fallback; its assets are listed and downloaded by
+  id. A proxy in the environment is used (`HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY`), never an argv
+  flag. An upload with the same name and a different digest is a conflict (8) unless `--replace`.
 - Every invocation appends one line to `~/.gitany/history.jsonl`
   (`gitany history --agent-skill-doc`).
 
