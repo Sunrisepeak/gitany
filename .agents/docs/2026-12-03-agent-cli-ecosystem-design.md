@@ -1168,7 +1168,8 @@ sources = ["src/skills.cppm"]
   符号链接；app 名/命令名只接受 `[A-Za-z0-9._-]`，不允许 `/`、`\`、`..`；Windows 的盘符/长路径不进入 key。
 - 大小写：key 比较区分大小写；Windows 上由文件系统保证不能出现仅大小写不同的两个目录，不作额外折叠。
 - 归一：CRLF → LF；按内容比较，不重写未变化的文件。
-- 生成：`sheet[]` 表，确定性排序；`rerun_if_changed_glob` + 每个输入；头在 `target/`，`mcpp pack` 不额外收集。
+- 生成：`sheet[]` 表在 `<app>.skills` module 里，确定性排序；`rerun_if_changed_glob` + 每个输入；
+  生成的 `.cppm` 在 `target/`，`mcpp pack` 不额外收集。
   `AGENTS.md` 回退时表里只有 `root` 一行，并在 build 输出一条 warning（不是静默降级）。
 - 迁移（一步到位）：`docs/agent-skills/*` → `docs/gitany-skills/*`；`docs/agent-skills/README.md`、
   `build.mcpp`、`tests/unit/skills.cpp`、`.agents/docs/architecture.md`、`AGENTS.md`、README、skill 正文里的
@@ -1419,7 +1420,7 @@ runtime/build 测试在 Linux/macOS/Windows 三条腿跑。
 | skill 嵌入 | `build.mcpp`（目标 cmdline `mcpp/cmdline/` 的 `embed_default`/`embed`，生成 `.cppm` module）、`src/agent-skills.cppm`（import 生成 module） |
 | 根 help 的测试 | `tests/e2e/cli.cpp:178`（当前四个标题，目标两个）、`:195`（裸运行）、`tests/unit/skills.cpp:102`（当前 23/order/groups，目标 20/8/24/25） |
 | cmdline（另一仓库） | `src/cmdline.cppm`（`HelpOptions`、`listed`、`snapshot`）、目标 `src/agent_skills.cppm` 可选模块 |
-| cmdline build（另一仓库） | 目标 `src/build/skills.cppm`；只用 `mcpp` 的 build API，自己写 header |
+| cmdline build（另一仓库） | 目标 `mcpp/cmdline/src/skills.cppm`；只用 `mcpp` 的 build API，写 `.cppm` module，不写 header |
 | 传输 | `src/net.cppm`（`TinyTransport`、`send_plain`、`classify`） |
 | 测试 | `tests/e2e/replay.cpp`（假平台）、`tests/e2e/cli.cpp:43`（`clean_env`） |
 
