@@ -68,9 +68,9 @@ programs = ["build:mcpplibs.openkal-platform@0.32.1"]
 
 [package."cmdline"]
 namespace = "mcpplibs"
-version = "0.0.6"
-source  = "index+mcpplibs@0.0.6"
-hash    = "fnv1a:f5015bdab7dc313b"
+version = "0.0.7"
+source  = "index+mcpplibs@0.0.7"
+hash    = "fnv1a:f5015adab7dc2f88"
 targets = ["aarch64-macos", "aarch64-openkal", "x86_64-linux-gnu", "x86_64-linux-musl", "x86_64-openkal", "x86_64-windows-msvc"]
 
 [package."openkal"]
@@ -141,21 +141,21 @@ source  = "index+mcpplibs@0.4.8"
 hash    = "fnv1a:c06e42a4f73f118f"
 targets = ["aarch64-macos", "x86_64-linux-gnu", "x86_64-linux-musl", "x86_64-openkal", "x86_64-windows-msvc"]
 
-[package."mcpplibs.os+b2526a46d8c59"]
+[package."mcpplibs.os+b25233a6d8c56"]
 namespace = "mcpplibs"
 version = "0.4.5"
 source  = "index+mcpplibs@0.4.5"
 hash    = "fnv1a:c06e45a4f73f16a8"
 targets = ["aarch64-macos", "x86_64-linux-gnu", "x86_64-linux-musl", "x86_64-windows-msvc"]
-programs = ["build:gitany@2026.12.3.2"]
+programs = ["build:gitany@2026.12.3.3"]
 
-[package."mcpplibs.os+b845d248c6497"]
+[package."mcpplibs.os+b7243043cca9b"]
 namespace = "mcpplibs"
 version = "0.4.5"
 source  = "index+mcpplibs@0.4.5"
 hash    = "fnv1a:c06e45a4f73f16a8"
 targets = ["x86_64-openkal"]
-programs = ["build:gitany@2026.12.3.2", "build:mcpplibs.openkal-platform@0.32.1"]
+programs = ["build:gitany@2026.12.3.3", "build:mcpplibs.openkal-platform@0.32.1"]
 
 [package."tinyhttps"]
 namespace = "mcpplibs"

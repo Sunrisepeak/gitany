@@ -26,15 +26,15 @@ below is relative to this skill's directory, `docs/agent-skills/gitany/`.
 
 | To | In order | The decisions are in |
 |---|---|---|
-| add an account | `auth add` → `auth test` | [auth](../gitany-auth/SKILL.md) |
-| read a repository | `repo get` → `commit list` → `release list` → `run list` | [repo](../gitany-repo/SKILL.md), [commit](../gitany-commit/SKILL.md), [release](../gitany-release/SKILL.md), [run](../gitany-run/SKILL.md) |
-| propose a change | `issue create` → push a branch (git) → `pr create` → `pr labels` → `pr merge` | [issue](../gitany-issue/SKILL.md), [pr](../gitany-pr/SKILL.md), [label](../gitany-label/SKILL.md) |
-| ship a release | `tag create` → `release create` → `asset upload` → `asset verify` → `release edit --draft false` | [tag](../gitany-tag/SKILL.md), [release](../gitany-release/SKILL.md), [asset](../gitany-asset/SKILL.md) |
-| mirror everywhere | accounts and a plan → `mirror --dry-run` → `mirror` → `history` | [mirror](../gitany-mirror/SKILL.md), [history](../gitany-history/SKILL.md) |
-| watch CI | `run list` → `run view` → `run logs` → `workflow start` | [run](../gitany-run/SKILL.md), [workflow](../gitany-workflow/SKILL.md) |
-| find something | `search repo`, `search issue`, `search pr`, `search code` | [search](../gitany-search/SKILL.md) |
-| call what no verb names | `platforms show <id>` → `api` | [api](../gitany-api/SKILL.md), [platforms](../gitany-platforms/SKILL.md) |
-| a platform of your own | the TOML → `platforms validate` → `platforms add` | [platforms](../gitany-platforms/SKILL.md), [the grammar](../../platforms.md) |
+| add an account | `auth add` → `auth test` | `gitany auth --agent-skill-doc` |
+| read a repository | `repo get` → `commit list` → `release list` → `run list` | `gitany repo --agent-skill-doc`, `gitany commit --agent-skill-doc`, `gitany release --agent-skill-doc`, `gitany run --agent-skill-doc` |
+| propose a change | `issue create` → push a branch (git) → `pr create` → `pr labels` → `pr merge` | `gitany issue --agent-skill-doc`, `gitany pr --agent-skill-doc`, `gitany label --agent-skill-doc` |
+| ship a release | `tag create` → `release create` → `asset upload` → `asset verify` → `release edit --draft false` | `gitany tag --agent-skill-doc`, `gitany release --agent-skill-doc`, `gitany asset --agent-skill-doc` |
+| mirror everywhere | accounts and a plan → `mirror --dry-run` → `mirror` → `history` | `gitany mirror --agent-skill-doc`, `gitany history --agent-skill-doc` |
+| watch CI | `run list` → `run view` → `run logs` → `workflow start` | `gitany run --agent-skill-doc`, `gitany workflow --agent-skill-doc` |
+| find something | `search repo`, `search issue`, `search pr`, `search code` | `gitany search --agent-skill-doc` |
+| call what no verb names | `platforms show <id>` → `api` | `gitany api --agent-skill-doc`, `gitany platforms --agent-skill-doc` |
+| a platform of your own | the TOML → `platforms validate` → `platforms add` | `gitany platforms --agent-skill-doc`, [the grammar](../../platforms.md) |
 | change gitany itself | the issue → the pull request → the repository's skill | [contributing](../../../.agents/skills/gitany-contributing/SKILL.md) |
 
 Every command answers its skill: `gitany <command> --agent-skill-doc`. The index of them, with
@@ -49,7 +49,7 @@ each description, ends this skill.
 - One account per agent (`--account`) keeps rate budgets apart; a pool spreads a mirror's steps.
 - Every list pages alike: `--limit`, `--page`, `--max-pages`. `--json` for anything parsed.
 - Every invocation appends one line to `~/.gitany/history.jsonl`
-  ([history](../gitany-history/SKILL.md)).
+  (`gitany history --agent-skill-doc`).
 
 ## Diagnose locally
 
@@ -67,7 +67,7 @@ each description, ends this skill.
 
 `gitany issue create --title <title> --body-file <notes>` opens the discussion; `gitany pr create
 --head <branch> --base main --title <title> --body-file <notes>` opens the change once git pushed
-the branch; `pr labels`, `pr comment`, `pr merge` carry it — [issue](../gitany-issue/SKILL.md),
-[pr](../gitany-pr/SKILL.md). To change gitany itself read [the rules](../../../AGENTS.md), then
+the branch; `pr labels`, `pr comment`, `pr merge` carry it — `gitany issue --agent-skill-doc`,
+`gitany pr --agent-skill-doc`. To change gitany itself read [the rules](../../../AGENTS.md), then
 [contributing](../../../.agents/skills/gitany-contributing/SKILL.md); a bug is reported with
 [reporting an issue](../../../.agents/skills/gitany-report-issue/SKILL.md).

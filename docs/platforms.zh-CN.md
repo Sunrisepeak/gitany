@@ -38,6 +38,7 @@ gitany release list -R intra.example.com/owner/repo
 | `auth_header` | `Name: scheme`(`Authorization: Bearer` → `Authorization: Bearer <token>`),或光秃秃的 `Name`(`PRIVATE-TOKEN` → `PRIVATE-TOKEN: <token>`) |
 | `header_auth` | 这个头的形式是否已对平台实测;`false` 时拒绝 token,除非 `--allow-query-auth` 明确接受这次降级(CI 里不允许) |
 | `web_host` | 拼网页地址用的主机,也就是 `-R host/owner/repo` 里点名的那个 |
+| `permissions_header` | 可选:说出一次拒绝需要哪些权限的响应头名(GitHub 的 `X-Accepted-GitHub-Permissions`);403 时 `error.permissions` 带它的原话,remedy 写缺哪一项 |
 | `hosts` | 允许名单:光主机名,无通配符、无协议;token 只到达这些主机 |
 | `caps` | 可选:`repo.create`、`repo.delete`、`release.delete`、`immutable_release`、`asset_sha256_remote` |
 | `[rate_limit]` | `remaining`、`reset`、`limit` 是响应头名;`rps`、`burst` 是预算 |
@@ -55,6 +56,16 @@ gitany release list -R intra.example.com/owner/repo
 "pr.close"    = "nothing verified says a pull request can be closed through the API"
 "search.code" = "the platform publishes no code search endpoint"
 "run.list"    = "the actions route is unverified until probed with a credential"
+```
+
+一个选项的词,平台只服务其中几个时也在这里声明;其余的词在任何请求发出之前被拒,带上原因:
+
+```toml
+[[option_values]]
+op     = "pr.merge"
+option = "method"
+values = ["merge", "squash"]
+reason = "a merge request is merged or squashed into its target; a rebase onto it is another endpoint there"
 ```
 
 目录里的每个动词(`gitany schema` 列出)要么有一行,要么在这里声明为 `supported`、`unsupported` 或
@@ -85,17 +96,18 @@ headers = ["Accept: application/json", "Content-Type: application/json"]
 |---|---|
 | `op` | 目录里的动词,`noun.verb` |
 | `method` | `GET`、`POST`、`PATCH`、`DELETE` |
-| `path` | 可含 `{owner}` `{repo}` 和动词自己的参数 |
-| `query` | 查询模板;`{#limit}`、`{#page}` 是列表自己的变量 |
+| `path` | 可含 `{owner}` `{repo}` 和动词自己的参数;相对 `api_base`,以 `//` 开头时从 host 的根读起(GitCode 的 actions 在 `/api/v8`,`/api/v5` 的 base 之外) |
+| `query` | 查询模板;`{#limit}`、`{#page}` 是列表自己的变量;`{?key=name}` 是可选的参数 `&key=value`,变量给出了才发 |
 | `body` | JSON 模板:`{name}` 把值放成 JSON 字符串,`{=name}` 在你自己写的字符串里做转义 |
 | `page` | `none`、`link_next`、`next_header` 或 `page_param` |
 | `items` | 指向答案里那个数组的 JSON 指针 |
-| `fields` | `[{ to, from, conv }]`:从 JSON 指针读出并转换 —— `text`、`id`、`number`、`boolean`、`first_line`、`state`、`rfc3339`、`size`、`present`、`base_name`、`dir_name`、`web_repo`、`names`(对象数组取其 `name`,字符串数组原样) |
+| `fields` | `[{ to, from, conv }]`:从 JSON 指针读出并转换 —— `text`、`id`、`number`、`boolean`、`first_line`、`state`、`rfc3339`、`epoch_ms`(平台的毫秒时间戳,0 读 null)、`size`、`present`、`base_name`、`dir_name`、`web_repo`、`names`(对象数组取其 `name`,字符串数组原样)、`result_word`(同时是阶段和结果的状态词 → `success | failure | cancelled | skipped | timed_out`) |
 | `headers` | 固定的头,`Name: value` |
 | `vars` | `[{ name, tmpl, map }]`:请求前算出的变量 |
 | `body_fields` | `[{ name, from, type, truth, required }]`:创建或编辑的请求体,由选项拼成(`type` 是 `string`、`bool` 或 `number`;`bool` 要写 `truth`) |
+| `body_arrays`、`body_pairs` | `[{ name, from, split }]`:成员是选项的值拆成的数组;`[{ name, from, item_sep, kv_sep }]`:成员是它的 `key=value` 项拼成的对象(手动启动的 inputs) |
 | `steps`、`uploaded_url_pointer`、`stamp` | 上传的两跳:先拿到目标,再送字节 —— 从内置平台抄 |
-| `skip_when_present`、`nested_to`、`nested_from`、`nested_fields`、`when`、`post` | 平台答案形状需要的细化;内置平台的 `platforms show` 是参考 |
+| `skip_when_present`、`nested_to`、`nested_from`、`nested_fields`、`when`、`post` | 平台答案形状需要的细化;`when` 写 `"x"`、`"!x"`、`"x=v"` 或 `"!x=v"`;内置平台的 `platforms show` 是参考 |
 
 ## validate 守住的
 

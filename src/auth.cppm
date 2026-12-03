@@ -44,6 +44,10 @@ struct ResolvedToken {
     // The roots to trust beside the system's for this account's host
     // (design §8.5): the [host.<h>] rule's ca_file, else GITANY_CA_FILE. Empty = none.
     std::string ca_file;
+    // The response header naming the permissions a refusal needed (the platform's
+    // fact, BackendDesc::permissions_header): what gitany.net reads on a 403 to say
+    // what the token lacks. Empty = the platform states none.
+    std::string permissions_header;
     // A degradation record (design §1.3: "Doing less is never silent"). Set when
     // the platform's header form is unverified and the caller accepted that;
     // the CLI prints it, and the envelope carries it.
@@ -135,6 +139,7 @@ backend::Result<ResolvedToken> resolve_header(const backend::BackendDesc& desc, 
     const std::string form(desc.caps.auth_header);
     const auto        colon = form.find(':');
     out.header_name = header_name_of(desc);
+    out.permissions_header = desc.permissions_header;
     const std::string scheme = colon == std::string::npos ? ""
                                                           : form.substr(colon + 1)
                                                                 | std::views::drop_while([](char c) { return c == ' '; })

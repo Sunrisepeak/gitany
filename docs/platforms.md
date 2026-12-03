@@ -40,6 +40,7 @@ For one run without installing — a test, CI — pass `--platform-file intra.to
 | `auth_header` | `Name: scheme` (`Authorization: Bearer` → `Authorization: Bearer <token>`) or a bare `Name` (`PRIVATE-TOKEN` → `PRIVATE-TOKEN: <token>`) |
 | `header_auth` | whether that header form was verified against the platform; `false` refuses the token unless `--allow-query-auth` acknowledges the degradation (never in CI) |
 | `web_host` | the host a web URL is built on — the host `-R host/owner/repo` names |
+| `permissions_header` | optional: the response header naming the permissions a refusal needed (github's `X-Accepted-GitHub-Permissions`); on a 403 `error.permissions` carries it as spelled, and the remedy names what to add |
 | `hosts` | the allow-list: bare hosts, no wildcard, no scheme; a token reaches only these |
 | `caps` | optional: `repo.create`, `repo.delete`, `release.delete`, `immutable_release`, `asset_sha256_remote` |
 | `[rate_limit]` | `remaining`, `reset`, `limit` — response header names; `rps`, `burst` — the budget |
@@ -57,6 +58,16 @@ For one run without installing — a test, CI — pass `--platform-file intra.to
 "pr.close"    = "nothing verified says a pull request can be closed through the API"
 "search.code" = "the platform publishes no code search endpoint"
 "run.list"    = "the actions route is unverified until probed with a credential"
+```
+
+An option whose words a platform serves only in part is declared too; the other words are refused before any request, with the reason:
+
+```toml
+[[option_values]]
+op     = "pr.merge"
+option = "method"
+values = ["merge", "squash"]
+reason = "a merge request is merged or squashed into its target; a rebase onto it is another endpoint there"
 ```
 
 Every verb of the catalog (`gitany schema` lists them) is served by a row or declared here as
@@ -88,17 +99,18 @@ headers = ["Accept: application/json", "Content-Type: application/json"]
 |---|---|
 | `op` | a verb of the catalog, `noun.verb` |
 | `method` | `GET`, `POST`, `PATCH`, `DELETE` |
-| `path` | with `{owner}` `{repo}` and the verb's own arguments |
-| `query` | a query template; `{#limit}`, `{#page}` are the list's own variables |
+| `path` | with `{owner}` `{repo}` and the verb's own arguments; relative to `api_base`, or from the host's root when it starts with `//` (GitCode's actions are `/api/v8`, beside a `/api/v5` base) |
+| `query` | a query template; `{#limit}`, `{#page}` are the list's own variables; `{?key=name}` is an extra parameter, `&key=value`, sent only when the variable is given |
 | `body` | a JSON template: `{name}` puts the value as a JSON string, `{=name}` escapes it inside a string of yours |
 | `page` | `none`, `link_next`, `next_header` or `page_param` |
 | `items` | a JSON pointer to the array inside an answer |
-| `fields` | `[{ to, from, conv }]`: an answer field read from a JSON pointer and converted — `text`, `id`, `number`, `boolean`, `first_line`, `state`, `rfc3339`, `size`, `present`, `base_name`, `dir_name`, `web_repo`, `names` (an array of objects → their `name`, an array of strings as is) |
+| `fields` | `[{ to, from, conv }]`: an answer field read from a JSON pointer and converted — `text`, `id`, `number`, `boolean`, `first_line`, `state`, `rfc3339`, `epoch_ms` (a platform's milliseconds; 0 reads null), `size`, `present`, `base_name`, `dir_name`, `web_repo`, `names` (an array of objects → their `name`, an array of strings as is), `result_word` (a status word that is the phase and the outcome both → `success | failure | cancelled | skipped | timed_out`) |
 | `headers` | fixed headers, `Name: value` |
 | `vars` | `[{ name, tmpl, map }]`: a variable computed before the request |
 | `body_fields` | `[{ name, from, type, truth, required }]`: a create's or an edit's body, assembled from the flags (`type` is `string`, `bool` or `number`; a `bool` names its `truth`) |
+| `body_arrays`, `body_pairs` | `[{ name, from, split }]`: a member that is the option's value split into an array; `[{ name, from, item_sep, kv_sep }]`: a member that is an object of its `key=value` items (a dispatch's inputs) |
 | `steps`, `uploaded_url_pointer`, `stamp` | the upload's hops: a prepared target, then the bytes — copy them from a built-in |
-| `skip_when_present`, `nested_to`, `nested_from`, `nested_fields`, `when`, `post` | the refinements a platform's answer shape needs; `platforms show` of a built-in is the reference |
+| `skip_when_present`, `nested_to`, `nested_from`, `nested_fields`, `when`, `post` | the refinements a platform's answer shape needs; `when` is `"x"`, `"!x"`, `"x=v"` or `"!x=v"`; `platforms show` of a built-in is the reference |
 
 ## What validate keeps
 

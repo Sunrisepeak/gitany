@@ -8,6 +8,7 @@ import std;
 import mcpplibs.mtest;
 
 import gitany.agent_skills;
+import gitany.schema;
 
 using namespace mcpplibs::mtest;
 
@@ -81,7 +82,7 @@ UTest skills_suite{"agent skills", [] {
     };
 
     "the index names every skill but the root, with the description that says when"_test = [] {
-        const auto index = gitany::agent_skills::index();
+        const auto index = gitany::agent_skills::index(gitany::schema::command_order());
         expect(fatal(index.starts_with("\n## The skills in this binary\n")));
         std::size_t rows = 0;
         for (const auto& key : gitany::agent_skills::sheet_keys()) {
@@ -96,6 +97,33 @@ UTest skills_suite{"agent skills", [] {
         }
         expect(fatal(rows >= 20)) << rows;
         expect(eq(index.contains("| gitany |"), false)) << "the root is the skill the index follows";
+    };
+
+    "the help's order is one list: every command has a group and a sheet, every sheet a command, and the index reads in that order"_test = [] {
+        const auto order = gitany::schema::command_order();
+        expect(eq(order.size(), std::size_t{23})) << order.size() << "commands";
+        expect(fatal(!order.empty()));
+        expect(order.front() == "auth") << "the first step comes first";
+        std::vector<std::string_view> groups;
+        for (const auto command : order) {
+            const auto group = gitany::schema::group_of(command);
+            expect(fatal(!group.empty())) << command << " sits in no group";
+            if (groups.empty() || groups.back() != group) groups.push_back(group);
+            expect(fatal(gitany::agent_skills::sheet(command).has_value())) << std::format("{}: a command with no sheet", command);
+        }
+        expect(eq(groups, gitany::schema::group_order())) << "group by group, as the table names them";
+        for (const auto& key : gitany::agent_skills::sheet_keys()) { // and no sheet without a command
+            const auto command = command_of(key);
+            if (command == "root") continue;
+            expect(fatal(std::ranges::find(order, std::string_view(command)) != order.end())) << key;
+        }
+        const auto index = gitany::agent_skills::index(order);
+        std::size_t at   = 0;
+        for (const auto command : order) {
+            const auto row = index.find(std::format("| `gitany {} --agent-skill-doc` |", command), at);
+            expect(fatal(row != std::string::npos)) << std::format("{}: the index names it, in the help's order", command);
+            at = row + 1;
+        }
     };
 
     "every link a skill makes resolves, from the skill's own directory"_test = [] {
@@ -121,5 +149,31 @@ UTest skills_suite{"agent skills", [] {
                     << std::format("{}: {} -> {} does not exist", key, target, resolved.string());
             }
         }
+    };
+
+    "a skill points at another skill by its command, and the command has a sheet"_test = [] {
+        // A relative path to a sibling holds only inside the repository: an agent with the
+        // binary alone could not open it, and the repository serves main's text, not this
+        // binary's. Measured 2026-12-03: 138 such pointers across the 24 sheets.
+        const auto keys = gitany::agent_skills::sheet_keys();
+        const auto has  = [&](std::string_view command) { return std::ranges::find(keys, std::format("{}.md", command)) != keys.end(); };
+        std::size_t pointers = 0;
+        for (const auto& key : keys) {
+            const auto s = gitany::agent_skills::sheet(command_of(key));
+            expect(fatal(s.has_value())) << key;
+            expect(s->find("](../gitany") == std::string_view::npos) << key << " points at a sibling skill by path";
+            for (std::size_t at = 0; (at = s->find("--agent-skill-doc", at)) != std::string_view::npos; at += 17) {
+                const auto open = s->rfind('`', at);
+                if (open == std::string_view::npos || at - open > 24 || at < 2) continue;
+                const auto words = s->substr(open + 1, at - open - 2);
+                // prose that names the flag, and the root's `gitany <command> …` template, are not pointers
+                if (!words.starts_with("gitany") || words.find('<') != std::string_view::npos) continue;
+                const auto command = words.size() > 7 ? words.substr(7) : std::string_view{};
+                expect(has(command.empty() ? std::string_view{"root"} : command))
+                    << key << " names `gitany " << command << " --agent-skill-doc`, which has no sheet";
+                ++pointers;
+            }
+        }
+        expect(pointers > 100) << pointers << " pointers across the sheets";
     };
 }};

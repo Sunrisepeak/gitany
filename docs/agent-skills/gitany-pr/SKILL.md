@@ -25,11 +25,18 @@ $ gitany pr create --head feature/x --base main --title "x" --body "what changed
 
 ## Heuristics
 
-- The head must be on the platform: `git push` first; [branch list](../gitany-branch/SKILL.md)
+- The head must be on the platform: `git push` first; `branch list` → `gitany branch --agent-skill-doc`
   says whether it is.
 - `pr edit` takes `--title`, `--body`, `--body-file` — at least one; `pr comment` takes
   `--body` or `--body-file`. Keep long prose out of argv: `--body-file -` reads stdin.
-- `pr labels N --labels a,b` adds labels; the labels themselves are [label](../gitany-label/SKILL.md)'s.
+- `pr labels N --labels a,b` adds labels; the labels themselves are `gitany label --agent-skill-doc`'s.
+- `pr merge N --method squash` picks the way where the platform has more than one (GitHub: merge,
+  squash, rebase; GitLab: merge, squash); a platform that states one way refuses the others by name.
+- `pr merge N --expect-head <sha>` reads the request first and merges nothing when its head is
+  another commit (exit 8): the change moved since it was read.
+- `pr merge N --subject <text> --body <text>` name the commit the merge lands (GitHub's
+  `commit_title`/`commit_message`, GitLab's `squash_commit_message`/`merge_commit_message`): a
+  platform that states neither refuses them by name.
 - `pr merge` and `pr close` are destructive: `--yes` off a terminal. `pr reopen` is a write
   that rehearses with `--dry-run`.
 - `pr comments N` reads the discussion; `pr get N` the request itself.
@@ -38,9 +45,9 @@ $ gitany pr create --head feature/x --base main --title "x" --body "what changed
 
 | To | In order | See |
 |---|---|---|
-| propose a change | `issue create` → `branch create` → commits and `git push` → `pr create` → `pr labels` → `pr merge` | [issue](../gitany-issue/SKILL.md), [branch](../gitany-branch/SKILL.md) |
-| review a change | `commit compare --base main --head feature/x` → `pr get` → `pr comment` | [commit](../gitany-commit/SKILL.md) |
-| watch it land | `pr get N` → `run list` (the CI it triggered) | [run](../gitany-run/SKILL.md) |
+| propose a change | `issue create` → `branch create` → commits and `git push` → `pr create` → `pr labels` → `pr merge` | `gitany issue --agent-skill-doc`, `gitany branch --agent-skill-doc` |
+| review a change | `commit compare --base main --head feature/x` → `pr get` → `pr comment` | `gitany commit --agent-skill-doc` |
+| watch it land | `pr get N` → `run list` (the CI it triggered) | `gitany run --agent-skill-doc` |
 | contribute to gitany itself | the same, on the gitany repository | [contributing](../../../.agents/skills/gitany-contributing/SKILL.md) |
 
 ## Reference
@@ -53,5 +60,5 @@ $ gitany pr create --head feature/x --base main --title "x" --body "what changed
 
 ## See also
 
-[issue](../gitany-issue/SKILL.md) — the same discussion verbs; [label](../gitany-label/SKILL.md) —
-what `pr labels` applies; [run](../gitany-run/SKILL.md) — the CI a request triggers.
+`gitany issue --agent-skill-doc` — the same discussion verbs; `gitany label --agent-skill-doc` —
+what `pr labels` applies; `gitany run --agent-skill-doc` — the CI a request triggers.

@@ -140,6 +140,12 @@ class Handler(BaseHTTPRequestHandler):
             self.json_reply(429, {"message": "rate limited"}, {"Retry-After": "1", "X-RateLimit-Remaining": "0",
                                                                 "X-RateLimit-Limit": "100"})
             return True
+        if token.startswith("NOPERM"):
+            # github's refusal of a token that lacks a permission (measured 2026-12-03): the
+            # header names what the request needed
+            self.json_reply(403, {"message": "Resource not accessible by personal access token"},
+                            {"X-Accepted-GitHub-Permissions": "issues=write"})
+            return True
         if token.startswith("INVALID"):
             self.json_reply(401, {"message": "Unauthorized"})
             return True
@@ -239,6 +245,8 @@ class Handler(BaseHTTPRequestHandler):
             self.github(path, method, base, query)
         elif path.startswith("/api/v4/"):
             self.gitlab(path, method, base)
+        elif path.startswith("/api/v8/"):
+            self.gitcode_v8(path, method, base, query)
         else:
             self.gitcode(path, method, base)
 
@@ -377,6 +385,41 @@ class Handler(BaseHTTPRequestHandler):
         else:
             self.json_reply(404, {"message": "Not Found Project"})
 
+    # gitcode's actions API under /api/v8 (measured with a credential,
+    # 2026-12-03; AtomGit's API docs): one word in capitals carries the phase
+    # and the outcome, the times are milliseconds, nothing names a next page
+    def gitcode_v8(self, path, method, base, query=""):
+        api = path[len("/api/v8"):]
+        h = self.budget()
+        run = {"workflow_id": "wf1", "workflow_name": "CI", "file_path": ".gitcode/workflows/ci.yml", "title": "push",
+               "event": "Push", "run_number": 3, "head_branch": "main", "head_sha": self.SHA_MAIN, "pull_request_id": None,
+               "actor": {"id": "64", "login": "mirror-bot", "name": "Mirror Bot"}, "start_time": 1770123456000,
+               "end_time": 1770123468000, "pause_time": 0}
+        if api == "/repos/o/r/actions/runs" and method == "GET":
+            q = parse_qs(query)
+            if (q.get("branch") and q["branch"][0] != "main") or (q.get("workflow_name") and q["workflow_name"][0] != "CI"):
+                self.json_reply(200, {"total_count": 0, "workflow_runs": []}, h)
+            else:
+                self.json_reply(200, {"total_count": 2, "workflow_runs": [
+                    dict(run, workflow_run_id="run1", status="FAILED"),
+                    dict(run, workflow_run_id="run2", status="RUNNING", end_time=0)]}, h)
+        elif api == "/repos/o/r/actions/runs/run1" and method == "GET":
+            self.json_reply(200, dict(run, workflow_run_id="run1", status="FAILED", attempt=1), h)
+        elif api == "/repos/o/r/actions/runs/run1/jobs" and method == "GET":
+            self.json_reply(200, {"total_count": 2, "jobs": [
+                {"id": "job1", "name": "build", "status": "FAILED", "start_time": 1770123456000, "end_time": 1770123468000, "steps": []},
+                {"id": "job2", "name": "test", "status": "COMPLETED", "start_time": 1770123456000, "end_time": 1770123460000, "steps": []}]}, h)
+        elif api == "/repos/o/r/actions/runs/run1/stop" and method == "POST":
+            self.json_reply(200, {"success": True}, h)
+        elif api == "/repos/o/r/actions/runs/run1/rerun" and method == "POST":
+            self.json_reply(200, {"success": True}, h)
+        elif api == "/repos/o/r/actions/runs/run1/retry" and method == "POST":
+            # 重试失败任务: the jobs' ids in the body; anything else is refused
+            asked = (self.json_body or {}).get("job_run_ids")
+            self.json_reply(200 if asked == ["job1"] else 400, {"success": asked == ["job1"]}, h)
+        else:
+            self.json_reply(404, {"error_msg": "404 Route Not Found"}, h)
+
     # github REST v3 under /api/v3
     def github(self, path, method, base, query=""):
         api = path[len("/api/v3"):]
@@ -437,18 +480,48 @@ class Handler(BaseHTTPRequestHandler):
             self.json_reply(200, [{"name": "v1", "commit": {"sha": self.SHA_MAIN}}], h)
         elif api.endswith("/branches") and method == "GET":
             self.json_reply(200, [{"name": "main", "commit": {"sha": self.SHA_MAIN}, "protected": True}], h)
+        # (design §3.1, measured 2026-12-03): a commit's checks — the latest
+        # check run of each suite, then the combined status's statuses
+        elif re.search(r"/commits/[^/]+/check-runs$", api) and method == "GET":
+            self.json_reply(200, {"total_count": 2, "check_runs": [
+                {"id": 71, "name": "mcpp", "status": "completed", "conclusion": "success", "started_at": "2026-02-03T04:05:06Z",
+                 "completed_at": "2026-02-03T04:06:06Z", "details_url": base + "/o/r/actions/runs/4242/job/71"},
+                {"id": 72, "name": "draft release", "status": "completed", "conclusion": "skipped", "started_at": "2026-02-03T04:06:07Z",
+                 "completed_at": "2026-02-03T04:06:07Z", "details_url": base + "/o/r/actions/runs/4242/job/72"}]}, h)
+        elif re.search(r"/commits/[^/]+/status$", api) and method == "GET":
+            self.json_reply(200, {"state": "failure", "total_count": 1, "statuses": [
+                {"id": 1, "context": "ci/legacy", "state": "failure", "target_url": base + "/legacy/1", "updated_at": "2026-02-03T04:07:00Z"}]}, h)
         elif "/commits/" in api and method == "GET":
             self.json_reply(200, self.commit(self.SHA_MAIN, "the message\n\nits body"), h)
         # (design §3.1): the actions surface — runs, logs (a 302 to the
         # signed hop), artifacts, workflows
-        elif api.endswith("/actions/runs") and method == "GET":
-            self.json_reply(200, {"total_count": 2, "workflow_runs": [
+        elif (api.endswith("/actions/runs") or api.endswith("/actions/workflows/ci.yml/runs")) and method == "GET":
+            # (measured 2026-12-03) `branch` and `head_sha` narrow the list; the
+            # workflow's own route lists its runs alone
+            q = parse_qs(query)
+            runs = [
                 {"id": 4242, "name": "CI", "status": "completed", "conclusion": "success", "head_branch": "main",
                  "head_sha": self.SHA_MAIN, "html_url": base + "/o/r/actions/runs/4242",
                  "created_at": "2026-02-03T04:05:06Z"},
                 {"id": 4241, "name": "CI", "status": "in_progress", "conclusion": None, "head_branch": "dev",
                  "head_sha": self.SHA_DEV, "html_url": base + "/o/r/actions/runs/4241",
-                 "created_at": "2026-02-04T05:06:07Z"}]}, h)
+                 "created_at": "2026-02-04T05:06:07Z"}]
+            if q.get("branch"):
+                runs = [r for r in runs if r["head_branch"] == q["branch"][0]]
+            if q.get("head_sha"):
+                runs = [r for r in runs if r["head_sha"] == q["head_sha"][0]]
+            self.json_reply(200, {"total_count": len(runs), "workflow_runs": runs}, h)
+        elif re.search(r"/actions/runs/4242/jobs$", path) and method == "GET":
+            # Actions › List jobs for a workflow run: one failed, one passed, one still running
+            self.json_reply(200, {"total_count": 3, "jobs": [
+                {"id": 11, "name": "build", "status": "completed", "conclusion": "failure", "started_at": "2026-02-03T04:05:06Z",
+                 "completed_at": "2026-02-03T04:07:06Z", "html_url": base + "/o/r/actions/runs/4242/job/11"},
+                {"id": 12, "name": "test", "status": "completed", "conclusion": "success", "started_at": "2026-02-03T04:05:06Z",
+                 "completed_at": "2026-02-03T04:06:06Z", "html_url": base + "/o/r/actions/runs/4242/job/12"},
+                {"id": 13, "name": "lint", "status": "in_progress", "conclusion": None, "started_at": "2026-02-03T04:05:06Z",
+                 "completed_at": None, "html_url": base + "/o/r/actions/runs/4242/job/13"}]}, h)
+        elif re.search(r"/actions/runs/4242/rerun-failed-jobs$", path) and method == "POST":
+            self.json_reply(201, {})
         elif re.search(r"/actions/runs/4242$", path) and method == "GET":
             self.json_reply(200, {"id": 4242, "name": "CI", "status": "completed", "conclusion": "success",
                                   "head_branch": "main", "head_sha": self.SHA_MAIN,
@@ -494,6 +567,10 @@ class Handler(BaseHTTPRequestHandler):
             # github's issues feed carries pull requests too, marked with a pull_request object
             self.json_reply(200, [dict(self.pull(12, "Add x", "open"), pull_request={"url": base + "/o/r/pull/12"}),
                                   {"number": 7, "id": 707, "title": "Bug", "state": "open", "user": {"login": "ada"}}], h)
+        elif api.endswith("/issues") and method == "POST":
+            # Issues › Create an issue: the answer is the issue, with the labels it was given
+            labels = [{"name": n} for n in (self.json_body.get("labels") or [])]
+            self.json_reply(201, dict(self.issue(9, self.json_body["title"]), labels=labels), h)
         elif "/issues/12/comments" in api and method == "GET":
             self.json_reply(200, [{"id": 1, "body": "a comment", "user": {"login": "ada"}, "created_at": "2026-12-01T05:40:12Z",
                                    "html_url": base + "/c/1"}], h)
@@ -514,9 +591,14 @@ class Handler(BaseHTTPRequestHandler):
                                        "updated_at": "2026-02-04T05:06:07.000Z"}], h)
         # (design §3.1): pipelines — one word carries the state and the outcome
         elif path == "/api/v4/projects/o%2Fr/pipelines" and method == "GET":
-            self.json_reply(200, [{"id": 9, "status": "failed", "ref": "main", "sha": "beef",
-                                   "web_url": base + "/o/r/-/pipelines/9", "created_at": "2026-02-03T04:05:06.000Z",
-                                   "duration": 123.5}], h)
+            # (measured 2026-12-03) `ref` and `sha` narrow the list
+            q = parse_qs(self.path.partition("?")[2])
+            if (q.get("ref") and q["ref"][0] != "main") or (q.get("sha") and q["sha"][0] != "beef"):
+                self.json_reply(200, [], h)
+            else:
+                self.json_reply(200, [{"id": 9, "status": "failed", "ref": "main", "sha": "beef",
+                                       "web_url": base + "/o/r/-/pipelines/9", "created_at": "2026-02-03T04:05:06.000Z",
+                                       "duration": 123.5}], h)
         elif path == "/api/v4/projects/o%2Fr/pipelines/9" and method == "GET":
             self.json_reply(200, {"id": 9, "status": "failed", "ref": "main", "sha": "beef",
                                   "web_url": base + "/o/r/-/pipelines/9", "created_at": "2026-02-03T04:05:06.000Z",
@@ -525,6 +607,19 @@ class Handler(BaseHTTPRequestHandler):
             self.json_reply(200, {"id": 9, "status": "canceled"}, h)
         elif path == "/api/v4/projects/o%2Fr/pipelines/9/retry" and method == "POST":
             self.json_reply(201, {"id": 9, "status": "pending"}, h)
+        # Pipelines › List pipeline jobs; Jobs › Retry a job (measured 2026-12-03:
+        # one word for the phase and the outcome, `finished_at` for the end)
+        elif path == "/api/v4/projects/o%2Fr/pipelines/9/jobs" and method == "GET":
+            self.json_reply(200, [
+                {"id": 21, "name": "build", "status": "failed", "started_at": "2026-02-03T04:05:06.000Z", "finished_at": "2026-02-03T04:07:06.000Z",
+                 "web_url": base + "/o/r/-/jobs/21"},
+                {"id": 22, "name": "test", "status": "success", "started_at": "2026-02-03T04:05:06.000Z", "finished_at": "2026-02-03T04:06:06.000Z",
+                 "web_url": base + "/o/r/-/jobs/22"},
+                {"id": 23, "name": "lint", "status": "running", "started_at": "2026-02-03T04:05:06.000Z", "finished_at": None,
+                 "web_url": base + "/o/r/-/jobs/23"},
+                {"id": 24, "name": "docs", "status": "skipped", "started_at": None, "finished_at": None, "web_url": base + "/o/r/-/jobs/24"}], h)
+        elif re.search(r"/api/v4/projects/o%2Fr/jobs/21/retry$", path) and method == "POST":
+            self.json_reply(201, {"id": 25, "status": "pending"}, h)
         elif path == "/api/v4/projects/o%2Fr/releases":
             self.json_reply(200, [{"id": 1, "tag_name": "v1", "name": "Release one", "description": "the notes",
                                    "created_at": "2026-11-30T18:49:28.000Z", "released_at": "2026-11-30T18:49:28.000Z",

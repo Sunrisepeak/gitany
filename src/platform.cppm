@@ -71,12 +71,14 @@ inline constexpr std::string_view name(bp::Conv c) {
     case bp::Conv::dir_name:   return "dir_name";
     case bp::Conv::web_repo:   return "web_repo";
     case bp::Conv::names:      return "names";
+    case bp::Conv::epoch_ms:    return "epoch_ms";
+    case bp::Conv::result_word: return "result_word";
     }
     return "text";
 }
 inline bp::Conv conv(std::string_view word, bool& ok) {
     ok = true;
-    for (const auto c : {bp::Conv::text, bp::Conv::id, bp::Conv::number, bp::Conv::boolean, bp::Conv::first_line, bp::Conv::state, bp::Conv::rfc3339, bp::Conv::size, bp::Conv::present, bp::Conv::base_name, bp::Conv::dir_name, bp::Conv::web_repo, bp::Conv::names})
+    for (const auto c : {bp::Conv::text, bp::Conv::id, bp::Conv::number, bp::Conv::boolean, bp::Conv::first_line, bp::Conv::state, bp::Conv::rfc3339, bp::Conv::size, bp::Conv::present, bp::Conv::base_name, bp::Conv::dir_name, bp::Conv::web_repo, bp::Conv::names, bp::Conv::epoch_ms, bp::Conv::result_word})
         if (name(c) == word) return c;
     ok = false;
     return bp::Conv::text;
@@ -138,7 +140,9 @@ inline std::string literal(std::string_view text) {
 // in order. `hosts` is written when the platform states the allow-list itself
 // (a file platform); a built-in's hosts are its api_base's.
 inline std::string serialize(const bp::BackendDesc& desc, std::span<const bp::OpSpec> rows, std::span<const bp::SupportDecl> support,
-                             const std::vector<std::string>& hosts = {}) {
+                             const std::vector<std::string>& hosts = {}, std::span<const bp::ValuesDecl> option_values = {}) {
+    // one character, as a TOML basic string spells it
+    const auto one_char = [](char c) { return c == '\n' ? std::string("\"\\n\"") : c == '\t' ? std::string("\"\\t\"") : detail::quoted(std::string(1, c)); };
     std::string out;
     out += std::format("# {}: {} — written by gitany from the platform's rows\n", schema_name, desc.id);
     out += std::format("schema      = {}\n", detail::quoted(schema_name));
@@ -148,6 +152,7 @@ inline std::string serialize(const bp::BackendDesc& desc, std::span<const bp::Op
     out += std::format("auth_header = {}\n", detail::quoted(desc.caps.auth_header));
     out += std::format("header_auth = {}\n", desc.caps.header_auth ? "true" : "false");
     out += std::format("web_host    = {}\n", detail::quoted(desc.web_host));
+    if (!desc.permissions_header.empty()) out += std::format("permissions_header = {}\n", detail::quoted(desc.permissions_header));
     if (!hosts.empty()) {
         out += "hosts       = [";
         for (std::size_t i = 0; i < hosts.size(); ++i) out += std::format("{}{}", i ? ", " : "", detail::quoted(hosts[i]));
@@ -181,6 +186,15 @@ inline std::string serialize(const bp::BackendDesc& desc, std::span<const bp::Op
         for (const auto& d : support) out += std::format("{} = {}\n", detail::quoted(bp::to_string(d.op)), detail::quoted(name(d.state)));
         out += "\n[support.reasons]\n";
         for (const auto& d : support) out += std::format("{} = {}\n", detail::quoted(bp::to_string(d.op)), detail::quoted(d.reason));
+    }
+    for (const auto& d : option_values) {
+        out += "\n[[option_values]]\n";
+        out += std::format("op     = {}\n", detail::quoted(bp::to_string(d.op)));
+        out += std::format("option = {}\n", detail::quoted(d.option));
+        out += "values = [";
+        for (std::size_t i = 0; i < d.values.size(); ++i) out += std::format("{}{}", i ? ", " : "", detail::quoted(d.values[i]));
+        out += "]\n";
+        out += std::format("reason = {}\n", detail::quoted(d.reason));
     }
     for (const auto& r : rows) {
         out += "\n[[rows]]\n";
@@ -264,6 +278,13 @@ inline std::string serialize(const bp::BackendDesc& desc, std::span<const bp::Op
                 out += std::format("{}{{ name = {}, from = {}, split = {} }}", i ? ", " : "", detail::quoted(r.body_arrays[i].name), detail::quoted(r.body_arrays[i].from), detail::quoted(r.body_arrays[i].split));
             out += "]\n";
         }
+        if (!r.body_pairs.empty()) {
+            out += "body_pairs = [";
+            for (std::size_t i = 0; i < r.body_pairs.size(); ++i)
+                out += std::format("{}{{ name = {}, from = {}, item_sep = {}, kv_sep = {} }}", i ? ", " : "", detail::quoted(r.body_pairs[i].name),
+                                   detail::quoted(r.body_pairs[i].from), one_char(r.body_pairs[i].item_sep), one_char(r.body_pairs[i].kv_sep));
+            out += "]\n";
+        }
     }
     return out;
 }
@@ -326,6 +347,7 @@ private:
         need_str("auth_header", this->desc_.auth_header);
         this->desc_.caps.auth_header = this->desc_.auth_header;
         need_str("web_host", this->desc_.web_host, true);
+        need_str("permissions_header", this->desc_.permissions_header, true);
         if (const auto* n = get("header_auth")) {
             if (n->as_boolean()) this->desc_.caps.header_auth = n->as_boolean()->get();
             else this->problems_.push_back(std::format("{}: 'header_auth' is not a boolean", source));
@@ -383,6 +405,33 @@ private:
                 this->support_.push_back({op, state, reason});
             }
         }
+        if (const auto* ovs = t.get_as<toml::array>("option_values")) {
+            for (std::size_t i = 0; i < ovs->size(); ++i) {
+                const auto* ot = (*ovs)[i].as_table();
+                if (!ot) {
+                    this->problems_.push_back(std::format("{}: option_values[{}] is not a table", source, i));
+                    continue;
+                }
+                const auto* op_word = ot->get_as<std::string>("op");
+                const auto* option  = ot->get_as<std::string>("option");
+                const auto* reason  = ot->get_as<std::string>("reason");
+                const auto* values  = ot->get_as<toml::array>("values");
+                if (!op_word || !option || !reason || !values || values->empty()) {
+                    this->problems_.push_back(std::format("{}: option_values[{}] names op, option, values and reason", source, i));
+                    continue;
+                }
+                const auto op = op_of(op_word->get());
+                if (op == bp::Op::none) {
+                    this->problems_.push_back(std::format("{}: option_values[{}]: '{}' is not a verb of the catalog", source, i, op_word->get()));
+                    continue;
+                }
+                std::vector<std::string_view> words;
+                for (const auto& e : *values)
+                    if (const auto* s = e.as_string(); s && !s->get().empty()) words.push_back(this->keep(s->get()));
+                value_words_.emplace_back(std::move(words));
+                option_values_.push_back({op, this->keep(option->get()), value_words_.back(), this->keep(reason->get())});
+            }
+        }
         if (const auto* rows = t.get_as<toml::array>("rows")) {
             for (std::size_t i = 0; i < rows->size(); ++i) {
                 const auto* row = (*rows)[i].as_table();
@@ -401,6 +450,7 @@ public:
     const bp::BackendDesc&          desc() const { return desc_; }
     std::span<const bp::OpSpec>     rows() const { return rows_; }
     std::span<const bp::SupportDecl> support() const { return support_; }
+    std::span<const bp::ValuesDecl>  option_values() const { return option_values_; }
     const std::deque<std::string>&    hosts() const { return hosts_; }
     const std::string&              source() const { return source_; }
 
@@ -509,6 +559,7 @@ public:
                     auto var = text.substr(k + 1, close - k - 1);
                     if (!var.empty() && var.front() == '#') var.remove_prefix(1); // `{#name}`: the raw spelling of a value
                     if (!var.empty() && var.front() == '=') var.remove_prefix(1); // `{=name}`: the value as the inside of a JSON string literal
+                    if (!var.empty() && var.front() == '?') var = var.substr(var.find('=') + 1); // `{?key=name}`: a query part, sent only when name is given
                     if (!var.empty() && var.front() == '$') continue;             // `{$.step.pointer}`: an earlier step's answer, raw or quoted
                     if (!allowed.contains(var)) bad(where + std::format("{} names {{{}}}, which is not an argument of {}", what, var, bp::to_string(r.op)));
                     k = close;
@@ -521,6 +572,7 @@ public:
             if (!r.when.empty()) {
                 auto w = std::string_view(r.when);
                 if (w.front() == '!') w.remove_prefix(1);
+                if (const auto eq = w.find('='); eq != std::string_view::npos) w = w.substr(0, eq); // "method=squash": the word is the plan's to compare
                 if (!allowed.contains(w)) bad(where + std::format("when names '{}', which is not an argument of {}", w, bp::to_string(r.op)));
             }
             const auto pointer = [&](std::string_view p) { return p.empty() || (p.front() == '/' && p.find('~') == std::string_view::npos); };
@@ -540,6 +592,8 @@ public:
             for (const auto& a : r.body_arrays)
                 if (!allowed.contains(std::string(a.from)) || a.split.size() != 1)
                     bad(where + std::format("body_arrays: '{}' is not an argument of {} or split is not one character", a.from, bp::to_string(r.op)));
+            for (const auto& p : r.body_pairs)
+                if (!allowed.contains(std::string(p.from))) bad(where + std::format("body_pairs: '{}' is not an argument of {}", p.from, bp::to_string(r.op)));
             // the steps: each names an earlier step when it reads an answer; the pointers are pointers
             std::set<std::string, std::less<>> before;
             for (const auto& st : r.steps) {
@@ -762,6 +816,24 @@ private:
             }
             r.body_arrays = span_of(body_arrays_, std::move(as));
         }
+        if (const auto* arr = t.get_as<toml::array>("body_pairs")) {
+            std::vector<bp::BodyPair> ps;
+            for (const auto& e : *arr) {
+                const auto* et = e.as_table();
+                if (!et) {
+                    bad("body_pairs: an entry is not a table");
+                    continue;
+                }
+                bp::BodyPair p;
+                if (const auto* s = et->get_as<std::string>("name")) p.name = str(*s);
+                if (const auto* s = et->get_as<std::string>("from")) p.from = str(*s);
+                else bad("body_pairs: 'from' is missing");
+                if (const auto* s = et->get_as<std::string>("item_sep"); s && !s->get().empty()) p.item_sep = s->get().front();
+                if (const auto* s = et->get_as<std::string>("kv_sep"); s && !s->get().empty()) p.kv_sep = s->get().front();
+                ps.push_back(p);
+            }
+            r.body_pairs = span_of(body_pairs_, std::move(ps));
+        }
         rows_.push_back(r);
     }
 
@@ -773,6 +845,9 @@ private:
     std::deque<std::vector<std::pair<std::string_view, std::string_view>>> maps_;
     std::deque<std::vector<bp::BodyField>>                         body_fields_;
     std::deque<std::vector<bp::BodyArray>>                         body_arrays_;
+    std::deque<std::vector<bp::BodyPair>>                          body_pairs_;
+    std::vector<bp::ValuesDecl>                                   option_values_;
+    std::deque<std::vector<std::string_view>>                     value_words_; // the words of each declaration, kept where its span names them
     std::deque<std::vector<bp::Step>>                              steps_;
     bp::BackendDesc                                                desc_;
     std::vector<bp::OpSpec>                                        rows_;
@@ -805,6 +880,7 @@ inline bool same_row(const bp::OpSpec& a, const bp::OpSpec& b) {
            std::ranges::equal(a.body_fields, b.body_fields,
                               [](const bp::BodyField& l, const bp::BodyField& r) { return l.name == r.name && l.from == r.from && l.type == r.type && l.truth == r.truth && l.required == r.required; }) &&
            std::ranges::equal(a.body_arrays, b.body_arrays, [](const bp::BodyArray& l, const bp::BodyArray& r) { return l.name == r.name && l.from == r.from && l.split == r.split; }) &&
+           std::ranges::equal(a.body_pairs, b.body_pairs, [](const bp::BodyPair& l, const bp::BodyPair& r) { return l.name == r.name && l.from == r.from && l.item_sep == r.item_sep && l.kv_sep == r.kv_sep; }) &&
            a.uploaded_url_pointer == b.uploaded_url_pointer && a.stamp == b.stamp &&
            std::ranges::equal(a.steps, b.steps, [](const bp::Step& l, const bp::Step& r) {
                return l.name == r.name && l.method == r.method && l.path == r.path && l.query == r.query && l.body == r.body && l.content_type == r.content_type &&
@@ -826,6 +902,7 @@ public:
     const std::string&               base() const override { return base_; }
     std::span<const bp::OpSpec>      ops() const override { return file_->rows(); }
     std::span<const bp::SupportDecl> support() const override { return file_->support(); }
+    std::span<const bp::ValuesDecl>  option_values() const override { return file_->option_values(); }
     bp::PagingFacts                  paging() const override { return file_->desc().paging; }
     const File&                      file() const { return *file_; }
 private:
@@ -884,6 +961,11 @@ inline nlohmann::json row_json(const bp::OpSpec& r) {
         j["body_arrays"] = nlohmann::json::array();
         for (const auto& a : r.body_arrays) j["body_arrays"].push_back({{"name", a.name}, {"from", a.from}, {"split", a.split}});
     }
+    if (!r.body_pairs.empty()) {
+        j["body_pairs"] = nlohmann::json::array();
+        for (const auto& p : r.body_pairs)
+            j["body_pairs"].push_back({{"name", p.name}, {"from", p.from}, {"item_sep", std::string(1, p.item_sep)}, {"kv_sep", std::string(1, p.kv_sep)}});
+    }
     if (!r.steps.empty()) {
         j["steps"] = nlohmann::json::array();
         for (const auto& t : r.steps) {
@@ -919,6 +1001,7 @@ inline nlohmann::json to_json(const File& f, std::string_view source) {
     j["auth_header"] = d.caps.auth_header;
     j["header_auth"] = d.caps.header_auth;
     j["web_host"]    = d.web_host;
+    j["permissions_header"] = d.permissions_header;
     j["hosts"]       = f.hosts();
     j["caps"]        = nlohmann::json::array();
     if (d.caps.create_repo) j["caps"].push_back("repo.create");

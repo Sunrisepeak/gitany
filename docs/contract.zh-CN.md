@@ -13,7 +13,7 @@ gitany 打印的每一条回答都是一个文档,在每个平台上都一样。
 | `run` | 本次调用的 id(与 `~/.gitany/history.jsonl` 对得上) |
 | `ok` | 回答的真值 |
 | `data` | 载荷:该命令声明的形状 |
-| `error` | `ok` 为假时:`kind`、`exit`、`http`、`message`、`remedy`、`platform`、`uncertain`、`retry_after` |
+| `error` | `ok` 为假时:`kind`、`exit`、`http`、`message`、`remedy`、`platform`、`uncertain`、`retry_after`;平台说了令牌缺什么时另有 `permissions`(GitHub:`X-Accepted-GitHub-Permissions` 头的原话) |
 | `meta` | `command`、`platform`、`account`、`host`、`target`、`pagination`、`rate_limit`、`degradations`、`redactions`、`duration_ms`、`dry_run` |
 
 `gitany schema <noun.verb>` 以数据形式给出一条命令的回答 schema,每条 json 回答都

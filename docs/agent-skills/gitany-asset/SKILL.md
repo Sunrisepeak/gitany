@@ -24,7 +24,7 @@ $ gitany asset list --tag v1.2.0 -R github.com/acme/my-tool
 
 ## Heuristics
 
-- The release must exist: [release create](../gitany-release/SKILL.md) first.
+- The release must exist: `release create` → `gitany release --agent-skill-doc` first.
 - `asset upload` prints the digests it sent (sha256 or xxh64): copy them into a manifest — JSON
   lines or an array of `{file, sha256}` / `{file, xxh64}` — and `asset verify` downloads each
   asset and compares. Exit 6 is a mismatch: never publish past one.
@@ -35,8 +35,8 @@ $ gitany asset list --tag v1.2.0 -R github.com/acme/my-tool
 
 | To | In order | See |
 |---|---|---|
-| ship a release | `tag create` → `release create` → `asset upload` → `asset verify` → `release edit --draft false` | [release](../gitany-release/SKILL.md), [tag](../gitany-tag/SKILL.md) |
-| mirror everywhere | the plan carries each asset's digest; `mirror` uploads and verifies per target | [mirror](../gitany-mirror/SKILL.md) |
+| ship a release | `tag create` → `release create` → `asset upload` → `asset verify` → `release edit --draft false` | `gitany release --agent-skill-doc`, `gitany tag --agent-skill-doc` |
+| mirror everywhere | the plan carries each asset's digest; `mirror` uploads and verifies per target | `gitany mirror --agent-skill-doc` |
 | fetch what shipped | `asset list` → `asset download` | — |
 
 ## Reference
@@ -49,5 +49,5 @@ $ gitany asset list --tag v1.2.0 -R github.com/acme/my-tool
 
 ## See also
 
-[release](../gitany-release/SKILL.md) — what the files belong to; [mirror](../gitany-mirror/SKILL.md) —
+`gitany release --agent-skill-doc` — what the files belong to; `gitany mirror --agent-skill-doc` —
 upload and verify across platforms; the repository's [publishing a release](../../../.agents/skills/gitany-publish-release/SKILL.md).

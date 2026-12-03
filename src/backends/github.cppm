@@ -38,13 +38,29 @@ constexpr BodyField repo_update_fields[]{{"name", "name", "string"}, {"descripti
 // repository create answered `--visibility private` with `"private":false`.
 constexpr BodyField repo_create_fields[]{{"name", "name", "string", "", true}, {"description", "description", "string"},
                                          {"private", "visibility", "bool", "private"}};
+// The create carries `target_commitish` only when the tag does not exist yet
+// (Releases › Create a release: "Unused if the Git tag already exists"); the
+// edit carries `make_latest` as GitHub spells it, the word true or false.
 constexpr BodyField release_create_fields[]{{"tag_name", "tag", "", "", true}, {"name", "title"}, {"body", "body"},
-                                            {"draft", "draft", "bool", "true"}, {"prerelease", "prerelease", "bool", "true"}};
+                                            {"draft", "draft", "bool", "true"}, {"prerelease", "prerelease", "bool", "true"},
+                                            {"target_commitish", "target", "string"}};
 constexpr BodyField release_edit_fields[]{{"name", "title"}, {"body", "body"}, {"draft", "draft", "bool", "true"},
-                                          {"prerelease", "prerelease", "bool", "true"}};
+                                          {"prerelease", "prerelease", "bool", "true"}, {"make_latest", "latest", "string"}};
 // An edit carries what was given and nothing else: a --body alone must not blank the title
 constexpr BodyField discussion_edit_fields[]{{"title", "title"}, {"body", "body"}};
 constexpr BodyArray labels_array[]{{"labels", "labels", ","}};
+// An issue starts with its labels in the same request (Issues › Create an issue
+// takes `labels`); a pull request's create endpoint takes none, so its labels
+// are a second request (`pr labels`).
+constexpr BodyField issue_create_fields[]{{"title", "title", "string", "", true}, {"body", "body", "string"}};
+// Pull requests › Merge a pull request: `merge_method` is one of merge, squash,
+// rebase; given nothing, the repository's own allowed method is used. The commit
+// the merge lands is named by `--subject` and `--body` when they are given.
+constexpr BodyField merge_fields[]{{"merge_method", "method", "string"}, {"commit_title", "subject", "string"}, {"commit_message", "body", "string"}};
+// Actions › Create a workflow dispatch event: `ref`, and `inputs` as the
+// workflow declares them (each a string).
+constexpr BodyField dispatch_fields[]{{"ref", "ref", "string", "", true}};
+constexpr BodyPair dispatch_inputs[]{{"inputs", "inputs", '\n', '='}};
 constexpr BodyField label_create_fields[]{{"name", "name", "string", "", true}, {"color", "color", "string"}, {"description", "description", "string"}};
 // The upload: the release's upload_url names where the bytes go — uploads.github.com,
 // a host of the platform's own — and the credential travels with them there
@@ -187,6 +203,37 @@ constexpr FieldMap run_fields[] = {
     {"url", "/html_url", text},
     {"created_at", "/created_at", rfc3339},
 };
+// A job of a run and a commit's check run (measured 2026-12-03: Actions › List
+// jobs for a workflow run, Checks › List check runs for a commit reference):
+// the same status/conclusion pair as a run, the two timestamps, the page.
+constexpr FieldMap job_fields[] = {
+    {"id", "/id", id},
+    {"name", "/name", text},
+    {"status", "/status", text},
+    {"conclusion", "/conclusion", text},
+    {"started_at", "/started_at", rfc3339},
+    {"completed_at", "/completed_at", rfc3339},
+    {"url", "/html_url", text},
+};
+constexpr FieldMap check_fields[] = {
+    {"name", "/name", text},
+    {"status", "/status", text},
+    {"conclusion", "/conclusion", text},
+    {"url", "/details_url", text},
+    {"started_at", "/started_at", rfc3339},
+    {"completed_at", "/completed_at", rfc3339},
+};
+// A commit status (Repos › Get the combined status for a specific reference;
+// measured 2026-12-03: `{state, total_count, statuses}`, empty until a context
+// reports): the context names it; the state is the phase and the outcome both.
+constexpr FieldMap status_fields[] = {
+    {"name", "/context", text},
+    {"status", "/state", text},
+    {"conclusion", "/state", result_word},
+    {"url", "/target_url", text},
+    {"started_at", "", text},
+    {"completed_at", "/updated_at", rfc3339},
+};
 constexpr FieldMap artifact_fields[] = {
     {"name", "/name", text},
     {"size", "/size_in_bytes", number},
@@ -319,9 +366,11 @@ private:
             {.op = Op::pr_create, .method = "POST", .path = "repos/{owner}/{repo}/pulls",
              .body = R"({{"title":{title},"head":{head},"base":{base},"body":{body}}})",
              .fields = rows::discussion_fields, .post = Post::pr_state, .headers = rows::accept_json},
-            // Pull requests › Merge a pull request.
+            // Pull requests › Merge a pull request: no --method leaves merge_method
+            // out and the repository's own allowed method is used; the commit the
+            // merge lands is named by --subject and --body when they are given.
             {.op = Op::pr_merge, .method = "PUT", .path = "repos/{owner}/{repo}/pulls/{number}/merge",
-             .body = R"({{"merge_method":"merge"}})", .headers = rows::accept_json},
+             .headers = rows::accept_json, .body_fields = rows::merge_fields, .body_optional = true},
             // Pull requests › Update a pull request, with state closed.
             {.op = Op::pr_close, .method = "PATCH", .path = "repos/{owner}/{repo}/pulls/{number}",
              .body = R"({{"state":"closed"}})", .fields = rows::discussion_fields, .post = Post::pr_state,
@@ -335,10 +384,10 @@ private:
             // Issues › Get an issue.
             {.op = Op::issue_get, .method = "GET", .path = "repos/{owner}/{repo}/issues/{number}",
              .fields = rows::discussion_fields, .post = Post::pr_state, .headers = rows::accept},
-            // Issues › Create an issue.
+            // Issues › Create an issue: the labels it starts with are the same request.
             {.op = Op::issue_create, .method = "POST", .path = "repos/{owner}/{repo}/issues",
-             .body = R"({{"title":{title},"body":{body}}})", .fields = rows::discussion_fields,
-             .post = Post::pr_state, .headers = rows::accept_json},
+             .fields = rows::discussion_fields, .post = Post::pr_state, .headers = rows::accept_json,
+             .body_fields = rows::issue_create_fields, .body_arrays = rows::labels_array},
             // Issues › Update an issue, with state closed.
             {.op = Op::issue_close, .method = "PATCH", .path = "repos/{owner}/{repo}/issues/{number}",
              .body = R"({{"state":"closed"}})", .fields = rows::discussion_fields, .post = Post::pr_state,
@@ -379,6 +428,9 @@ private:
             // array of names, which a template of string values cannot state.
 {.op = Op::pr_labels, .method = "POST", .path = "repos/{owner}/{repo}/issues/{number}/labels",
                          .headers = rows::accept_json, .body_arrays = rows::labels_array},
+            // Issues › Add labels to an issue: a pull request's labels are the same request (it is an issue).
+            {.op = Op::issue_labels, .method = "POST", .path = "repos/{owner}/{repo}/issues/{number}/labels",
+             .headers = rows::accept_json, .body_arrays = rows::labels_array},
             // Issues › Update an issue, with the given title and body.
             {.op = Op::issue_edit, .method = "PATCH", .path = "repos/{owner}/{repo}/issues/{number}",
              .fields = rows::discussion_fields,
@@ -428,25 +480,46 @@ private:
             // cancel/retry/start dispatches are POST with an empty body; the
             // answers carry no content. run.logs is the raw stream (core reads
             // it: the authed hop never follows github's 302 to the signed url).
+            // The list filters by branch and head sha on both routes, and by
+            // workflow on the workflow's own (measured 2026-12-03: `branch` and
+            // `head_sha` narrow the list; the workflow is its id, name or file name).
             {.op = Op::run_list, .method = "GET", .path = "repos/{owner}/{repo}/actions/runs",
-             .query = "per_page={#limit}&page={#page}", .page = link_next, .items = "/workflow_runs",
-             .fields = rows::run_fields, .post = Post::run_state, .headers = rows::accept},
+             .query = "per_page={#limit}&page={#page}{?branch=branch}{?head_sha=sha}", .page = link_next, .items = "/workflow_runs",
+             .fields = rows::run_fields, .post = Post::run_state, .headers = rows::accept, .when = "!workflow"},
+            {.op = Op::run_list, .method = "GET", .path = "repos/{owner}/{repo}/actions/workflows/{workflow}/runs",
+             .query = "per_page={#limit}&page={#page}{?branch=branch}{?head_sha=sha}", .page = link_next, .items = "/workflow_runs",
+             .fields = rows::run_fields, .post = Post::run_state, .headers = rows::accept, .when = "workflow"},
             {.op = Op::run_get, .method = "GET", .path = "repos/{owner}/{repo}/actions/runs/{id}",
              .fields = rows::run_fields, .post = Post::run_state, .headers = rows::accept},
+            {.op = Op::run_jobs, .method = "GET", .path = "repos/{owner}/{repo}/actions/runs/{id}/jobs",
+             .query = "per_page={#limit}&page={#page}", .page = link_next, .items = "/jobs",
+             .fields = rows::job_fields, .post = Post::run_state, .headers = rows::accept},
             {.op = Op::run_cancel, .method = "POST", .path = "repos/{owner}/{repo}/actions/runs/{id}/cancel",
              .headers = rows::accept_json},
-            {.op = Op::run_retry, .method = "POST", .path = "repos/{owner}/{repo}/actions/runs/{id}/rerun",
-             .headers = rows::accept_json},
+            // The run again (Actions › Re-run a workflow run); with --failed, the
+            // jobs that failed and those that depend on them (Actions › Re-run failed jobs).
+            {.op = Op::run_retry, .method = "POST", .path = "repos/{owner}/{repo}/actions/runs/{id}/rerun", .headers = rows::accept_json,
+             .when = "!failed"},
+            {.op = Op::run_retry, .method = "POST", .path = "repos/{owner}/{repo}/actions/runs/{id}/rerun-failed-jobs",
+             .headers = rows::accept_json, .when = "failed"},
             {.op = Op::run_logs, .method = "GET", .path = "repos/{owner}/{repo}/actions/runs/{id}/logs",
              .headers = rows::accept},
             {.op = Op::run_artifacts, .method = "GET", .path = "repos/{owner}/{repo}/actions/runs/{id}/artifacts",
              .query = "per_page={#limit}&page={#page}", .page = link_next, .items = "/artifacts",
              .fields = rows::artifact_fields, .headers = rows::accept},
+            // A commit's checks (measured 2026-12-03): the latest check run of
+            // each suite on the commit reference, and the combined status's
+            // statuses — empty until a context reports one.
+            {.op = Op::commit_checks, .method = "GET", .path = "repos/{owner}/{repo}/commits/{ref}/check-runs",
+             .query = "per_page={#limit}&page={#page}&check_suite_latest=true", .page = link_next, .items = "/check_runs",
+             .fields = rows::check_fields, .post = Post::run_state, .headers = rows::accept},
+            {.op = Op::commit_statuses, .method = "GET", .path = "repos/{owner}/{repo}/commits/{ref}/status", .items = "/statuses",
+             .fields = rows::status_fields, .post = Post::run_state, .headers = rows::accept},
             {.op = Op::workflow_list, .method = "GET", .path = "repos/{owner}/{repo}/actions/workflows",
              .query = "per_page={#limit}&page={#page}", .page = link_next, .items = "/workflows",
              .fields = rows::workflow_fields, .headers = rows::accept},
             {.op = Op::workflow_start, .method = "POST", .path = "repos/{owner}/{repo}/actions/workflows/{id}/dispatches",
-             .body = R"({{"ref":{ref}}})", .headers = rows::accept_json},
+             .headers = rows::accept_json, .body_fields = rows::dispatch_fields, .body_pairs = rows::dispatch_inputs},
         };
     }
 
@@ -466,6 +539,8 @@ private:
     static constexpr backend::SupportDecl unsupported_[] = {
         // GitHub has no endpoint to archive a repository through the API: it is a web action.
         {backend::Op::repo_archive, backend::Support::unsupported, "GitHub has no archive endpoint: a repository is archived from its web UI"},
+        // A job is not re-run alone: the run is (as a whole, or by its failed jobs).
+        {backend::Op::job_retry, backend::Support::unsupported, "GitHub re-runs a run as a whole or by its failed jobs; it publishes no single-job retry"},
     };
 
     std::vector<OpSpec> rows_; // per instance: the plan closures build urls from base_

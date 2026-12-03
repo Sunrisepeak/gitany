@@ -48,9 +48,9 @@ A person at a terminal names no source and is asked for the token, unechoed:
 | To | In order | See |
 |---|---|---|
 | add an account | `auth add` → `auth test` → `auth list` | this skill |
-| mirror with several accounts | one account each → a `[pool]` in the config → `mirror --pool` | [mirror](../gitany-mirror/SKILL.md), [config](../gitany-config/SKILL.md) |
-| a self-managed GitLab | `auth add … --host H` → every verb with `-R H/owner/repo` | [repo](../gitany-repo/SKILL.md) |
-| a platform of your own | `platforms add` → `auth add … --platform <id>` | [platforms](../gitany-platforms/SKILL.md) |
+| mirror with several accounts | one account each → a `[pool]` in the config → `mirror --pool` | `gitany mirror --agent-skill-doc`, `gitany config --agent-skill-doc` |
+| a self-managed GitLab | `auth add … --host H` → every verb with `-R H/owner/repo` | `gitany repo --agent-skill-doc` |
+| a platform of your own | `platforms add` → `auth add … --platform <id>` | `gitany platforms --agent-skill-doc` |
 
 ## Reference
 
@@ -62,5 +62,5 @@ A person at a terminal names no source and is asked for the token, unechoed:
 
 ## See also
 
-[config](../gitany-config/SKILL.md) — the file the accounts live in;
-[platforms](../gitany-platforms/SKILL.md) — what each platform serves.
+`gitany config --agent-skill-doc` — the file the accounts live in;
+`gitany platforms --agent-skill-doc` — what each platform serves.

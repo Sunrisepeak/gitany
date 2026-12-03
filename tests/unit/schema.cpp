@@ -93,7 +93,7 @@ UTest schema_suite{"schema", [] {
                 std::vector<char>                shorts;
                 for (const auto& o : v.opts) {
                     expect(eq(o.name.empty(), false)) << command;
-                    expect(eq(o.value_name.empty(), false)) << command << " --" << o.name;
+                    expect(eq(o.value_name.empty(), o.flag)) << command << " --" << o.name << ": an option that takes a value names it; a flag names nothing";
                     expect(eq(std::ranges::find(names, o.name) == names.end(), true)) << command << " names --" << o.name << " twice";
                     names.push_back(o.name);
                     if (o.short_name) {

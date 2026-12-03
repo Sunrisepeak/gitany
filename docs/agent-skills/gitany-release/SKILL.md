@@ -6,8 +6,10 @@ license: Apache-2.0
 
 # release — releases and their notes
 
-A release is the platform's object at a tag: a name, notes, a draft flag, the assets. It does
-not create the tag — make it with `tag create` first, or create the release as a draft.
+A release is the platform's object at a tag: a name, notes, a draft flag, the assets. Where the
+tag does not exist, the platform makes it — at `--target <commit|branch>`, else at its default
+branch's head (measured on GitCode: every tag of a mirror pointed at one commit). To point the
+tag yourself, `tag create` first.
 
 ## Start here
 
@@ -22,25 +24,27 @@ $ gitany release create v1.2.0 --name "1.2.0" --body "the 1.2.0 notes" -R github
 | a name other than the tag | `--name <text>` | the tag |
 | to publish later | `--draft true` | `false` |
 | a prerelease | `--prerelease true` | `false` |
+| a tag that does not exist yet, made at a commit | `--target <commit\|branch>` | the default branch's head |
 | an existing release to be an error | `--on-exists fail` | `skip`: the existing one is reported, never modified |
 
 ## Heuristics
 
 - Ensured, never overwritten: a create on an existing release reports it. To change notes use
   `release edit`, which needs at least one of `--name`, `--body`, `--body-file`, `--draft`,
-  `--prerelease`.
+  `--prerelease`, `--latest` (the release users get by default; GitHub's own member — elsewhere
+  the refusal names it).
 - A draft is unpublished: `release edit <tag> --draft false` is the last step of shipping.
 - `release delete` is destructive: `--yes` off a terminal, and it reads the release first.
 - `release get`'s `assets` field carries the upload targets the platform handed out;
-  [asset](../gitany-asset/SKILL.md) builds on them.
+  `gitany asset --agent-skill-doc` builds on them.
 
 ## Scenarios
 
 | To | In order | See |
 |---|---|---|
-| ship a release | `tag create` → `release create --draft true` → `asset upload` → `asset verify` → `release edit --draft false` | [tag](../gitany-tag/SKILL.md), [asset](../gitany-asset/SKILL.md) |
-| mirror everywhere | the same, on every platform in a plan → `mirror` | [mirror](../gitany-mirror/SKILL.md) |
-| read what shipped | `release list --limit 5` → `release get <tag>` | [asset](../gitany-asset/SKILL.md) |
+| ship a release | `tag create` → `release create --draft true` → `asset upload` → `asset verify` → `release edit --draft false` | `gitany tag --agent-skill-doc`, `gitany asset --agent-skill-doc` |
+| mirror everywhere | the same, on every platform in a plan → `mirror` | `gitany mirror --agent-skill-doc` |
+| read what shipped | `release list --limit 5` → `release get <tag>` | `gitany asset --agent-skill-doc` |
 
 ## Reference
 
@@ -52,5 +56,5 @@ $ gitany release create v1.2.0 --name "1.2.0" --body "the 1.2.0 notes" -R github
 
 ## See also
 
-[tag](../gitany-tag/SKILL.md) — the tag a release references; [asset](../gitany-asset/SKILL.md) —
+`gitany tag --agent-skill-doc` — the tag a release references; `gitany asset --agent-skill-doc` —
 the files of a release; the repository's [publishing a release](../../../.agents/skills/gitany-publish-release/SKILL.md).

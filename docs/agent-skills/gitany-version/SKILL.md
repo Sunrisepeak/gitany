@@ -27,7 +27,7 @@ $ gitany version
 | To | In order | See |
 |---|---|---|
 | report a bug | `gitany version` → the command's `--dry-run` plan | [reporting an issue](../../../.agents/skills/gitany-report-issue/SKILL.md) |
-| know what a build answers | `gitany version` → `gitany schema` | [schema](../gitany-schema/SKILL.md) |
+| know what a build answers | `gitany version` → `gitany schema` | `gitany schema --agent-skill-doc` |
 
 ## Reference
 
@@ -36,5 +36,5 @@ $ gitany version
 
 ## See also
 
-[schema](../gitany-schema/SKILL.md) — the envelope's `schema` version is `gitany.v1`;
-[completion](../gitany-completion/SKILL.md) — generated from the same catalog.
+`gitany schema --agent-skill-doc` — the envelope's `schema` version is `gitany.v1`;
+`gitany completion --agent-skill-doc` — generated from the same catalog.

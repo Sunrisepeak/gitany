@@ -49,6 +49,10 @@ struct Error {
     // refusal carries the announcement instead of a workaround.
     bool                     planned = false;
     std::chrono::seconds     retry_after{0};
+    // What the platform says the token lacks, as it spells it (the permissions
+    // header of a refused request); "" = it says nothing. The message then
+    // names what to add to the token, not only that the token was refused.
+    std::string              permissions;
 };
 
 template <typename T>
@@ -144,12 +148,24 @@ enum class Op : std::uint64_t {
     run_artifacts   = 1ull << 54,
     workflow_list   = 1ull << 55,
     workflow_start  = 1ull << 56,
+    // an issue's labels (a pull request's were pr_labels): the same write on
+    // the other noun, as its own op so a platform can state it apart.
+    issue_labels    = 1ull << 57,
+    // A run's jobs, read by `run view` and by a retry of the jobs that did not
+    // pass (design §3.1); the retry of one job, where a platform retries job
+    // by job.
+    run_jobs        = 1ull << 58,
+    job_retry       = 1ull << 59,
+    // A commit's checks: check runs where a platform has them, commit
+    // statuses where it states only those.
+    commit_checks   = 1ull << 60,
+    commit_statuses = 1ull << 61,
 };
 
 // Every op of the table, bit 0 to bit 39: what a platform's rows and its
 // declarations together must cover (design §4.3) — the built-ins are
 // asserted against it, a platform file is validated against it.
-inline constexpr std::array<Op, 57> ops_all{{
+inline constexpr std::array<Op, 62> ops_all{{
     Op::tags_list,
     Op::tag_create,
     Op::tag_delete,
@@ -207,6 +223,11 @@ inline constexpr std::array<Op, 57> ops_all{{
     Op::run_artifacts,
     Op::workflow_list,
     Op::workflow_start,
+    Op::issue_labels,
+    Op::run_jobs,
+    Op::job_retry,
+    Op::commit_checks,
+    Op::commit_statuses,
 }};
 
 constexpr Op  operator|(Op a, Op b) { return static_cast<Op>(static_cast<std::uint64_t>(a) | static_cast<std::uint64_t>(b)); }
@@ -223,6 +244,10 @@ inline std::string to_string(Op op) {
     case Op::run_artifacts:  return "run.artifacts";
     case Op::workflow_list:  return "workflow.list";
     case Op::workflow_start: return "workflow.start";
+    case Op::run_jobs:        return "run.jobs";
+    case Op::job_retry:       return "job.retry";
+    case Op::commit_checks:   return "commit.checks";
+    case Op::commit_statuses: return "commit.statuses";
     case Op::search_repos:  return "search.repo";
     case Op::search_issues: return "search.issue";
     case Op::search_prs:    return "search.pr";
@@ -261,6 +286,7 @@ inline std::string to_string(Op op) {
     case Op::issue_reopen:   return "issue.reopen";
     case Op::issue_comment:  return "issue.comment";
     case Op::issue_comments: return "issue.comments";
+    case Op::issue_labels:  return "issue.labels";
     case Op::labels_list:    return "label.list";
     case Op::label_create:   return "label.create";
     case Op::label_delete:   return "label.delete";
@@ -302,6 +328,8 @@ enum class Conv : std::uint8_t {
     dir_name,  // a path's leading segments ("a/b/r" -> "a/b"; no slash -> the text)
     web_repo,  // a web URL's owner/repository ("…/o/r/-/issues/1" -> "o/r", "…/o/r/blob/x" -> "o/r")
     names,     // an array of objects (or of strings) -> their names, an array of strings
+    epoch_ms,    // milliseconds since the epoch (a platform's timestamp; 0 = none) -> UTC "YYYY-MM-DDTHH:MM:SSZ"
+    result_word, // a status word that names a result, in whatever case -> success | failure | cancelled | skipped | timed_out; null for any other word
 };
 
 struct FieldMap {
@@ -337,6 +365,16 @@ struct BodyArray {
     std::string_view split; // ","
 };
 
+// A body member that is an object of a variable's pairs ("inputs" of a
+// workflow dispatch): the variable's items split by `item_sep`, each at its
+// first `kv_sep`. Given nothing, the member is left out.
+struct BodyPair {
+    std::string_view name;      // "inputs"
+    std::string_view from;      // "inputs"
+    char             item_sep;  // '\n'
+    char             kv_sep;    // '='
+};
+
 // A request header a row sends with every request.
 struct Header {
     std::string_view name;
@@ -370,6 +408,16 @@ struct SupportDecl {
     Op               op;
     Support          state;  // unsupported | planned
     std::string_view reason; // the platform's own fact, said to the user
+};
+
+// What a platform states about the values of an option (beside SupportDecl):
+// the words of gitany's vocabulary its rows cover for that verb, and why
+// another word is refused. Nothing stated: every word the option names.
+struct ValuesDecl {
+    Op                                 op;
+    std::string_view                   option; // the option's variable: "method"
+    std::span<const std::string_view>  values; // the words the platform serves
+    std::string_view                   reason; // said when another word is given
 };
 
 inline constexpr std::string_view to_string(Support s) {
@@ -496,6 +544,20 @@ inline std::expected<std::string, Error> render(std::string_view text, const Var
         const bool raw = is_raw_number(name);
         const bool inner = !raw && !name.empty() && name.front() == '=';
         if (raw || inner) name.erase(name.begin());
+        // `{?key=name}`: an extra query parameter, `&key=value`, sent only when
+        // the variable is given — nothing at all otherwise. A list's filters are
+        // optional by nature, and before this a template could not say "this
+        // parameter only when asked": every name had to be given.
+        if (!raw && !inner && !name.empty() && name.front() == '?') {
+            const auto eq = name.find('=');
+            if (kind != 1 || eq == std::string::npos)
+                return std::unexpected(Error{ErrCode::Internal, std::format("template '{}' uses {{?{}}} outside a query, or names no '=variable'", text, name.substr(1)),
+                                         "this is a bug in an OpSpec row"});
+            const auto part = vars.find(name.substr(eq + 1));
+            if (part != vars.end() && !part->second.empty()) out.append("&").append(name.substr(1, eq - 1)).append("=").append(url_encode(part->second));
+            i = close + 1;
+            continue;
+        }
         if (name == "project") {
             const auto o = vars.find("owner"), r = vars.find("repo");
             if (o == vars.end() || r == vars.end())
@@ -749,6 +811,32 @@ inline nlohmann::json convert(const nlohmann::json& v, Conv c) {
         }
         return out;
     }
+    case Conv::epoch_ms: {
+        if (v.is_number()) return v.get<long long>() > 0 ? nlohmann::json(format_epoch(v.get<long long>() / 1000)) : nlohmann::json(nullptr);
+        if (v.is_string()) {
+            const auto parsed = nlohmann::json::parse(v.get_ref<const std::string&>(), nullptr, false);
+            if (parsed.is_number() && parsed.get<long long>() > 0) return format_epoch(parsed.get<long long>() / 1000);
+        }
+        return nullptr;
+    }
+    case Conv::result_word: {
+        // Measured 2026-12-03: gitlab spells a pipeline's or a job's result in its status
+        // (success, failed, canceled, skipped); gitcode spells it in capitals (COMPLETED,
+        // FAILED, CANCELED, IGNORED). A word that names no result reads null.
+        if (!v.is_string()) return nullptr;
+        std::string s = v.get<std::string>();
+        std::ranges::transform(s, s.begin(), [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+        static constexpr std::pair<std::string_view, std::string_view> results[]{
+            {"success", "success"}, {"succeeded", "success"}, {"successful", "success"}, {"passed", "success"}, {"completed", "success"},
+            {"failure", "failure"}, {"failed", "failure"}, {"error", "failure"}, {"errored", "failure"},
+            {"cancelled", "cancelled"}, {"canceled", "cancelled"},
+            {"skipped", "skipped"}, {"ignored", "skipped"},
+            {"timed_out", "timed_out"}, {"timeout", "timed_out"},
+        };
+        for (const auto& [word, to] : results)
+            if (word == s) return std::string(to);
+        return nullptr;
+    }
     }
     return nullptr;
 }
@@ -779,30 +867,27 @@ inline nlohmann::json map_fields(const nlohmann::json& item, std::span<const Fie
         if (m != out.end() && m->is_boolean() && m->get<bool>()) out["state"] = "merged";
         else if (out["state"] == "merged") out["merged"] = true;
     }
-    // The execution words both ways (design §3.1): the platform's status
-    // folds to queued | running | done, and the conclusion follows where the
-    // platform states it in the same word (gitlab) or beside it (github).
+    // The status word folds to the phase (design §3.1) — queued | running | done —
+    // whatever its case (gitcode spells RUNNING). A word that says the execution
+    // still waits or works names its phase; every other word says it is done. The
+    // conclusion is the row's (github states it beside the status; gitlab and
+    // gitcode state it in the same word, through result_word) and reads none
+    // where the platform states none.
     if (post == Post::run_state) {
-        static constexpr std::pair<std::string_view, std::pair<std::string_view, std::string_view>> words[]{
-            {"queued", {"queued", "none"}},      {"in_progress", {"running", "none"}}, {"completed", {"done", ""}},
-            {"success", {"done", "success"}},    {"failure", {"done", "failure"}},     {"cancelled", {"done", "cancelled"}},
-            {"canceled", {"done", "cancelled"}}, {"skipped", {"done", "skipped"}},
-            {"created", {"queued", "none"}},     {"pending", {"queued", "none"}},      {"waiting_for_resource", {"queued", "none"}},
-            {"preparing", {"queued", "none"}},   {"running", {"running", "none"}},     {"manual", {"queued", "none"}},
-            {"scheduled", {"queued", "none"}},   {"failed", {"done", "failure"}},
-        };
+        static constexpr std::string_view waiting[]{"queued", "created",      "pending",          "waiting",       "requested",
+                                                   "waiting_for_resource", "preparing", "manual",   "scheduled",     "paused",
+                                                   "suspend",              "waiting_for_callback"};
+        static constexpr std::string_view working[]{"in_progress", "running"};
         const auto w = out.find("status");
         if (w != out.end() && w->is_string()) {
-            const auto& word = w->get_ref<const std::string&>();
-            for (const auto& [raw, to] : words)
-                if (raw == word) {
-                    w->get_ref<std::string&>() = std::string(to.first);
-                    if (!to.second.empty()) out["conclusion"] = std::string(to.second);
-                    break;
-                }
+            std::string word = w->get<std::string>();
+            std::ranges::transform(word, word.begin(), [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+            const auto found = [](std::span<const std::string_view> words, std::string_view word) {
+                return std::ranges::find(words, word) != words.end();
+            };
+            w->get_ref<std::string&>() = found(waiting, word) ? "queued" : found(working, word) ? "running" : "done";
         }
-        const auto c = out.find("conclusion");
-        if (c != out.end() && c->is_null()) *c = "none";
+        if (out["conclusion"].is_null()) out["conclusion"] = "none";
     }
     return out;
 }
@@ -853,6 +938,10 @@ struct BackendDesc {
     // docs). Empty: the platform's assets go to its API host alone.
     std::string_view upload_host_prefix;
     PagingFacts      paging;
+    // The response header naming the permissions a refused request needed
+    // (github: X-Accepted-GitHub-Permissions, on a 403 and on a 2xx alike);
+    // "" = the platform states none.
+    std::string_view permissions_header;
 };
 
 // The measured table (design §3.1). "measured" means a request was sent and
@@ -879,18 +968,19 @@ inline const std::span<const BackendDesc> builtins() {
         {"github", "https://api.github.com", "/api/v3", "Authorization: Bearer",
          {true, true, true, false, false, true, "Authorization: Bearer", ops_github},
          "github.com", {"X-RateLimit-Remaining", "X-RateLimit-Reset", "X-RateLimit-Limit", 1.0, 10.0},
-         {}, "uploads."},
+         {}, "uploads.", {}, "X-Accepted-GitHub-Permissions"},
         // header form measured against api.gitcode.com (GET /user): Bearer -> 200.
         // No release-delete endpoint in the published API reference (2026-12).
         // The limit is not published: a 429 teaches the bucket (design §7.3).
         {"gitcode", "https://api.gitcode.com/api/v5", "/api/v5", "Authorization: Bearer",
          {true, true, false, false, false, true, "Authorization: Bearer", ops_gitee_like},
          "gitcode.com", {"", "", "", 2.0, 5.0}},
-        // header form UNVERIFIED (design §8.1): the documented alternative is
-        // "Authorization: token <access_token>"; nothing has been measured.
-        // X-RateLimit-* names are the v5 swagger's; not yet read from a response.
+        // header form measured against gitee.com (GET /api/v5/user, 2026-12-03):
+        // "Authorization: token <access_token>" -> 200 with the login, and Bearer
+        // as well; anonymous -> 401. No X-RateLimit-* came with that answer: the
+        // names below are the v5 swagger's, not yet read from a response.
         {"gitee", "https://gitee.com/api/v5", "/api/v5", "Authorization: token",
-         {true, true, true, false, false, false, "Authorization: token", ops_gitee_like},
+         {true, true, true, false, false, true, "Authorization: token", ops_gitee_like},
          "gitee.com", {"X-RateLimit-Remaining", "X-RateLimit-Reset", "X-RateLimit-Limit", 2.0, 5.0}},
         // header form per GitLab docs (PRIVATE-TOKEN); release delete by tag.
         // RateLimit-* headers come with a 429; the steady limit is not published.
@@ -932,6 +1022,11 @@ struct Request {
     // A PEM file of roots to trust beside the system's own (design §8.5):
     // the account's host rule or GITANY_CA_FILE, for a private CA. Empty = none.
     std::string ca_file;
+    // The response header naming the permissions a refusal needed: the
+    // platform's fact (BackendDesc::permissions_header), carried from the
+    // account's token so the transport — which classifies a refusal in one
+    // place — can read it. Empty = none.
+    std::string permissions_header;
     // GET/HEAD/PUT/DELETE are idempotent (RFC 9110 §9.2.2); POST and PATCH
     // are not, and a transport failure after sending them leaves the remote
     // state unknown (design §7.5).
@@ -1027,6 +1122,11 @@ struct Discussion {
 struct Request;
 // A header every request of the row carries: the platform's Accept and API
 // version, the Content-Type a JSON body needs. The credential is never here.
+//
+// A row's designators name the members in declaration order. GCC 16 refuses
+// any other order; clang 23 only warns (`-Wreorder-init-list`), so a row the
+// local build takes can fail the gcc legs of CI: the write verbs' first run did,
+// on seven rows that put `.headers` after `.when` or `.body_fields`.
 struct OpSpec {
     Op                        op;
     std::string_view          method;
@@ -1048,12 +1148,18 @@ struct OpSpec {
     std::span<const Header>   headers;    // sent with every request of the row
     // the primitives (design §4.2). `when` picks the row among those of
     // one op: "owner" applies when the variable is given, "!owner" when it is
-    // not. `vars` are derived before the templates render; `body_fields` and
-    // `body_arrays` assemble the body from what was given, instead of `body`.
+    // not. `vars` are derived before the templates render; `body_fields`,
+    // `body_arrays` and `body_pairs` assemble the body from what was given,
+    // instead of `body`.
     std::string_view          when;
-    std::span<const Var>      vars;
+    std::span<const Var>       vars;
     std::span<const BodyField> body_fields;
     std::span<const BodyArray> body_arrays;
+    std::span<const BodyPair>  body_pairs;
+    // A row whose body is wholly optional (a merge: commit title, commit text)
+    // sends no body when nothing was given; every other row refuses instead of
+    // sending nothing, so an edit with no changes never reaches the platform.
+    bool body_optional = false;
     // a multi-step verb (asset.upload) states its steps instead of
     // method/path; `uploaded_url_pointer` is where the last step's answer names
     // the asset's url ("" = the platform states none: the file's name is reported).
@@ -1089,18 +1195,31 @@ public:
         }
         return nullptr;
     }
-    // "" always; "x" when x is given; "!x" when x is not.
+    // "" always; "x" when x is given; "!x" when x is not; "x=v" when x is v;
+    // "!x=v" when x is not v (given another word, or not given).
     static bool holds(std::string_view when, const Vars& vars) {
         if (when.empty()) return true;
         const bool negated = when.front() == '!';
-        const auto  name   = std::string_view(when).substr(negated ? 1 : 0);
+        const auto  clause = std::string_view(when).substr(negated ? 1 : 0);
+        const auto  eq     = clause.find('=');
+        const auto  name   = clause.substr(0, eq);
         const auto  it     = vars.find(name);
         const bool  given  = it != vars.end() && !it->second.empty();
-        return negated ? !given : given;
+        if (eq == std::string_view::npos) return negated ? !given : given;
+        const bool is = given && it->second == clause.substr(eq + 1);
+        return negated ? !is : is;
     }
     // The verbs the platform declares it does not serve, with the fact
     // (design §4.3). Every op of the catalog is a row or a declaration.
     virtual std::span<const SupportDecl> support() const { return {}; }
+    // The values of an option a platform serves for a verb, where it serves
+    // only some of them; nullptr when it states nothing (it serves them all).
+    virtual std::span<const ValuesDecl> option_values() const { return {}; }
+    const ValuesDecl* values_of(Op op, std::string_view option) const {
+        for (const auto& d : option_values())
+            if (d.op == op && d.option == option) return &d;
+        return nullptr;
+    }
     // The names a next-header page states itself by (PagingFacts); none where no row pages so.
     virtual PagingFacts paging() const { return {}; }
     std::pair<Support, std::string_view> support_of(Op op) const {

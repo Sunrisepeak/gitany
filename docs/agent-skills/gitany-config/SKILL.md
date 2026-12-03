@@ -35,16 +35,16 @@ $ gitany config set output.format json
 - `config set` writes atomically — a temporary file, then a rename — so a parallel reader never
   sees a half-written config.
 - Timeouts and retries live under `[http]` (`http.timeout`, `http.retries`), the history under
-  `[history]` ([history](../gitany-history/SKILL.md)); the key list is `gitany config list`.
+  `[history]` (`gitany history --agent-skill-doc`); the key list is `gitany config list`.
 
 ## Scenarios
 
 | To | In order | See |
 |---|---|---|
-| an agent reads answers | `config set output.format json` — or `--json` per command | [schema](../gitany-schema/SKILL.md) |
+| an agent reads answers | `config set output.format json` — or `--json` per command | `gitany schema --agent-skill-doc` |
 | a slow platform | `config set http.timeout <s>` → `config set http.retries <n>` | — |
-| one config per environment | `GITANY_CONFIG=<path>` per shell or CI job | [auth](../gitany-auth/SKILL.md) |
-| a platform of your own | the home's `platforms/` directory | [platforms](../gitany-platforms/SKILL.md) |
+| one config per environment | `GITANY_CONFIG=<path>` per shell or CI job | `gitany auth --agent-skill-doc` |
+| a platform of your own | the home's `platforms/` directory | `gitany platforms --agent-skill-doc` |
 
 ## Reference
 
@@ -56,5 +56,5 @@ $ gitany config set output.format json
 
 ## See also
 
-[auth](../gitany-auth/SKILL.md), [platforms](../gitany-platforms/SKILL.md) — the tables the verbs
-keep; [history](../gitany-history/SKILL.md) — the `[history]` settings.
+`gitany auth --agent-skill-doc`, `gitany platforms --agent-skill-doc` — the tables the verbs
+keep; `gitany history --agent-skill-doc` — the `[history]` settings.

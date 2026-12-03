@@ -4,6 +4,8 @@
 import std;
 import mcpplibs.mtest;
 import mcpplibs.mtest.e2e;
+import mcpplibs.os.env;
+import mcpplibs.os.fs;
 import nlohmann.json;
 
 using namespace mcpplibs::mtest;
@@ -173,17 +175,44 @@ E2E cli{"cli", [] {
         expect(eq(document(run({"version", "--json"}))["data"]["version"], declared)) << "version --json";
     };
 
-    "help exits 0 and names every command"_test = [] {
+    "help exits 0, names every command, and lists them in four groups by name"_test = [] {
         auto r = run({"--help"});
         expect(fatal(e2e::succeeded(r))) << show(r);
         for (std::string_view word : {"USAGE", "auth", "repo", "release", "asset", "alias", "api", "schema", "--output-format", "--jq", "-R"})
             expect(mentions(r, word)) << word;
+        // the four groups in the order a first reader walks through, then the lines to copy and where to read on
+        std::size_t at = 0;
+        for (std::string_view heading : {"START HERE:", "COMMON COMMANDS:", "PLATFORMS AND AGENTS:", "OTHER COMMANDS:", "EXAMPLES:", "LEARN MORE:"}) {
+            const auto found = r.out.find(heading, at);
+            expect(fatal(found != std::string::npos)) << std::format("{} after the one before it", heading) << show(r);
+            at = found + 1;
+        }
+        const auto commands = r.out.substr(r.out.find("SUBCOMMANDS:"));
+        expect(commands.find("auth") < commands.find("config") && commands.find("config") < commands.find("asset")) << "the first step comes first";
+        expect(commands.find("asset") < commands.find("branch") && commands.find("branch") < commands.find("commit")) << "by name inside a group";
     };
 
-    "no subcommand is a usage error"_test = [] {
+    "no subcommand is a usage error that lists the groups"_test = [] {
         auto r = run({});
         expect(e2e::exited(r, 2));
         expect(mentions(r, "a subcommand is required"));
+        expect(mentions(r, "START HERE:") && mentions(r, "PLATFORMS AND AGENTS:"));
+        expect(r.err.find("auth, config") < r.err.find("asset, branch")) << show(r) << "the groups in the help's order";
+    };
+
+    "a bare command names its own verbs; a word that is not one of them is named"_test = [] {
+        const struct Case { std::vector<std::string> args; std::string_view says; bool roots_list; } cases[]{
+            {{"issue"}, "issue needs one of its verbs: list, get, create", true},
+            {{"auth"}, "auth needs one of its verbs: list, add, test", true},
+            {{"issue", "view", "743"}, "'view' is not a verb of issue: its verbs are list, get", false},
+            {{"auth", "nud"}, "'nud' is not a verb of auth", false},
+        };
+        for (const auto& c : cases) {
+            auto r = run(c.args);
+            expect(fatal(e2e::exited(r, 2))) << show(r);
+            expect(mentions(r, c.says)) << show(r);
+            if (c.roots_list) expect(!mentions(r, "a subcommand is required")) << show(r) << "the root's commands are not the answer to a bare command";
+        }
     };
 
     "a required positional that is missing is a usage error, before any account"_test = [] {
@@ -282,7 +311,7 @@ E2E cli{"cli", [] {
         expect(eq(mentions(r, token), false));
     };
 
-    "backends states the capability table: gitee's header form unverified, gitcode without release delete"_test = [] {
+    "platforms states the capability table: every header form verified, gitcode without release delete"_test = [] {
         auto r = run({"platforms"});
         expect(fatal(e2e::succeeded(r))) << show(r);
         std::istringstream lines(r.out);
@@ -296,10 +325,11 @@ E2E cli{"cli", [] {
             }
             if (line.starts_with("gitee")) {
                 saw_gitee = true;
-                expect(mentions(r, "UNVERIFIED"));
+                expect(line.find("header auth: verified") != std::string::npos) << line; // measured 2026-12-03: Authorization: token -> 200 on /user
             }
         }
         expect(eq(saw_gitcode && saw_gitee, true));
+        expect(mentions(r, "UNVERIFIED") == false) << r.out;
         auto j = document(run({"platforms", "--json"}));
         expect(fatal(is_envelope(j))) << "backends --json";
         expect(eq(j["data"].size(), std::size_t{4}));
@@ -849,5 +879,117 @@ E2E cli{"cli", [] {
             expect(mentions(help, noun)) << noun;
         auto fields = run({"release", "list", "-R", "github.com/o/r", "--dry-run", "--fields", "tag,name"});
         expect(fatal(e2e::succeeded(fields))) << show(fields);
+    };
+
+    "a terminal asked for a token sees its shadow — *** and, from twelve characters, the last four — and never the token itself"_test = [] {
+        std::string python;
+        for (std::string_view name : {"python3", "python"})
+            if (auto r = e2e::run({.argv = {std::string(name), "--version"}, .timeout = std::chrono::seconds{15}}); e2e::succeeded(r)) python = name;
+        const auto dir    = e2e::tree({{"placeholder", ""}});
+        const auto env    = config_env(dir);
+        const auto script = std::filesystem::absolute(__FILE__).parent_path() / "data" / "pty_run.py";
+        const std::string token = std::string(36, 'T') + "7KxQ";
+        const auto has          = [](std::string_view text, std::string_view needle) { return text.find(needle) != std::string_view::npos; };
+        // An ok image is started by its loader, the way mtest.e2e's run does it for every
+        // case: this driver execs what it is given, and the image itself is no kernel
+        // program (it took SIGSEGV when the loader was left out).
+        std::vector<std::string> command{e2e::program("gitany")};
+        if (command.front().ends_with(".oke")) {
+            auto loader = mcpplibs::os::env::loader();
+            if (!loader) loader = mcpplibs::os::env::find_executable("okrun");
+            if (!loader) skip("an ok image and no loader to start it (os::env::loader, else okrun on PATH)");
+            command.insert(command.begin(), mcpplibs::os::fs::utf8(*loader));
+        }
+        // The child inherits this run's environment; PATH is named again because the
+        // loader resolves what it loads through it.
+        auto child_env = env;
+        if (const char* path = std::getenv("PATH")) child_env.push_back({"PATH", std::string(path)});
+        // No terminal to drive (no python, or no pty module: Windows): the token comes through
+        // --token-stdin there (the prompt's own fallback), and the account and its hint are the
+        // same. Asserted, not skipped — a skipped case is a case nobody ran.
+        const auto fallback = [&] {
+            auto piped = run({"auth", "add", "work", "--platform", "github", "--token-stdin"}, env, token + "\n");
+            expect(fatal(e2e::succeeded(piped))) << show(piped);
+            expect(eq(piped.out.find(token), std::string::npos)) << "the token reaches neither stream";
+            expect(eq(piped.err.find(token), std::string::npos)) << "the token reaches neither stream";
+            expect(mentions(run({"auth", "list"}, env), "***7KxQ")) << "the stored account carries the hint";
+        };
+        if (python.empty()) {
+            fallback();
+            return;
+        }
+        // The command line this scenario starts: the program as resolved above, then its arguments.
+        const auto with_args = [&](std::initializer_list<std::string> args) {
+            auto argv = command;
+            for (const auto& a : args) argv.push_back(a);
+            return argv;
+        };
+        // What the terminal showed, from a spec of steps (data/pty_run.py)
+        struct Driven {
+            nlohmann::json answer;
+            e2e::outcome   raw;
+        };
+        const auto shown = [&](const nlohmann::json& spec) -> Driven {
+            { std::ofstream f(dir / "pty.json"); f << spec.dump(); }
+            auto r = e2e::run({.argv = {python, script.string(), (dir / "pty.json").string()}, .cwd = dir, .env = child_env, .timeout = std::chrono::seconds{60}});
+            return {nlohmann::json::parse(r.out, nullptr, false), std::move(r)};
+        };
+        // The driver's own answer before any field of it is trusted: a discarded document's fields
+        // are not read (the first CI run of this test read one and said nothing useful).
+        const auto checked = [&](const Driven& d, std::string_view what) {
+            expect(fatal(e2e::succeeded(d.raw))) << what << show(d.raw);
+            expect(fatal(!d.answer.is_discarded() && d.answer.is_object())) << what << ": the driver answered no document" << show(d.raw);
+            // The message is built even when the check passes: nothing may index a key the driver
+            // did not write (nlohmann's const operator[] asserts on a missing key).
+            const auto failure = d.answer.contains("error") ? d.answer["error"].dump() : std::string("<none>");
+            expect(fatal(!d.answer.contains("error"))) << what << ": the driver failed: " << failure << show(d.raw);
+            expect(fatal(d.answer.contains("transcript") && d.answer.contains("status"))) << what << show(d.raw) << d.answer.dump();
+        };
+        // A driver with no terminal to give (no pty module) says so; the fallback answers instead.
+        const auto drove = [&](const Driven& d) {
+            if (d.answer.is_object() && d.answer.contains("skipped")) {
+                fallback();
+                return false;
+            }
+            return true;
+        };
+        // A paste lands on the screen as its shadow; Enter stores the account
+        const auto first = shown({
+            {"argv", with_args({"auth", "add", "work", "--platform", "github"})},
+            {"cwd", dir.string()},
+            {"steps", {{{"expect", "paste, then Enter"}}, {{"send", token}}, {{"expect", R"(\*\*\*7KxQ)"}}, {{"send", "\r"}}, {{"eof", true}}}}});
+        if (!drove(first)) return;
+        checked(first, "the first scenario");
+        const std::string screen = first.answer["transcript"];
+        expect(has(screen, "***7KxQ")) << screen << " — the last four, as `auth list` shows them";
+        expect(eq(has(screen, token.substr(0, token.size() - 4)), false)) << screen << " — the token itself never reaches the terminal";
+        expect(eq(first.answer["status"], 0)) << screen << show(first.raw);
+        expect(eq(first.answer["restored"], true)) << "Enter leaves the terminal's mode as it was" << show(first.raw);
+        expect(mentions(run({"auth", "list"}, env), "***7KxQ")) << "the stored account carries the same hint";
+        // Backspace under twelve characters takes the hint back; Ctrl-C leaves, and the mode is restored
+        const auto second = shown({
+            {"argv", with_args({"auth", "add", "again", "--platform", "github"})},
+            {"cwd", dir.string()},
+            {"steps", {{{"expect", "paste, then Enter"}},
+                       {{"send", std::string(11, 'A') + "7KxQ"}},
+                       {{"expect", R"(\*\*\*7KxQ)"}},
+                       {{"mark", "hinted"}},
+                       {{"send", "\x7f\x7f\x7f\x7f\x7f"}},
+                       {{"expect", R"(\r\*\*\*    )"}}, // *** and the blanks that cleared the hint
+                       {{"mark", "shortened"}},
+                       {{"send", "\x03"}},
+                       {{"expect", "interrupted"}},
+                       {{"eof", true}}}}});
+        if (!drove(second)) return;
+        checked(second, "the second scenario");
+        expect(fatal(second.answer.contains("marks") && second.answer["marks"].contains("hinted") && second.answer["marks"].contains("shortened")))
+            << second.answer.dump() << show(second.raw);
+        const auto text = std::string(second.answer["transcript"]);
+        const auto part = text.substr(second.answer["marks"]["hinted"].get<std::size_t>(),
+                                      second.answer["marks"]["shortened"].get<std::size_t>() - second.answer["marks"]["hinted"].get<std::size_t>());
+        const auto frame = part.substr(part.rfind('\r'));
+        expect(frame.starts_with("\r***") && std::string_view(frame).substr(4).find_first_not_of(' ') == std::string_view::npos) << part << " — the shadow after backspaces";
+        expect(eq(second.answer["status"], 2)) << text << show(second.raw);
+        expect(eq(second.answer["restored"], true)) << "Ctrl-C leaves the terminal's mode as it was" << show(second.raw);
     };
 }};

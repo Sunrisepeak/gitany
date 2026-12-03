@@ -30,15 +30,15 @@ $ gitany repo create my-tool --description "demo" --visibility public --dry-run
   a missing one is reported rather than failed. An archived repository is read-only afterwards.
 - `repo set-default TARGET` writes this checkout's `.git/config`: no network, no account.
 - A bare `owner/repo` needs `--platform`; `-R host/owner/repo` names it by the host
-  ([the map](../gitany/SKILL.md)).
+  (`gitany --agent-skill-doc`).
 
 ## Scenarios
 
 | To | In order | See |
 |---|---|---|
-| read a repository | `repo get` → `commit list` → `release list` → `run list` | [commit](../gitany-commit/SKILL.md), [release](../gitany-release/SKILL.md), [run](../gitany-run/SKILL.md) |
-| start a project on every platform | `repo create` per platform (or a plan → `mirror`) | [mirror](../gitany-mirror/SKILL.md) |
-| propose a change | `repo set-default` → `branch create` → `pr create` | [pr](../gitany-pr/SKILL.md) |
+| read a repository | `repo get` → `commit list` → `release list` → `run list` | `gitany commit --agent-skill-doc`, `gitany release --agent-skill-doc`, `gitany run --agent-skill-doc` |
+| start a project on every platform | `repo create` per platform (or a plan → `mirror`) | `gitany mirror --agent-skill-doc` |
+| propose a change | `repo set-default` → `branch create` → `pr create` | `gitany pr --agent-skill-doc` |
 
 ## Reference
 
@@ -49,5 +49,5 @@ $ gitany repo create my-tool --description "demo" --visibility public --dry-run
 
 ## See also
 
-[platforms](../gitany-platforms/SKILL.md) — what each platform serves a repository;
-[mirror](../gitany-mirror/SKILL.md) — ensure many repositories at once.
+`gitany platforms --agent-skill-doc` — what each platform serves a repository;
+`gitany mirror --agent-skill-doc` — ensure many repositories at once.

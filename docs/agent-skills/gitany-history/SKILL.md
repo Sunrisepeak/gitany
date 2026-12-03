@@ -33,15 +33,15 @@ $ gitany history --op release.create --since 1d
   before running that write again; the history says which.
 - The file is 0600 before its first byte and holds no token: values are masked, URLs are cut at
   `?`. `GITANY_NO_HISTORY=1` leaves one run unrecorded; `[history]` in the
-  [config](../gitany-config/SKILL.md) sets `enabled`, `level` and `max-entries`.
-- The gitany invocation's `run` is not a CI run: CI executions are [run](../gitany-run/SKILL.md).
+  `gitany config --agent-skill-doc` sets `enabled`, `level` and `max-entries`.
+- The gitany invocation's `run` is not a CI run: CI executions are `gitany run --agent-skill-doc`.
 
 ## Scenarios
 
 | To | In order | See |
 |---|---|---|
-| audit a mirror | `mirror` → `history --noun mirror --since 1h` | [mirror](../gitany-mirror/SKILL.md) |
-| what a failure was | `history --last 5` → the line's class and platform → the remedy | [the map](../gitany/SKILL.md) |
+| audit a mirror | `mirror` → `history --noun mirror --since 1h` | `gitany mirror --agent-skill-doc` |
+| what a failure was | `history --last 5` → the line's class and platform → the remedy | `gitany --agent-skill-doc` |
 | report a bug | the command's `--dry-run` plan and its history line | [reporting an issue](../../../.agents/skills/gitany-report-issue/SKILL.md) |
 
 ## Reference
@@ -52,5 +52,5 @@ $ gitany history --op release.create --since 1d
 
 ## See also
 
-[config](../gitany-config/SKILL.md) — the `[history]` settings; [mirror](../gitany-mirror/SKILL.md) —
+`gitany config --agent-skill-doc` — the `[history]` settings; `gitany mirror --agent-skill-doc` —
 the per-step events.

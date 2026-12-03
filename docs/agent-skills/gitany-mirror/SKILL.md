@@ -35,9 +35,9 @@ $ gitany mirror --plan <plan.json> --parallel 6
   step, not an afterthought.
 - Rehearse first: `--dry-run` lists every request the plan would make, per account.
 - One account's 429 cools down and the step requeues on another account of the pool — one
-  account's budget never fails another's step ([auth](../gitany-auth/SKILL.md)).
+  account's budget never fails another's step (`gitany auth --agent-skill-doc`).
 - A step that failed in transport is reported `uncertain` and never retried: check the target
-  before running that entry again ([history](../gitany-history/SKILL.md) says which).
+  before running that entry again (`gitany history --agent-skill-doc` says which).
 - Each step writes a `mirror.*` event to the log; the summary says what was ensured, uploaded,
   verified, and what failed with which account.
 
@@ -45,9 +45,9 @@ $ gitany mirror --plan <plan.json> --parallel 6
 
 | To | In order | See |
 |---|---|---|
-| mirror everywhere | `release create` on one platform → `asset upload` (prints the digests) → the plan → `mirror --dry-run` → `mirror` | [release](../gitany-release/SKILL.md), [asset](../gitany-asset/SKILL.md) |
-| share the budget | an account each (`auth add`) → a `[pool]` → `mirror --pool <name>` | [auth](../gitany-auth/SKILL.md), [config](../gitany-config/SKILL.md) |
-| audit the run | `history --noun mirror --since 1h` | [history](../gitany-history/SKILL.md) |
+| mirror everywhere | `release create` on one platform → `asset upload` (prints the digests) → the plan → `mirror --dry-run` → `mirror` | `gitany release --agent-skill-doc`, `gitany asset --agent-skill-doc` |
+| share the budget | an account each (`auth add`) → a `[pool]` → `mirror --pool <name>` | `gitany auth --agent-skill-doc`, `gitany config --agent-skill-doc` |
+| audit the run | `history --noun mirror --since 1h` | `gitany history --agent-skill-doc` |
 
 ## Reference
 
@@ -58,6 +58,6 @@ $ gitany mirror --plan <plan.json> --parallel 6
 
 ## See also
 
-[release](../gitany-release/SKILL.md), [asset](../gitany-asset/SKILL.md) — what a step ensures;
-[auth](../gitany-auth/SKILL.md) — pools are accounts; the repository's
+`gitany release --agent-skill-doc`, `gitany asset --agent-skill-doc` — what a step ensures;
+`gitany auth --agent-skill-doc` — pools are accounts; the repository's
 [mirror workflow](../../../.agents/skills/gitany-mirror-workflow/SKILL.md) — the walkthrough.

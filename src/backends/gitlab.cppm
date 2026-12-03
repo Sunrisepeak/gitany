@@ -36,10 +36,22 @@ constexpr std::pair<std::string_view, std::string_view> visibility_level_map[]{{
 constexpr Var visibility_level[]{Var{.name = "visibility_level", .tmpl = "{visibility}", .map = visibility_level_map}};
 constexpr BodyField repo_create_fields[]{{"name", "name", "string", "", true}, {"path", "name"}, {"description", "description"},
                                          {"namespace_id", "owner", "number"}, {"visibility_level", "visibility_level", "number"}};
-constexpr BodyField release_create_fields[]{{"tag_name", "tag", "", "", true}, {"name", "title"}, {"description", "body"}};
+// Releases › Create a release: `ref` is the commit or branch the tag is made
+// at when it does not exist ("ref: ... will create the tag from it"), which is
+// what --target names on every platform.
+constexpr BodyField release_create_fields[]{{"tag_name", "tag", "", "", true}, {"name", "title"}, {"description", "body"},
+                                            {"ref", "target", "string"}};
 constexpr BodyField release_edit_fields[]{{"name", "title"}, {"description", "body"}};
 // An edit carries what was given and nothing else: a --body alone must not blank the title
 constexpr BodyField discussion_edit_fields[]{{"title", "title"}, {"description", "body"}};
+// Merge requests › Accept merge request: `squash` is the squash method (the
+// rebase onto the target is another endpoint there); Issues › New issue takes
+// the labels as one comma-separated string.
+constexpr BodyField squash_fields[]{{"squash", "method", "bool", "squash"}, {"squash_commit_message", "body", "string"}};
+constexpr BodyField merge_message_fields[]{{"merge_commit_message", "body", "string"}};
+constexpr BodyField issue_create_fields[]{{"title", "title", "string", "", true}, {"description", "body", "string"},
+                                          {"labels", "labels", "string"}};
+constexpr std::string_view merge_methods[]{"merge", "squash"};
 // The upload is two steps: the project's uploads endpoint takes the
 // bytes as a one-field multipart and answers a path relative to the instance;
 // the file is a release asset only once a release link names it (Release links
@@ -171,16 +183,30 @@ constexpr FieldMap search_discussion_fields[] = {
     {"updated_at", "/updated_at|/created_at", rfc3339},
 };
 
-// (design §3.1): pipelines. One word (`status`) carries both the state and
-// the outcome — Post::run_state folds it; `duration` is stated in seconds.
+// (design §3.1): pipelines. One word (`status`) carries both the phase and the
+// outcome — Post::run_state folds the phase, result_word reads the outcome;
+// `duration` is stated in seconds. Measured 2026-12-03 on gitlab.com
+// (gitlab-org/gitlab-foss): a pipeline, its jobs, and the list's `ref`/`sha` filters.
 constexpr FieldMap run_fields[] = {
     {"id", "/id", id},
     {"status", "/status", text},
+    {"conclusion", "/status", result_word},
     {"branch", "/ref", text},
     {"sha", "/sha", text},
     {"url", "/web_url", text},
     {"created_at", "/created_at", rfc3339},
     {"duration_s", "/duration", number},
+};
+// A job of a pipeline (Pipelines › List pipeline jobs): the same word, the
+// two timestamps a job states, its page.
+constexpr FieldMap job_fields[] = {
+    {"id", "/id", id},
+    {"name", "/name", text},
+    {"status", "/status", text},
+    {"conclusion", "/status", result_word},
+    {"started_at", "/started_at", rfc3339},
+    {"completed_at", "/finished_at", rfc3339},
+    {"url", "/web_url", text},
 };
 constexpr FieldMap workflow_fields[] = {
     {"id", "/id", id},
@@ -209,6 +235,7 @@ public:
     // anonymous probe, measured). Its blobs scope names hits' projects by id
     // only — owner/repository is nowhere in the item — so code stays unshaped.
     std::span<const backend::SupportDecl> support() const override { return unsupported_; }
+    std::span<const backend::ValuesDecl>  option_values() const override { return option_values_; }
 
 private:
     static constexpr backend::SupportDecl unsupported_[] = {
@@ -219,6 +246,15 @@ private:
         {backend::Op::run_artifacts, backend::Support::unsupported, "a pipeline's artifacts hang off its jobs, not the pipeline (gitany api .../jobs lists them)"},
         {backend::Op::workflow_list, backend::Support::unsupported, "gitlab names no workflow entity: a pipeline is its ref's .gitlab-ci.yml"},
         {backend::Op::workflow_start, backend::Support::unsupported, "a pipeline is started by its ref (gitany api .../pipelines POST ref=…) — no workflow entity to dispatch"},
+        // (design §3.1): a commit's results are commit statuses here, and no
+        // check runs; that route answered 401 to an anonymous probe (measured
+        // 2026-12-03), so its shape waits for a credential.
+        {backend::Op::commit_checks, backend::Support::unsupported, "gitlab states a commit's results as commit statuses, not as check runs"},
+        {backend::Op::commit_statuses, backend::Support::planned, "the commit statuses route answers 401 to an anonymous probe; the shape is unverified until probed with a credential"},
+    };
+    // The words of --method this platform serves for a merge.
+    static constexpr backend::ValuesDecl option_values_[] = {
+        {backend::Op::pr_merge, "method", rows::merge_methods, "a merge request is merged or squashed into its target; a rebase onto it is another endpoint there"},
     };
     static std::string project_id(std::string_view org, std::string_view repo) {
         return url_encode(std::format("{}/{}", org, repo));
@@ -309,9 +345,13 @@ private:
             {.op = Op::pr_create, .method = "POST", .path = "projects/{project}/merge_requests",
              .body = R"({{"title":{title},"source_branch":{head},"target_branch":{base},"description":{body}}})",
              .fields = rows::discussion_fields, .post = Post::pr_state, .headers = rows::json_headers},
-            // Merge requests › Accept merge request (no body).
+            // Merge requests › Accept merge request: with --method squash the
+            // request says so; with merge or nothing, it carries no body.
             {.op = Op::pr_merge, .method = "PUT", .path = "projects/{project}/merge_requests/{number}/merge",
-             .headers = rows::json_headers},
+             .headers = rows::json_headers, .when = "method=squash", .body_fields = rows::squash_fields},
+            {.op = Op::pr_merge, .method = "PUT", .path = "projects/{project}/merge_requests/{number}/merge",
+             .headers = rows::json_headers, .when = "!method=squash", .body_fields = rows::merge_message_fields,
+             .body_optional = true},
             // Merge requests › Update merge request, with state_event close.
             {.op = Op::pr_close, .method = "PUT", .path = "projects/{project}/merge_requests/{number}",
              .body = R"({{"state_event":"close"}})", .fields = rows::discussion_fields, .post = Post::pr_state,
@@ -322,10 +362,8 @@ private:
             // Issues › Get single issue.
             {.op = Op::issue_get, .method = "GET", .path = "projects/{project}/issues/{number}",
              .fields = rows::discussion_fields},
-            // Issues › Create new issue.
             {.op = Op::issue_create, .method = "POST", .path = "projects/{project}/issues",
-             .body = R"({{"title":{title},"description":{body}}})", .fields = rows::discussion_fields,
-             .headers = rows::json_headers},
+             .fields = rows::discussion_fields, .headers = rows::json_headers, .body_fields = rows::issue_create_fields},
             // Issues › Update issue, with state_event close.
             {.op = Op::issue_close, .method = "PUT", .path = "projects/{project}/issues/{number}",
              .body = R"({{"state_event":"close"}})", .fields = rows::discussion_fields, .headers = rows::json_headers},
@@ -368,6 +406,9 @@ private:
             // names; docs.gitlab.com/api/merge_requests "#update-mr" attributes).
             {.op = Op::pr_labels, .method = "PUT", .path = "projects/{project}/merge_requests/{number}",
              .query = "add_labels={labels}", .fields = rows::discussion_fields, .post = Post::pr_state},
+            // Issues › Edit issue: `add_labels` is the same attribute a merge request takes.
+            {.op = Op::issue_labels, .method = "PUT", .path = "projects/{project}/issues/{number}",
+             .query = "add_labels={labels}", .fields = rows::discussion_fields, .post = Post::pr_state},
             // Issues › Update issue, with the given title and description.
             {.op = Op::issue_edit, .method = "PUT", .path = "projects/{project}/issues/{number}",
              .fields = rows::discussion_fields,
@@ -409,12 +450,19 @@ private:
             // grain: a pipeline has no log of its own and its artifacts hang
             // off jobs (declared below), and gitlab names no workflow entity.
             {.op = Op::run_list, .method = "GET", .path = "projects/{project}/pipelines",
-             .query = "per_page={#limit}&page={#page}", .page = next_header,
+             .query = "per_page={#limit}&page={#page}{?ref=branch}{?sha=sha}", .page = next_header,
              .fields = rows::run_fields, .post = Post::run_state},
             {.op = Op::run_get, .method = "GET", .path = "projects/{project}/pipelines/{id}",
              .fields = rows::run_fields, .post = Post::run_state},
+            {.op = Op::run_jobs, .method = "GET", .path = "projects/{project}/pipelines/{id}/jobs",
+             .query = "per_page={#limit}&page={#page}", .page = next_header,
+             .fields = rows::job_fields, .post = Post::run_state},
             {.op = Op::run_cancel, .method = "POST", .path = "projects/{project}/pipelines/{id}/cancel"},
-            {.op = Op::run_retry, .method = "POST", .path = "projects/{project}/pipelines/{id}/retry"},
+            // The pipeline again (Pipelines › Retry a pipeline). The jobs that did
+            // not pass go one by one (Jobs › Retry a job): gitlab states no
+            // failed-only route, which is what `run retry --failed` composes.
+            {.op = Op::run_retry, .method = "POST", .path = "projects/{project}/pipelines/{id}/retry", .when = "!failed"},
+            {.op = Op::job_retry, .method = "POST", .path = "projects/{project}/jobs/{job}/retry"},
         };
     }
 

@@ -28,14 +28,14 @@ $ gitany branch create feature/x --ref main -R github.com/acme/my-tool --dry-run
   branch (exit 5, its reason in `error.message`).
 - A branch pushed with git is already there: `branch list` before a create when in doubt.
 - Commits live on a branch: `commit list --ref <branch>`
-  ([commit](../gitany-commit/SKILL.md)).
+  (`gitany commit --agent-skill-doc`).
 
 ## Scenarios
 
 | To | In order | See |
 |---|---|---|
-| propose a change | `branch create feature/x --ref main` → commits (git) → `pr create --head feature/x` | [pr](../gitany-pr/SKILL.md) |
-| read a repository | `branch list` → `commit list --ref main` | [commit](../gitany-commit/SKILL.md) |
+| propose a change | `branch create feature/x --ref main` → commits (git) → `pr create --head feature/x` | `gitany pr --agent-skill-doc` |
+| read a repository | `branch list` → `commit list --ref main` | `gitany commit --agent-skill-doc` |
 
 ## Reference
 
@@ -46,5 +46,5 @@ $ gitany branch create feature/x --ref main -R github.com/acme/my-tool --dry-run
 
 ## See also
 
-[tag](../gitany-tag/SKILL.md) — the same verbs for tags; [pr](../gitany-pr/SKILL.md) — a branch
+`gitany tag --agent-skill-doc` — the same verbs for tags; `gitany pr --agent-skill-doc` — a branch
 is what a pull request opens from.

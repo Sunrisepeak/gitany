@@ -121,13 +121,13 @@ flowchart LR
 |---|---|
 | `repo` | list · create · get · update · delete · archive;`repo set-default <target>` |
 | `tag` · `branch` | list · create(`--ref`)· delete |
-| `commit` | get · list · compare(`--base` · `--head`) |
+| `commit` | get · list · compare(`--base` · `--head`)· checks |
 | `release` | list · create · get · edit · delete |
 | `asset` | upload · verify · list · download · delete |
 | `pr` | list · get · create · edit · comment · comments · labels · merge · close · reopen |
 | `issue` | list · get · create · edit · comment · comments · close · reopen |
 | `label` · `milestone` | list;`label` 另有 create · delete |
-| `run` | list · view · cancel · retry · logs · artifacts |
+| `run` | list(`--workflow` · `--branch` · `--sha`)· view · jobs · cancel · retry(`--failed`)· logs · artifacts |
 | `workflow` | list · start |
 | `search` | repo · issue · pr · code |
 | `mirror` | `--plan <file>`(Flow,§7.6) |
@@ -164,6 +164,17 @@ flowchart LR
 `{ total_count, incomplete_results, items }`,行从 `items` 取;GitLab 与 GitCode 答数组(GitCode 于
 2026-12-03 以凭据探测,`search/code` 答 404)。假平台的形状必须与探测一致,否则 e2e 证明不了行读得对。
 `run logs` 是原始的字节流,到 stdout 或 `--output`,不走信封。
+`job = { id, name, status, conclusion, started_at, completed_at, url }`(`run view` 的 `jobs`、`run jobs`);
+`check = { name, status, conclusion, url, started_at, completed_at }`(`commit checks`:GitHub 先列 check runs,
+再列 commit statuses)。2026-12-03 实测:GitHub 的 `actions/runs/{id}/jobs`、`commits/{ref}/check-runs` 与
+`commits/{ref}/status`(没有上下文报告时是 `{state: pending, total_count: 0, statuses: []}`),列表的 `branch`、
+`head_sha` 过滤与 workflow 自己的路由 `actions/workflows/{id|name|file}/runs`;GitLab 的 `pipelines/{id}/jobs`
+(一个词同时是阶段和结果,`finished_at` 是结束)与列表的 `ref`、`sha` 过滤,commit statuses 匿名答 401,形状待凭据;
+GitCode 的 actions API 在 `/api/v8`(v5 的 base 之外):`actions/runs`、`runs/{id}/jobs`,词是大写的(`FAILED`、
+`RUNNING`、`COMPLETED`),时间是毫秒,`workflow_name` 与 `branch` 过滤而 `head_sha` 被忽略;Gitee 的 `actions/runs`
+对带凭据的 GET 答 405,`check-runs` 对匿名答空列表。`run retry --failed` 的做法是平台的行:GitHub 一个请求
+(`rerun-failed-jobs`),GitCode 一个请求带上 flow 先读出的 job id(`retry`),GitLab 逐个 job(`job_retry` 行)。
+没通过的 job 是 `status: done` 且 `conclusion` 不是 success、skipped、neutral 的那些。
 
 ### 3.2 全局选项与优先级
 
@@ -195,7 +206,8 @@ flowchart LR
 ### 3.4 `api` 透传
 
 - `gitany api <endpoint> [-X METHOD] [-F k=v] [-f k=v] [-H 'K: v'] [--input FILE|-] [--paginate] [--include] [--silent]`。
-  endpoint 是平台 API 的路径;绝对 URL 只允许账号 `allowed_hosts` 内的 host。方法默认 GET;给了 `-F` 或 `-f` 而未给
+  endpoint 是平台 API 的路径,相对 API base;以 `//` 开头时从 host 的根读起(GitCode 的 actions 在
+  `//api/v8/…`,base 是 `/api/v5`);绝对 URL 只允许账号 `allowed_hosts` 内的 host。方法默认 GET;给了 `-F` 或 `-f` 而未给
   `-X` 时为 POST。
 - 占位符 `{owner}`、`{repo}`、`{branch}`、`{user}`、`{id}`、`{fullpath}` 来自目标与账号;每个占位符是一段,按段百分号
   编码。
@@ -220,14 +232,14 @@ alias 只展开为 gitany 的参数,不经过 shell。补全由命令树生成�
 
 | 成员 | 内容 |
 |---|---|
-| `op` · `method` · `path` | 动词;HTTP 方法;路径模板,每个占位符是一个路径段 |
-| `query` | 查询模板 |
+| `op` · `method` · `path` | 动词;HTTP 方法;路径模板,每个占位符是一个路径段;以 `//` 开头时从 host 的根读起(GitCode 的 actions 在 `/api/v8`,base 是 `/api/v5`) |
+| `query` | 查询模板;`{?key=name}` 是可选的参数,变量给出了才发 `&key=value`(列表的过滤) |
 | `items` | 一页的数组在应答里的位置;空表示整个应答就是它 |
 | `page` | 分页风格:`none`、`link_next`、`next_header`、`page_param` |
 | `fields` | `FieldMap{to, from, conv}`:平台对象 → 归一化对象;`from` 是 JSON 指针 |
 | `body` | 体的模板:`{name}` 是 JSON 字符串,`{#name}` 是裸值,`{{ }}` 是字面的括号 |
-| `vars` · `when` | 派生的变量;行级的条件(`"owner"`、`"!owner"`),同一动词可有多行 |
-| `body_fields` · `body_arrays` · `state_map` | 只写给出了的字段;逗号拆成数组;写方向的状态词表 |
+| `vars` · `when` | 派生的变量;行级的条件(`"owner"`、`"!owner"`、`"method=squash"`、`"!method=squash"`),同一动词可有多行 |
+| `body_fields` · `body_arrays` · `body_pairs` · `state_map` | 只写给出了的字段;逗号拆成数组;`key=value` 的项拆成对象(手动启动的 inputs);写方向的状态词表 |
 | `stamp` · `needs_repo` | 把一个值盖进每个命中;动词是否跨仓库 |
 | `steps` | 多步动词(§4.4) |
 
@@ -236,8 +248,11 @@ alias 只展开为 gitany 的参数,不经过 shell。补全由命令树生成�
 - 分页:头名是平台级的事实,core 不含任何平台的头名。平台给头的读头;否则短页即末页。`--limit` 默认 30,`0` 为
   全部,受 `--max-pages`(默认 100)约束;`meta.pagination = {limit, page, count, has_more}`。
 - `Conv`:`text`、`number`、`size`、`id`(统一为字符串)、`boolean`、`first_line`、`state`(统一为
-  `open | closed | merged | other`)、`login`、`rfc3339`(统一为 UTC)、`web_repo`、`names`(对象数组取其
-  `name`,字符串数组原样:标签)。平台没有的字段输出 `null`,不省略。
+  `open | closed | merged | other`)、`login`、`rfc3339`(统一为 UTC)、`epoch_ms`(平台的毫秒时间戳,0 读 null)、
+  `web_repo`、`names`(对象数组取其 `name`,字符串数组原样:标签)、`result_word`(同时是阶段和结果的状态词,不论大小写
+  → `success | failure | cancelled | skipped | timed_out`)。平台没有的字段输出 `null`,不省略。执行的 `status` 由
+  `Post::run_state` 折成 `queued | running | done`,不论平台词的大小写;`conclusion` 是行读出的(GitHub 在 status 旁
+  另有 `conclusion`;GitLab、GitCode 用 `result_word` 从同一个词读)。
 - 2026-12-03 实测四个平台的 issue / PR 记录(GitHub 与 GitCode 带凭据,Gitee 与 GitLab 匿名读公开仓库):
   标签在 GitHub、GitCode、Gitee 是带 `name` 的对象数组(GitCode 的 PR 标签另带 `title`),在 GitLab 是字符串
   数组;正文是 `body`(GitLab 是 `description`);PR 的头提交是 `head.sha`(GitLab 是 `sha`)。记录因此多三个
@@ -257,6 +272,10 @@ alias 只展开为 gitany 的参数,不经过 shell。补全由命令树生成�
 | 未声明 | 既无行也无声明 | 拒绝,remedy 指向 `gitany platforms show <id>`;内置平台视为缺陷,单测断言 | 2 |
 
 拒绝发生在任何请求发出之前,`--dry-run` 也一样;消息说"是谁、为什么、下一步"。支持从不静默地落到另一个平台。
+- 选项的取值同样是数据(`ValuesDecl`):`pr merge --method` 的词是 gitany 的词表;一个平台只服务其中几个时,在分区里
+  声明它服务的词与理由,其余的词在发请求之前被拒,消息与"没有这个字段"同一种写法
+  (`carries no --method for pr.merge with 'rebase'`)。GitLab 没有 rebase 合并,Gitee、GitCode 的合并行只写一种方式
+  (未实测:合并是终态),都这样声明;没声明的平台服务选项词表里的每一个词。
 
 ### 4.4 多步动词
 
@@ -267,6 +286,7 @@ alias 只展开为 gitany 的参数,不经过 shell。补全由命令树生成�
 - 四个内置平台的资产上传都是 `steps`:GitHub 取 `upload_url` 后向 `uploads.github.com` 带凭据 PUT;GitLab 以
   multipart 上传到 `uploads` 后建 asset link;Gitee 是 `attach_files` 的 multipart;GitCode 取预签名的 URL 后不带凭据 PUT。
 - `delete` 一律先取后删,不存在的对象被报告。`tag` 与 `branch` 的 `create` 先把 `--ref` 解析成 commit id。
+- `pr merge --expect-head <sha>` 先读后写:头提交不是给定的那个就以 8 退出,只留下一次读,什么都不合并。
 - `asset verify` 是 core 的逻辑:计算摘要、比对;平台只声明是否报远端的哈希与哈希的位置。
 
 ### 4.5 平台文件
@@ -310,7 +330,8 @@ alias 只展开为 gitany 的参数,不经过 shell。补全由命令树生成�
 
 ### 5.2 错误与退出码
 
-`error = {kind, exit, http, message, remedy, platform, uncertain, retry_after}`;退出码 0 成功、1 internal、2 usage 与
+`error = {kind, exit, http, message, remedy, platform, uncertain, retry_after}`,平台说了令牌缺什么时另有 `permissions`
+(注册表的 `permissions_header`:GitHub 的 `X-Accepted-GitHub-Permissions`;remedy 随之写"缺 Issues (write)"而不只是"被拒",2026-12-03 实测);退出码 0 成功、1 internal、2 usage 与
 config 与 unsupported、3 auth、4 rate_limit、5 remote、6 verify、7 not_found、8 conflict,细则见
 [docs/contract.md](../../docs/contract.md)。`net::classify` 是 HTTP 状态变成退出码的唯一一处。批量命令的退出码取
 失败步骤里最重的一个,次序 `6 > 3 > 4 > 2 > 5 > 7 > 8`。非幂等请求在发送后传输失败:`uncertain = true`,remedy 是
@@ -395,11 +416,13 @@ schema 表,`[output]`、`[defaults]`、`[http]`、`[history]`、`[host.<host>]`�
 ### 6.5 auth 的生命周期
 
 `auth add` 写账号(来源三选一:`--token-stdin`、`--token-env`、`--token-file`),`auth list`、`auth test`、`auth use`
-(设为其作用域的默认)、`auth remove`、`auth rename`、`auth rotate`、`auth migrate`、`auth token`(给凭据的助手;
-stdout 是 TTY 时必须 `--show-token`)。
+(设为其作用域的默认)、`auth remove`、`auth rename`、`auth rotate`、`auth migrate`、`auth token [<name> | --account NAME]`
+(给凭据的助手;stdout 是 TTY 时必须 `--show-token`)。
 
 - 终端的提示:stdin 是终端且没写来源时等价于 `--token-stdin`:提示走 stderr,按键不回显,Enter 结束,Ctrl-C 退出码 2。
-  非终端不写来源则报错。回显的控制走 `mcpplibs.os.terminal`。
+  非终端不写来源则报错。回显的控制走 `mcpplibs.os.terminal`。提示语的下一行是令牌的影子:从第一个字符起 `***`,满 12 位起
+  `***末四位`(与 `auth list` 同一条规则),回车加空格重画——粘贴之后人知道粘没粘上;滚动缓冲留下的是末四位,不是令牌
+  (e2e:`tests/e2e/data/pty_run.py` 用 pty 驱动真实终端)。
 - 末四位的提示 `token-hint`:token 至少 12 位才写,存 `config.toml`,只进人类的输出(`ga1 ***7KxQ`);`--json` 里只有
   存储的形态。
 - `auth add` 与 `auth test` 显式打印 token 去往的 host 与 header。
@@ -465,7 +488,10 @@ POST、PUT、DELETE 发出后连接断开时,远端可能已经做了:不盲重�
 
 结构性的规则;削弱其中之一需要新的设计与经过评审的迁移。
 
-1. token 只在 header 里传输;查询参数的降级必须显式启用(`--allow-query-auth`),大声报告,CI 中拒绝。
+1. token 只在 header 里传输;查询参数的降级必须显式启用(`--allow-query-auth`),大声报告,CI 中拒绝。四个内置平台的
+   header 形式都已实测(2026-12-03):GitHub、GitCode `Authorization: Bearer`,GitLab `PRIVATE-TOKEN`,Gitee
+   `Authorization: token`(`GET /api/v5/user` 答 200,Bearer 同样被接受,匿名答 401);`--allow-query-auth` 只对声明
+   `header_auth = false` 的平台文件才有意义。
 2. 用户可见的每个字节都经 `gitany.sanitize`,fail-closed。
 3. token 不上 argv。
 4. 平台的错误体是敌意的输入:只取状态码与净化后的 `message`;打印的 URL 在 `?` 处截断。
@@ -532,6 +558,8 @@ POST、PUT、DELETE 发出后连接断开时,远端可能已经做了:不盲重�
 `docs/agent-skills/<name>/SKILL.md`,`name` 是 `gitany-<command>`,根是 `gitany`;frontmatter 是 `name`、
 `description`、`license`;每份不超过 100 行,英文。正文五段:Start here、Heuristics、Scenarios、Reference、
 See also。根 skill 是地图,末尾是由二进制生成的索引。仓库的 `.agents/skills/` 放面向任务的 SOP,不编入。
+兄弟 skill 之间只以命令相指(`gitany <command> --agent-skill-doc`,离线可用、与二进制同版本):相对路径只在仓库里
+成立,只有二进制的 agent 打不开;指向仓库独有文档的链接(`contract.md`、`platforms.md`、`AGENTS.md`)保留。
 
 ### 10.2 输出与嵌入
 
@@ -546,7 +574,7 @@ See also。根 skill 是地图,末尾是由二进制生成的索引。仓库的 
 |---|---|---|
 | 格式 | unit | `name` 与目录一致;`description` 存在且无管道符;不超过 100 行;无 CR;无禁用的词;索引覆盖每个 skill |
 | 覆盖 | unit · e2e | 命令树第一级的每个命令有 skill,根也有一份 |
-| 链接 | unit | 每份 skill 里相对链接的目标存在 |
+| 链接 | unit · e2e | 相对链接(仓库独有的文档)的目标存在;兄弟 skill 只以命令相指,被指的命令有 sheet、以 0 退出 |
 | 示例可执行 | e2e | console 块的命令行以 `--dry-run` 实跑;含 `<占位符>` 的行是模板 |
 
 ## 11. 构建、测试与发布

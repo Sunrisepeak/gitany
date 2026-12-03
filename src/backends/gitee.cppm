@@ -36,7 +36,8 @@ constexpr BodyField repo_update_fields[]{{"name", "name", "string"}, {"descripti
 constexpr BodyField repo_create_fields[]{{"name", "name", "string", "", true}, {"description", "description", "string"},
                                          {"private", "visibility", "bool", "private"}};
 constexpr BodyField release_create_fields[]{{"tag_name", "tag", "", "", true}, {"name", "title"}, {"body", "body"},
-                                            {"prerelease", "prerelease", "bool", "true"}};
+                                            {"prerelease", "prerelease", "bool", "true"}, {"target_commitish", "target", "string"}};
+constexpr std::string_view merge_methods[]{"merge"};   // the v5 merge endpoint states one way
 constexpr BodyField release_edit_fields[]{{"tag_name", "tag", "", "", true}, {"name", "title"}, {"body", "body"},
                                           {"prerelease", "prerelease", "bool", "true"}};
 // An edit carries what was given and nothing else: a --body alone must not blank the title;
@@ -175,6 +176,7 @@ public:
     // (gitany resolves a branch name first) — never guessed here.
     std::span<const OpSpec> ops() const override { return rows_; }
     std::span<const backend::SupportDecl> support() const override { return unsupported_; }
+    std::span<const backend::ValuesDecl>  option_values() const override { return option_values_; }
 
 private:
     static std::string repo_path(const Vars& v) {
@@ -333,6 +335,10 @@ private:
             // with a JSON array of names, which a template of string values cannot state.
 {.op = Op::pr_labels, .method = "PUT", .path = "repos/{owner}/{repo}/pulls/{number}/labels",
                          .fields = rows::discussion_fields, .headers = rows::accept_json, .body_arrays = rows::labels_array},
+            // 添加 Issue 标签: POST /v5/repos/{owner}/{repo}/issues/{number}/labels, the
+            // bare array of names, as a pull request's labels are.
+            {.op = Op::issue_labels, .method = "POST", .path = "repos/{owner}/{repo}/issues/{number}/labels",
+             .headers = rows::accept_json, .body_arrays = rows::labels_array},
             // 更新 Issue: PATCH /v5/repos/{owner}/issues/{number} with the `repo` in the
             // body and the fields being changed; `state` open is its "reopen".
             {.op = Op::issue_edit, .method = "PATCH", .path = "repos/{owner}/issues/{number}",
@@ -392,17 +398,30 @@ private:
         // no pull-request or code search is published.
         {backend::Op::search_prs, backend::Support::unsupported, "gitee publishes no pull-request search endpoint (the v5 search serves repositories and issues)"},
         {backend::Op::search_code, backend::Support::unsupported, "gitee publishes no code search endpoint"},
-        // probes (design §3.1): an /actions/runs-shaped route exists and
-        // answers 40001 (login required) to an anonymous probe — the shape is
-        // unverified. No /actions/workflows route answered.
-        {backend::Op::run_list, backend::Support::planned, "the actions route answers 40001 to an anonymous probe; the run shape is unverified until probed with a credential"},
-        {backend::Op::run_get, backend::Support::planned, "the actions route answers 40001 to an anonymous probe; the run shape is unverified until probed with a credential"},
-        {backend::Op::run_cancel, backend::Support::planned, "the actions route answers 40001 to an anonymous probe; the run shape is unverified until probed with a credential"},
-        {backend::Op::run_retry, backend::Support::planned, "the actions route answers 40001 to an anonymous probe; the run shape is unverified until probed with a credential"},
-        {backend::Op::run_logs, backend::Support::planned, "the actions route answers 40001 to an anonymous probe; the run shape is unverified until probed with a credential"},
-        {backend::Op::run_artifacts, backend::Support::planned, "the actions route answers 40001 to an anonymous probe; the run shape is unverified until probed with a credential"},
+        // probes (design §3.1), measured 2026-12-03 with a credential: an
+        // /actions/runs route exists and answers 405 to a GET, actions/runs/{id}
+        // and actions/jobs answer 404, and the account's repositories carry no
+        // .workflow — no pipeline was there to read a run or a job from.
+        {backend::Op::run_list, backend::Support::planned, "the actions/runs route answers 405 to a GET with a credential; no route that lists runs was found"},
+        {backend::Op::run_get, backend::Support::planned, "actions/runs/{id} answered 404 to a credentialed probe; the run shape is unverified until a repository with a pipeline is read"},
+        {backend::Op::run_cancel, backend::Support::planned, "no cancel route was found with a credential; the account's repositories run no pipeline"},
+        {backend::Op::run_retry, backend::Support::planned, "no rerun route was found with a credential; the account's repositories run no pipeline"},
+        {backend::Op::run_logs, backend::Support::planned, "no log route was found with a credential; the account's repositories run no pipeline"},
+        {backend::Op::run_artifacts, backend::Support::planned, "no artifacts route was found with a credential; the account's repositories run no pipeline"},
+        {backend::Op::run_jobs, backend::Support::planned, "actions/jobs answered 404 to a credentialed probe; the job shape is unverified until a repository with a pipeline is read"},
+        {backend::Op::job_retry, backend::Support::planned, "no single-job route was found with a credential; the account's repositories run no pipeline"},
         {backend::Op::workflow_list, backend::Support::unsupported, "the probe found no workflow route (gitee's pipelines live outside the v5 API)"},
         {backend::Op::workflow_start, backend::Support::unsupported, "the probe found no workflow route (gitee's pipelines live outside the v5 API)"},
+        // measured anonymously (2026-12-03) on public repositories: the
+        // check-runs route answers an empty list (its item shape is unverified),
+        // and the status routes answer 404 Commit not found.
+        {backend::Op::commit_checks, backend::Support::planned, "the check-runs route answered an empty list to anonymous probes of public repositories; the item shape is unverified"},
+        {backend::Op::commit_statuses, backend::Support::planned, "the commit status routes answer 404 Commit not found to an anonymous probe"},
+    };
+    // The words of --method this platform serves for a merge: the reference
+    // states one. Not measured — a merge is final, none was spent on it.
+    static constexpr backend::ValuesDecl option_values_[] = {
+        {backend::Op::pr_merge, "method", rows::merge_methods, "the v5 merge endpoint states one way to merge, and none other was measured"},
     };
 
     std::vector<OpSpec> rows_; // per instance: the plan closures build urls from base_

@@ -68,6 +68,35 @@ inline std::chrono::seconds retry_after(const std::string& value) {
     return {};
 }
 
+// "issues=write; pull_requests=read" -> "Issues (write), Pull Requests (read)": the
+// platform's words, said as a person reads them. A shape that is not
+// `resource=permission` is left as the platform spelled it.
+inline std::string spoken_permissions(const std::string& stated) {
+    std::string out;
+    for (const auto part : std::views::split(stated, ';')) {
+        std::string item(part.begin(), part.end());
+        const auto eq = item.find('=');
+        if (eq == std::string::npos) continue;
+        const auto first = item.find_first_not_of(' ');
+        std::string resource = item.substr(first == std::string::npos ? 0 : first, eq - (first == std::string::npos ? 0 : first));
+        bool upper = true;
+        for (auto& c : resource) {
+            if (c == '_') {
+                c = ' ';
+                upper = true;
+            } else {
+                c = upper ? static_cast<char>(std::toupper(static_cast<unsigned char>(c))) : static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+                upper = false;
+            }
+        }
+        if (resource.empty()) continue;
+        auto right = item.substr(eq + 1);
+        if (const auto comma = right.find(','); comma != std::string::npos) right = right.substr(0, comma);
+        out += (out.empty() ? "" : ", ") + resource + " (" + right + ")";
+    }
+    return out.empty() ? stated : out;
+}
+
 
 
 // The class of a non-2xx answer (design §5.2; the platform decides only
@@ -98,6 +127,15 @@ inline backend::Error classify(const backend::Request& r, const backend::HttpRes
         } else {
             e.code   = ErrCode::Remote;
             e.remedy = "the token lacks the permission for this; gitany auth test <account> shows what it has";
+            // The platform says which (github: "issues=write; pull_requests=write", measured
+            // 2026-12-03 on every refusal of a read-only token): the remedy names them.
+            if (!r.permissions_header.empty()) {
+                const auto stated = out.header(r.permissions_header);
+                if (!stated.empty()) {
+                    e.permissions = stated;
+                    e.remedy     = "the token lacks " + spoken_permissions(stated) + ": add them to the token, then `gitany auth test <account>`";
+                }
+            }
         }
         break;
     case 404:
@@ -339,6 +377,7 @@ backend::Result<backend::HttpResponseLike> send_authed(Transport& transport, con
     r.headers[token.header_name] = token.header_value;
     r.follow_redirects           = false; // the credential stays on the platform's host
     r.ca_file                    = token.ca_file; // the account's private CA, if it names one
+    r.permissions_header         = token.permissions_header; // what a refusal's permissions header is called
     const auto& policy = retry_policy();
     for (int attempt = 0;; ++attempt) {
         auto out = transport.send(r);

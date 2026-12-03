@@ -7,7 +7,7 @@ license: Apache-2.0
 # milestone — milestones
 
 A milestone groups issues and pull requests under a title and a due date. gitany reads them;
-creating or editing one is the platform's own endpoint through [api](../gitany-api/SKILL.md).
+creating or editing one is the platform's own endpoint through `gitany api --agent-skill-doc`.
 
 ## Start here
 
@@ -27,15 +27,15 @@ $ gitany milestone list -R github.com/acme/my-tool
 - A declared option either changes the request or is refused by name: when `--state` is
   refused, the remedy names the platform's own field, through `gitany api`.
 - A milestone's open and closed counts say whether a release is ready to ship
-  ([release](../gitany-release/SKILL.md)).
+  (`gitany release --agent-skill-doc`).
 - Not every platform serves it: `gitany platforms` says before a request is spent.
 
 ## Scenarios
 
 | To | In order | See |
 |---|---|---|
-| plan a release | `milestone list` → `issue list` (what is open) → `release create` | [issue](../gitany-issue/SKILL.md), [release](../gitany-release/SKILL.md) |
-| triage | `label list` → `milestone list` | [label](../gitany-label/SKILL.md) |
+| plan a release | `milestone list` → `issue list` (what is open) → `release create` | `gitany issue --agent-skill-doc`, `gitany release --agent-skill-doc` |
+| triage | `label list` → `milestone list` | `gitany label --agent-skill-doc` |
 
 ## Reference
 
@@ -45,5 +45,5 @@ $ gitany milestone list -R github.com/acme/my-tool
 
 ## See also
 
-[issue](../gitany-issue/SKILL.md), [pr](../gitany-pr/SKILL.md) — what a milestone groups;
-[api](../gitany-api/SKILL.md) — creating one.
+`gitany issue --agent-skill-doc`, `gitany pr --agent-skill-doc` — what a milestone groups;
+`gitany api --agent-skill-doc` — creating one.

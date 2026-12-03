@@ -30,11 +30,11 @@ $ gitany schema release.list
   tool commands (`auth`, `config`, `platforms`, `history`, `alias`, `version`) describe
   themselves with `--help`.
 - A verb a platform does not serve answers `platforms: []` there before a request is spent —
-  the same fact [platforms](../gitany-platforms/SKILL.md) states with the reason.
+  the same fact `gitany platforms --agent-skill-doc` states with the reason.
 - Shapes name the answer's class: `release[]` is a list, `release` one object, `action` a write's
   receipt, `raw` bytes outside the envelope, `none` nothing.
 - The tree is the catalog the completion script is generated from
-  ([completion](../gitany-completion/SKILL.md)); a flag a verb declares either changes the
+  (`gitany completion --agent-skill-doc`); a flag a verb declares either changes the
   request or is refused by name.
 
 ## Scenarios
@@ -42,7 +42,7 @@ $ gitany schema release.list
 | To | In order | See |
 |---|---|---|
 | parse an answer | `schema <noun.verb>` → the verb with `--json` → `--jq`/`--fields` as needed | [the contract](../../contract.md) |
-| know who serves a verb | `schema <noun.verb>` (`platforms`) → `platforms` (the reasons) | [platforms](../gitany-platforms/SKILL.md) |
+| know who serves a verb | `schema <noun.verb>` (`platforms`) → `platforms` (the reasons) | `gitany platforms --agent-skill-doc` |
 | add a verb to gitany | a catalog row, a row per platform, the command's skill | [contributing](../../../.agents/skills/gitany-contributing/SKILL.md) |
 
 ## Reference
@@ -53,5 +53,5 @@ $ gitany schema release.list
 
 ## See also
 
-[platforms](../gitany-platforms/SKILL.md) — why a verb is missing somewhere;
-[completion](../gitany-completion/SKILL.md) — the same tree as a script.
+`gitany platforms --agent-skill-doc` — why a verb is missing somewhere;
+`gitany completion --agent-skill-doc` — the same tree as a script.
