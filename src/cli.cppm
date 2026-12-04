@@ -824,7 +824,8 @@ void run_verb(Invocation& inv, Context& ctx, const schema::Noun& noun, const sch
                 }
             }
         }
-        out = core::run_op(ctx.transport, res.b(), res.token, verb.op, vars, page, dry_run);
+        out = verb.op == backend::Op::assets_list ? core::asset_list(ctx.transport, res.b(), res.token, vars, page, dry_run)
+                                                  : core::run_op(ctx.transport, res.b(), res.token, verb.op, vars, page, dry_run);
         break;
     }
     case schema::Flow::repo_create: {
@@ -1371,13 +1372,15 @@ struct EventTransport final : net::Transport {
     explicit EventTransport(net::Transport& i, Invocation& in) : inner(i), inv(in) {}
     bool streams_body_file() const override { return inner.streams_body_file(); }
     backend::Result<net::Downloaded> download(const backend::Request& r, const std::filesystem::path& to) override {
-        auto           out = inner.download(r, to);
+        // timed here, like send: a download that fails has spent its time too
+        const auto     began = std::chrono::steady_clock::now();
+        auto           out   = inner.download(r, to);
         nlohmann::json f;
         f["method"] = "GET";
         f["url"]    = sanitize::redact_url(r.url);
         f["status"] = out ? out->status : out.error().http;
-        f["ms"]     = out ? out->elapsed_ms : 0;
-        f["bytes"]  = out ? static_cast<long long>(out->bytes) : 0LL;
+        f["ms"]     = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - began).count();
+        if (out) f["bytes"] = static_cast<long long>(out->bytes);
         event(inv, "request", f);
         return out;
     }

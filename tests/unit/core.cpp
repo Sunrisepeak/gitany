@@ -663,6 +663,34 @@ UTest core_suite{"core", [] {
         expect(eq(degraded.degradations.empty(), false)) << "the fallback says why it did not run";
     };
 
+    "asset list reads a draft's assets by the release's id: the tag read is 404, the release list names the id (gitany#13)"_test = [] {
+        no_retries();
+        Fake t;
+        t.script = {fail(404, R"({"message":"Not Found"})"), fail(404, R"({"message":"Not Found"})"),
+                    ok(R"([{"id":77,"tag_name":"v2","draft":true,"name":"draft"}])"),
+                    ok(R"([{"id":9,"name":"a.tar.gz","size":4,"browser_download_url":"https://dl/a.tar.gz"}])")};
+        auto b = gitany::backend::make("github");
+        auto listed = gitany::core::asset_list(t, *b, tok(), repo({{"tag", "v2"}, {"limit", "30"}, {"page", "1"}}), gitany::core::Page{30, 1, 1});
+        expect(fatal(listed.has_value())) << why(listed);
+        expect(eq(listed->data.size(), std::size_t{1}));
+        expect(eq(listed->data[0]["name"], "a.tar.gz"));
+        expect(fatal(eq(t.sent.size(), std::size_t{4})));
+        expect(eq(t.sent[3].url.find("/releases/77/assets") != std::string::npos, true)) << t.sent[3].url;
+
+        Fake gone;
+        gone.script = {fail(404, "{}"), fail(404, "{}"), ok("[]")};
+        auto none = gitany::core::asset_list(gone, *b, tok(), repo({{"tag", "v404"}, {"limit", "30"}, {"page", "1"}}), gitany::core::Page{30, 1, 1});
+        expect(fatal(!none));
+        expect(eq(none.error().code, ErrCode::NotFound)) << "no release by that tag: the 404 stands";
+
+        Fake plain;
+        plain.script = {fail(404, "{}")};
+        auto gitcode = gitany::backend::make("gitcode");
+        auto direct = gitany::core::asset_list(plain, *gitcode, tok(), repo({{"tag", "v404"}, {"limit", "30"}, {"page", "1"}}), gitany::core::Page{30, 1, 1});
+        expect(fatal(!direct));
+        expect(eq(plain.sent.size(), std::size_t{1})) << "no by-id route: nothing more is read";
+    };
+
     "an upload is ensured: same digest unchanged, different digest conflict, --replace marked"_test = [] {
         no_retries();
         namespace fs = std::filesystem;

@@ -1167,6 +1167,27 @@ Result<nlohmann::json> assets_of_release(net::Transport& t, const backend::Backe
     return std::move(again->data);
 }
 
+// `asset list`: the list the user paged, with the draft fallback where the
+// platform lists a release's assets by its id. A draft is invisible by tag
+// (gitany#13, measured again 2026-12-04): `release get` and the upload found it
+// through the release list, the listing did not.
+Result<OpResult> asset_list(net::Transport& t, const backend::Backend& b, const auth::ResolvedToken& token, const Vars& vars, Page page,
+                            bool dry_run = false) {
+    auto out = run_op(t, b, token, backend::Op::assets_list, vars, page, dry_run);
+    if (dry_run || out || out.error().code != ErrCode::NotFound) return out;
+    Vars by_id = vars;
+    by_id["release_id"] = "?";
+    const auto* row = b.row(backend::Op::assets_list, by_id);
+    if (!row || !row_reads(*row, "release_id")) return out; // no by-id route: the 404 stands
+    OpResult                      resolved;
+    std::vector<backend::Request> requests;
+    auto release = resolve_release(t, b, token, vars, requests, false, resolved);
+    if (!release || !*release) return out;
+    by_id["release_id"] = backend::jstr(**release, "id");
+    if (by_id["release_id"].empty()) return out;
+    return run_op(t, b, token, backend::Op::assets_list, by_id, page, false);
+}
+
 // The asset a release lists by name, with its id and digest.
 Result<AssetRef> asset_ref(net::Transport& t, const backend::Backend& b, const auth::ResolvedToken& token, std::string_view org,
                            std::string_view repo, std::string_view tag, std::string_view file) {
