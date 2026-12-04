@@ -434,6 +434,70 @@ E2E replay{"replay", [] {
         expect(eq(row["error"]["http"], 404)) << show(r);
     };
 
+    "run download streams each artifact's archive from its signed hop, without the credential; an expired one is reported"_test = [&] {
+        if (platform.base.empty()) skip(platform.why_not());
+        const auto dir = platform.dir("run-download");
+        auto r = platform.github({"run", "download", "4242", "-R", "o/r", "-D", "arts", "--json"}, dir);
+        expect(fatal(e2e::succeeded(r))) << show(r);
+        const auto data = document(r)["data"];
+        expect(fatal(eq(data.size(), std::size_t{2}))) << show(r);
+        expect(eq(data[0]["name"], "dist"));
+        expect(eq(data[0]["bytes"], static_cast<long long>(payload.size())));
+        expect(eq(data[0]["sha256"], gitany::sha256::hash(payload).hex()));
+        expect(eq(data[1]["expired"], true));
+        expect(eq(data[1]["file"].is_null(), true));
+        std::ifstream in(dir / "arts" / "dist.zip", std::ios::binary);
+        const std::string got((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        expect(eq(got, payload));
+        const auto reqs = platform.requests();
+        expect(eq(std::ranges::all_of(reqs, [](const auto& q) {
+                      return !q["path"].template get<std::string>().starts_with("/cdn/") || q["authorization"].is_null();
+                  }),
+                  true)) << "the archive's bytes came without the credential";
+        auto missing = platform.github({"run", "download", "4242", "-R", "o/r", "-n", "nope", "--json"}, dir);
+        expect(fatal(e2e::exited(missing, 7))) << show(missing);
+        auto gitlab = platform.gitlab({"run", "download", "9", "-R", "o/r", "--json"}, dir);
+        expect(eq(document(gitlab)["error"]["kind"], "unsupported")) << show(gitlab);
+    };
+
+    "release get --latest reads the platform's latest; run list carries the trigger, the head's repository, the attempt and a duration; --event narrows"_test = [&] {
+        if (platform.base.empty()) skip(platform.why_not());
+        const auto dir = platform.dir("latest");
+        auto latest = platform.github({"release", "get", "--latest", "-R", "o/r", "--json"}, dir);
+        expect(fatal(e2e::succeeded(latest))) << show(latest);
+        expect(eq(document(latest)["data"]["tag"], "v1"));
+        expect(eq(went(platform.requests(), "/api/v3/repos/o/r/releases/latest"), true));
+        auto both = platform.github({"release", "get", "v1", "--latest", "-R", "o/r", "--json"}, dir);
+        expect(fatal(e2e::exited(both, 2))) << show(both);
+        auto runs = platform.github({"run", "list", "-R", "o/r", "--json"}, dir);
+        expect(fatal(e2e::succeeded(runs))) << show(runs);
+        const auto first = document(runs)["data"][0];
+        expect(eq(first["event"], "push"));
+        expect(eq(first["head_repo"], "o/r"));
+        expect(eq(first["workflow_path"], ".github/workflows/ci.yml"));
+        expect(eq(first["attempt"], 2));
+        expect(eq(first["duration_s"], 160)) << "from run_started_at to updated_at";
+        expect(eq(document(runs)["data"][1]["duration_s"].is_null(), true)) << "a run still going has none";
+        auto pushes = platform.github({"run", "list", "-R", "o/r", "--event", "pull_request", "--json"}, dir);
+        expect(fatal(e2e::succeeded(pushes))) << show(pushes);
+        expect(eq(document(pushes)["data"].size(), std::size_t{1}));
+        expect(eq(document(pushes)["data"][0]["head_repo"], "fork/r"));
+    };
+
+    "api follows a redirect to bytes only into --output-file, and without the credential"_test = [&] {
+        if (platform.base.empty()) skip(platform.why_not());
+        const auto dir = platform.dir("api-redirect");
+        auto to_stdout = platform.github({"api", "repos/o/r/actions/artifacts/7/zip", "--json"}, dir);
+        expect(fatal(e2e::exited(to_stdout, 5))) << show(to_stdout);
+        expect(mentions(to_stdout, "--output-file")) << show(to_stdout);
+        auto to_file = platform.github({"api", "repos/o/r/actions/artifacts/7/zip", "--output-file", "dist.zip", "--json"}, dir);
+        expect(fatal(e2e::succeeded(to_file))) << show(to_file);
+        std::ifstream in(dir / "dist.zip", std::ios::binary);
+        const std::string got((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        expect(eq(got, payload));
+        expect(eq(mentions(to_file, token), false));
+    };
+
     "verify downloads the asset through the CDN hop, with no credential on the download"_test = [&] {
         if (platform.base.empty()) skip(platform.why_not());
         const auto dir = platform.dir("verify");
@@ -1396,7 +1460,7 @@ fields = [{{ to = "id", from = "/id", conv = "id" }}, {{ to = "tag", from = "/ta
         expect(eq(lj["data"][0]["conclusion"], "success"));
         expect(eq(lj["data"][0]["branch"], "main"));
         expect(eq(lj["data"][0]["created_at"], "2026-02-03T04:05:06Z"));
-        expect(eq(lj["data"][0]["duration_s"].is_null(), true)) << "github states no duration";
+        expect(eq(lj["data"][0]["duration_s"], 160)) << "github states no duration: it is read from the start and the last update";
 
         auto view = platform.github({"run", "view", "4242", "-R", "o/r", "--json"}, dir);
         expect(fatal(e2e::succeeded(view))) << show(view);
@@ -1417,7 +1481,10 @@ fields = [{{ to = "id", from = "/id", conv = "id" }}, {{ to = "tag", from = "/ta
         auto artifacts = platform.github({"run", "artifacts", "4242", "-R", "o/r", "--json"}, dir);
         expect(fatal(e2e::succeeded(artifacts))) << show(artifacts);
         expect(eq(document(artifacts)["data"][0]["name"], "dist"));
-        expect(eq(document(artifacts)["data"][0]["size"], 12));
+        expect(eq(document(artifacts)["data"][0]["size"], static_cast<long long>(payload.size())));
+        expect(eq(document(artifacts)["data"][0]["id"], "7"));
+        expect(eq(document(artifacts)["data"][0]["digest"], gitany::sha256::hash(payload).hex())) << "sha256: stripped, lowercase";
+        expect(eq(document(artifacts)["data"][1]["expired"], true));
 
         auto cancel = platform.github({"run", "cancel", "4242", "-R", "o/r", "--yes", "--json"}, dir);
         expect(fatal(e2e::succeeded(cancel))) << show(cancel);

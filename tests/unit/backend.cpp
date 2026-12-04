@@ -126,7 +126,7 @@ UTest backend_suite{"platform", [] {
             // the workflow entity and check runs. (The assertion found gitcode's pr.reopen
             // undeclared: the code of the time refused it with no fact.)
             const std::size_t expected = std::string_view(r.id) == "github"   ? 2
-                                         : std::string_view(r.id) == "gitlab" ? 7
+                                         : std::string_view(r.id) == "gitlab" ? 8 // and an artifact's archive (2026.12.4.1)
                                          : std::string_view(r.id) == "gitee"  ? 7
                                                                               : 10; // gitcode
             expect(eq(unsupported, expected)) << std::string(r.id);
@@ -489,11 +489,11 @@ UTest backend_suite{"platform", [] {
     "verbs() is the union of the rows and the registry bits; rows of one verb differ in `when`, and a verb nobody states has no row"_test = [] {
         for (const auto& r : registry()) {
             auto               b   = make(r.id);
-            std::uint64_t      bits = r.caps.verbs;
+            OpSet              bits = r.caps.verbs;
             std::set<std::pair<Op, std::string>> seen; // (verb, when): several rows of one verb tell apart by `when` (design §4.2)
             std::map<Op, std::size_t>            per_op;
             for (const auto& row : b->ops()) {
-                bits |= static_cast<std::uint64_t>(row.op);
+                bits.set(static_cast<std::size_t>(row.op));
                 expect(seen.insert({row.op, std::string(row.when)}).second) << r.id << ' ' << to_string(row.op) << ' ' << row.when;
                 ++per_op[row.op];
             }
@@ -501,8 +501,8 @@ UTest backend_suite{"platform", [] {
                 if (n > 1)
                     for (const auto& row : b->ops())
                         if (row.op == op) expect(eq(row.when.empty(), false)) << r.id << ' ' << to_string(op) << " has several rows: each needs a `when`";
-            expect(eq(b->verbs(), bits)) << r.id;
-            expect(eq(r.caps.verbs, std::uint64_t{0})) << r.id << "no general verb is function-backed after the conversion";
+            expect(b->verbs() == bits) << r.id;
+            expect(r.caps.verbs.none()) << r.id << "no general verb is function-backed after the conversion";
             for (const auto& row : b->ops()) expect(has(b->verbs(), row.op)) << r.id;
         }
         expect(has(make("github")->verbs(), Op::tags_list | Op::repo_list | Op::repo_update | Op::pr_labels | Op::milestones_list));

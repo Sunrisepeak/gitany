@@ -223,6 +223,7 @@ constexpr FieldMap run_fields[] = {
     {"url", "/web_url", text},
     {"created_at", "/created_at", rfc3339},
     {"duration_s", "/duration", number},
+    {"event", "/source", text}, // push, web, schedule, merge_request_event, … (Pipelines › Get a single pipeline)
 };
 // A job of a pipeline (Pipelines › List pipeline jobs): the same word, the
 // two timestamps a job states, its page.
@@ -271,6 +272,11 @@ private:
         // its artifacts on its jobs, and gitlab names no workflow entity.
         {backend::Op::run_logs, backend::Support::unsupported, "a pipeline has no log of its own; a job's log does (gitany api projects/{owner}%2F{repo}/jobs/{id}/trace)"},
         {backend::Op::run_artifacts, backend::Support::unsupported, "a pipeline's artifacts hang off its jobs, not the pipeline (gitany api .../jobs lists them)"},
+        {backend::Op::artifact_download, backend::Support::unsupported, "a pipeline's artifacts hang off its jobs, not the pipeline (gitany api .../jobs/<id>/artifacts reads one)"},
+        {backend::Op::release_latest, backend::Support::planned, "GitLab names it releases/permalink/latest; not yet measured on an instance"},
+        // file get | put: the contents API, probed in the pull request that adds the rows
+        {backend::Op::file_get, backend::Support::planned, "the contents read is being measured on this platform"},
+        {backend::Op::file_put, backend::Support::planned, "the contents write is being measured on this platform"},
         {backend::Op::workflow_list, backend::Support::unsupported, "gitlab names no workflow entity: a pipeline is its ref's .gitlab-ci.yml"},
         {backend::Op::workflow_start, backend::Support::unsupported, "a pipeline is started by its ref (gitany api .../pipelines POST ref=…) — no workflow entity to dispatch"},
         // (design §3.1): a commit's results are commit statuses here, and no

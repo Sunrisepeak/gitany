@@ -57,6 +57,14 @@ int exit_code(const Error& e) {
 
 namespace detail {
 
+// A file of this process's own under the system's temporary directory, for a
+// download that is hashed and dropped. The name is unique per call.
+inline std::filesystem::path scratch_file(std::string_view what) {
+    static std::atomic<std::uint64_t> n{0};
+    const auto now = std::chrono::steady_clock::now().time_since_epoch().count();
+    return std::filesystem::temp_directory_path() / std::format("gitany-{}-{:x}-{}", what, static_cast<std::uint64_t>(now), n.fetch_add(1));
+}
+
 // A response whose body was cut short is never parsed: half a JSON document
 // reads as "no repo in response", which would blame the platform for our read.
 Result<backend::HttpResponseLike> checked(backend::Result<backend::HttpResponseLike> resp) {
@@ -1521,18 +1529,29 @@ Result<VerifyReport> asset_verify(net::Transport& t, const backend::Backend& b, 
         dl.method           = "GET";
         dl.url              = url;
         dl.follow_redirects = true;
-        auto file           = net::send_plain(t, token, dl);
-        if (!file || !file->body_complete) {
-            row.error = file ? Error{ErrCode::Remote, std::format("the download of '{}' ended before its last byte", entry.file), "retry", file->status}
-                             : file.error();
+        // Streamed to a scratch file and hashed from it: an asset of any size,
+        // never whole in memory (design §7.8). The xxh64 is the manifest's own
+        // currency and is computed only when the manifest states one.
+        const auto scratch = detail::scratch_file("verify");
+        auto       got     = net::download_plain(t, token, dl, scratch);
+        if (!got) {
+            row.error = got.error();
             report.rows.push_back(std::move(row));
+            std::error_code ec;
+            std::filesystem::remove(scratch, ec);
             continue;
         }
         // Each digest the manifest states is computed and compared; a manifest
         // that states none for a file verifies nothing, which is a mismatch.
-        if (!entry.expected_sha256.empty()) row.actual_sha256 = sha256::hash(file->body).hex();
-        if (!entry.expected_xxh64.empty())
-            row.actual_xxh64 = std::format("{:016x}", XXH3_64bits(file->body.data(), file->body.size()));
+        if (!entry.expected_sha256.empty())
+            if (auto d = sha256::hash_file(scratch)) row.actual_sha256 = d->hex();
+        if (!entry.expected_xxh64.empty()) {
+            std::ifstream     in(scratch, std::ios::binary);
+            const std::string bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+            row.actual_xxh64 = std::format("{:016x}", XXH3_64bits(bytes.data(), bytes.size()));
+        }
+        std::error_code ec;
+        std::filesystem::remove(scratch, ec);
         const bool sha_ok = entry.expected_sha256.empty() || row.actual_sha256 == entry.expected_sha256;
         const bool xxh_ok = entry.expected_xxh64.empty() || row.actual_xxh64 == entry.expected_xxh64;
         row.match = sha_ok && xxh_ok && (!entry.expected_sha256.empty() || !entry.expected_xxh64.empty());
@@ -1548,6 +1567,20 @@ Result<std::uint64_t> asset_download(net::Transport& t, const backend::Backend& 
                                      std::string_view name, const std::filesystem::path& out) {
     auto ref = asset_ref(t, b, token, org, repo, tag, name);
     if (!ref) return std::unexpected(ref.error());
+    std::error_code ec;
+    if (out.has_parent_path()) std::filesystem::create_directories(out.parent_path(), ec);
+    // The bytes stream to <out>.part and take the name only when complete: a
+    // cut download never stands where the file is expected (design §7.8).
+    const auto part = std::filesystem::path(out.string() + ".part");
+    const auto land = [&](Result<net::Downloaded> got) -> Result<std::uint64_t> {
+        if (!got) {
+            std::filesystem::remove(part, ec);
+            return std::unexpected(got.error());
+        }
+        std::filesystem::rename(part, out, ec);
+        if (ec) return std::unexpected(Error{ErrCode::Usage, std::format("cannot write {}: {}", out.string(), ec.message()), "pass a writable --out path"});
+        return got->bytes;
+    };
     std::string bytes;
     if (ref->draft && !ref->id.empty()) {
         // A draft asset: the credential goes to the API host, the 302's
@@ -1567,10 +1600,7 @@ Result<std::uint64_t> asset_download(net::Transport& t, const backend::Backend& 
             dl.method           = "GET";
             dl.url              = loc;
             dl.follow_redirects = true;
-            auto file           = net::send_plain(t, token, dl);
-            if (!file) return std::unexpected(file.error());
-            if (!file->body_complete) return std::unexpected(Error{ErrCode::Remote, "truncated download", "retry"});
-            bytes = std::move(file->body);
+            return land(net::download_plain(t, token, dl, part));
         } else {
             if (!first->body_complete) return std::unexpected(Error{ErrCode::Remote, "truncated download", "retry"});
             bytes = std::move(first->body);
@@ -1581,13 +1611,8 @@ Result<std::uint64_t> asset_download(net::Transport& t, const backend::Backend& 
         dl.method           = "GET";
         dl.url              = ref->url;
         dl.follow_redirects = true;
-        auto file           = net::send_plain(t, token, dl);
-        if (!file) return std::unexpected(file.error());
-        if (!file->body_complete) return std::unexpected(Error{ErrCode::Remote, "truncated download", "retry"});
-        bytes = std::move(file->body);
+        return land(net::download_plain(t, token, dl, part));
     }
-    std::error_code ec;
-    if (out.has_parent_path()) std::filesystem::create_directories(out.parent_path(), ec);
     std::ofstream o(out, std::ios::binary | std::ios::trunc);
     if (!o) return std::unexpected(Error{ErrCode::Usage, std::format("cannot write {}", out.string()), "pass a writable --out path"});
     o.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
@@ -1628,6 +1653,92 @@ Result<std::monostate> run_logs(net::Transport& t, const backend::Backend& b, co
     return std::unexpected(Error{ErrCode::Remote,
                                  std::format("the platform answered {} for the log", first->status),
                                  "read the log from the platform's web UI"});
+}
+
+// A run's artifacts, downloaded (gitany#21, V1): listed, then each archive read
+// by its id. The authed hop answers a 302 to a signed URL and the bytes come
+// from there without the credential (design §4.2), streamed to
+// `dir`/<name>.zip. `names` empty takes every artifact; a name that is not
+// among them is not_found, before anything is written. An expired artifact
+// has no archive left: it is reported, not fetched.
+Result<OpResult> run_download(net::Transport& t, const backend::Backend& b, const auth::ResolvedToken& token, Vars vars,
+                              std::span<const std::string> names, const std::filesystem::path& dir, bool dry_run = false) {
+    if (auto ok = need(b, backend::Op::artifact_download); !ok) return std::unexpected(ok.error());
+    OpResult out;
+    vars["limit"] = "100";
+    vars["page"]  = "1";
+    if (dry_run) {
+        auto list = plan(b, backend::Op::run_artifacts, vars);
+        if (!list) return std::unexpected(list.error());
+        out.requests.push_back(*list);
+        Vars one = vars;
+        one["artifact_id"] = "<each artifact's id>";
+        auto dl = plan(b, backend::Op::artifact_download, one);
+        if (!dl) return std::unexpected(dl.error());
+        dl->purpose = "the archive's signed URL (a 302), then its bytes without the credential";
+        out.requests.push_back(*dl);
+        return out;
+    }
+    auto listed = run_op(t, b, token, backend::Op::run_artifacts, vars, Page{.limit = 0});
+    if (!listed) return std::unexpected(listed.error());
+    out.requests = listed->requests;
+    out.http     = listed->http;
+    for (const auto& want : names)
+        if (std::ranges::none_of(listed->data, [&](const nlohmann::json& a) { return backend::jstr(a, "name") == want; }))
+            return std::unexpected(Error{ErrCode::NotFound, std::format("run {} has no artifact '{}'", backend::var(vars, "id"), want),
+                                         std::format("gitany run artifacts {} -R {}/{}", backend::var(vars, "id"), backend::var(vars, "owner"),
+                                                     backend::var(vars, "repo"))});
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    out.data = nlohmann::json::array();
+    for (const auto& a : listed->data) {
+        const auto name = backend::jstr(a, "name");
+        if (!names.empty() && std::ranges::find(names, name) == names.end()) continue;
+        nlohmann::json row{{"name", name}, {"id", backend::jstr(a, "id")}, {"file", nullptr}, {"bytes", 0}, {"sha256", nullptr},
+                           {"expired", a.value("expired", false)}};
+        if (row["expired"].get<bool>()) {
+            out.data.push_back(std::move(row));
+            continue;
+        }
+        Vars one = vars;
+        one["artifact_id"] = backend::jstr(a, "id");
+        auto req = plan(b, backend::Op::artifact_download, one);
+        if (!req) return std::unexpected(req.error());
+        req->expect_redirect = true;
+        out.requests.push_back(*req);
+        auto first = detail::checked(net::send_authed(t, token, *req));
+        if (!first) return std::unexpected(first.error());
+        const auto loc = first->header("Location");
+        if (first->status < 300 || first->status >= 400 || loc.empty())
+            return std::unexpected(Error{ErrCode::Remote, std::format("the archive of '{}' did not redirect to its bytes ({})", name, first->status),
+                                         "retry; or download it from the run's page"});
+        const auto       file = dir / (name + ".zip");
+        const auto       part = std::filesystem::path(file.string() + ".part");
+        backend::Request dl;
+        dl.method           = "GET";
+        dl.url              = loc;
+        dl.follow_redirects = true;
+        auto got = net::download_plain(t, token, dl, part);
+        if (!got) {
+            std::filesystem::remove(part, ec);
+            return std::unexpected(got.error());
+        }
+        std::filesystem::rename(part, file, ec);
+        if (ec) return std::unexpected(Error{ErrCode::Usage, std::format("cannot write {}: {}", file.string(), ec.message()), "pass a writable -D directory"});
+        row["file"]  = file.string();
+        row["bytes"] = static_cast<long long>(got->bytes);
+        if (auto d = sha256::hash_file(file)) row["sha256"] = d->hex();
+        out.data.push_back(std::move(row));
+    }
+    return out;
+}
+
+// The release the platform calls its latest (gitany#20, G3): not a draft, not a
+// prerelease, by the platform's own rule, read through its own route. A tag
+// named `latest` is another thing (`release get latest`).
+Result<OpResult> release_latest(net::Transport& t, const backend::Backend& b, const auth::ResolvedToken& token, Vars vars,
+                                bool dry_run = false) {
+    return run_op(t, b, token, backend::Op::release_latest, std::move(vars), {}, dry_run);
 }
 
 // --- refs: a name resolves to its commit before anything points at it ---------------------------

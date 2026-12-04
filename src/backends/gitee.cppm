@@ -410,6 +410,11 @@ private:
         {backend::Op::run_retry, backend::Support::planned, "no rerun route was found with a credential; the account's repositories run no pipeline"},
         {backend::Op::run_logs, backend::Support::planned, "no log route was found with a credential; the account's repositories run no pipeline"},
         {backend::Op::run_artifacts, backend::Support::planned, "no artifacts route was found with a credential; the account's repositories run no pipeline"},
+        {backend::Op::artifact_download, backend::Support::planned, "no artifacts route was found with a credential; the account's repositories run no pipeline"},
+        {backend::Op::release_latest, backend::Support::planned, "releases/latest answered 404 on the repositories probed (2026-12-04), none of which had a release; unmeasured on one that has"},
+        // file get | put: the contents API, probed in the pull request that adds the rows
+        {backend::Op::file_get, backend::Support::planned, "the contents read is being measured on this platform"},
+        {backend::Op::file_put, backend::Support::planned, "the contents write is being measured on this platform"},
         {backend::Op::run_jobs, backend::Support::planned, "actions/jobs answered 404 to a credentialed probe; the job shape is unverified until a repository with a pipeline is read"},
         {backend::Op::job_retry, backend::Support::planned, "no single-job route was found with a credential; the account's repositories run no pipeline"},
         {backend::Op::workflow_list, backend::Support::unsupported, "the probe found no workflow route (gitee's pipelines live outside the v5 API)"},

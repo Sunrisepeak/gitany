@@ -39,7 +39,7 @@ struct Opt {
 // upload's two hops).
 enum class Flow : std::uint8_t { op, repo_create, repo_get, repo_delete, repo_set_default, ref_create, asset_upload, asset_verify,
                                  asset_download, asset_delete, release_create, release_get, release_edit, release_delete,
-                                 run_view, run_retry, commit_checks };
+                                 run_view, run_retry, commit_checks, run_download };
 
 struct Verb {
     std::string_view name;
@@ -103,6 +103,11 @@ inline constexpr Opt sha_opt{"sha", '\0', "sha", "only the runs on this commit",
 inline constexpr Opt failed_flag{"failed", '\0', "", "only the jobs that did not pass", {}, false, true};
 inline constexpr Opt replace_flag{"replace", '\0', "", "replace an existing asset with the same name when its bytes differ (needs --yes off a terminal)", {}, false, true};
 inline constexpr Opt no_backup_flag{"no-backup", '\0', "", "with --replace: skip the backup of the old bytes (they become unrecoverable)", {}, false, true};
+inline constexpr Opt artifact_names_opt{"name", 'n', "a,b", "only these artifacts (default: every one)", {}};
+inline constexpr Opt dir_opt{"dir", 'D', "DIR", "where the archives land (default: the current directory)", {}};
+inline constexpr Opt latest_flag{"latest", '\0', "", "the release the platform calls latest (not a draft, not a prerelease), instead of <tag>", {}, false, true};
+inline constexpr Opt label_filter_opt{"label", '\0', "a,b", "only the issues with all these labels", {}};
+inline constexpr Opt event_opt{"event", '\0', "event", "only the runs a trigger of this kind started (github: push, pull_request, schedule, workflow_dispatch, …)", {}};
 inline constexpr Opt wait_mergeable_opt{"wait-mergeable", '\0', "SECONDS", "wait this long for the platform to compute mergeability (0: one read, no wait)", {}};
 
 // The options a verb cannot run without: refused before any request, named.
@@ -117,6 +122,7 @@ inline constexpr Opt manifest_req_opt{"manifest", 'm', "FILE", "the manifest: JS
 
 inline constexpr Arg name_arg{"name", "the name"};
 inline constexpr Arg tag_arg{"tag", "the tag"};
+inline constexpr Arg tag_or_latest_arg{"tag", "the tag (or --latest)", false};
 inline constexpr Arg number_arg{"number", "the pull request's or issue's number"};
 inline constexpr Arg sha_arg{"sha", "the commit id"};
 inline constexpr Arg file_arg{"file", "an asset's name"};
@@ -138,6 +144,9 @@ inline constexpr std::array repo_update_opts{description_opt, visibility_opt, na
 inline constexpr std::array ref_create_opts{ref_req_opt};
 inline constexpr std::array name_arg_only{name_arg};
 inline constexpr std::array tag_arg_only{tag_arg};
+inline constexpr std::array tag_or_latest_arg_only{tag_or_latest_arg};
+inline constexpr std::array release_get_opts{latest_flag};
+inline constexpr std::array issue_list_opts{state_opt, label_filter_opt, limit_opt, page_opt};
 inline constexpr std::array number_arg_only{number_arg};
 inline constexpr std::array sha_arg_only{sha_arg};
 inline constexpr std::array file_arg_only{file_arg};
@@ -157,7 +166,8 @@ inline constexpr std::array labels_opt_only{labels_opt};
 inline constexpr std::array pr_merge_opts{method_opt, expect_head_opt, subject_opt, body_opt, wait_mergeable_opt};
 inline constexpr std::array label_create_opts{color_opt, description_opt};
 inline constexpr std::array max_pages_opt_only{max_pages_opt};
-inline constexpr std::array run_list_opts{workflow_opt, branch_opt, sha_opt, limit_opt, page_opt};
+inline constexpr std::array run_list_opts{workflow_opt, branch_opt, sha_opt, event_opt, limit_opt, page_opt};
+inline constexpr std::array run_download_opts{artifact_names_opt, dir_opt};
 inline constexpr std::array run_retry_opts{failed_flag};
 
 inline constexpr std::array repo_verbs{
@@ -197,7 +207,7 @@ inline constexpr std::array release_verbs{
     Verb{"list", backend::Op::releases_list, "the releases, newest first", "release[]", Flow::op, false, false, true, none_arg, list_opts},
     Verb{"create", backend::Op::none, "create the release at <tag> (ensured: an existing one is reported, never modified)", "action", Flow::release_create,
          false, true, true, tag_arg_only, release_create_opts},
-    Verb{"get", backend::Op::none, "the release at <tag>", "release", Flow::release_get, false, false, true, tag_arg_only, none_opt},
+    Verb{"get", backend::Op::none, "the release at <tag>, or the platform's latest (--latest)", "release", Flow::release_get, false, false, true, tag_or_latest_arg_only, release_get_opts},
     Verb{"edit", backend::Op::release_edit, "change the release's name, notes, draft or prerelease flags", "action", Flow::release_edit, false, true, true,
          tag_arg_only, release_edit_opts},
     Verb{"delete", backend::Op::none, "delete the release (read first: a missing one is reported)", "action", Flow::release_delete, true, true, true,
@@ -230,7 +240,7 @@ inline constexpr std::array pr_verbs{
 };
 
 inline constexpr std::array issue_verbs{
-    Verb{"list", backend::Op::issue_list, "the issues", "issue[]", Flow::op, false, false, true, none_arg, state_list_opts},
+    Verb{"list", backend::Op::issue_list, "the issues (--label narrows them where the platform takes it)", "issue[]", Flow::op, false, false, true, none_arg, issue_list_opts},
     Verb{"get", backend::Op::issue_get, "the issue by its number", "issue", Flow::op, false, false, true, number_arg_only, none_opt},
     Verb{"create", backend::Op::issue_create, "open an issue", "action", Flow::op, false, true, true, none_arg, issue_create_opts},
     Verb{"edit", backend::Op::issue_edit, "change the title or the text", "action", Flow::op, false, true, true, number_arg_only, edit_opts},
@@ -282,6 +292,8 @@ inline constexpr std::array run_verbs{
          run_retry_opts},
     Verb{"logs", backend::Op::run_logs, "the run's log, raw bytes (no envelope)", "raw", Flow::op, false, false, true, id_arg_only, none_opt, true},
     Verb{"artifacts", backend::Op::run_artifacts, "the run's artifacts", "artifact[]", Flow::op, false, false, true, id_arg_only, none_opt},
+    Verb{"download", backend::Op::none, "download the run's artifacts, each as <name>.zip under -D (no credential on the bytes)", "download", Flow::run_download, false, false, true,
+         id_arg_only, run_download_opts, true},
 };
 inline constexpr std::array workflow_verbs{
     Verb{"list", backend::Op::workflow_list, "the workflows", "workflow[]", Flow::op, false, false, true, none_arg, list_opts},
@@ -389,6 +401,7 @@ inline constexpr std::pair<backend::Op, std::string_view> flow_vars[] = {
     {backend::Op::commit_checks, "ref"},   {backend::Op::commit_statuses, "ref"}, // the sha argument, as the platform's path spells it
     {backend::Op::job_retry, "job"},                                            // the id of a job the flow read (run retry --failed)
     {backend::Op::run_retry, "failed_jobs"},                                    // the ids of the jobs that did not pass, a JSON array
+    {backend::Op::artifact_download, "artifact_id"},                            // each artifact's id, read from the run's list
 };
 
 // The verb that runs an op: the verb whose `op` it is, else the flow verb that
@@ -402,6 +415,7 @@ inline backend::Op op_of(Flow flow) {
     case Flow::repo_delete:    return backend::Op::repo_delete;
     case Flow::release_delete: return backend::Op::release_delete;
     case Flow::asset_upload:   return backend::Op::asset_upload;
+    case Flow::run_download:   return backend::Op::artifact_download;
     default:                   return backend::Op::none;
     }
 }
@@ -423,6 +437,8 @@ inline const Verb* verb_of(backend::Op op) {
     case backend::Op::repo_create:    flow = Flow::repo_create;    break;
     case backend::Op::repo_get:       flow = Flow::repo_get;       break;
     case backend::Op::repo_delete:    flow = Flow::repo_delete;    break;
+    case backend::Op::release_latest: flow = Flow::release_get;    break; // release get --latest
+    case backend::Op::artifact_download: flow = Flow::run_download; break;
     default: return nullptr;
     }
     for (const auto& n : catalog)

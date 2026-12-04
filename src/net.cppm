@@ -35,11 +35,31 @@ namespace tinyhttps = mcpplibs::tinyhttps;
 
 export namespace gitany::net {
 
+// What a streamed download left: the status, the bytes written, how long it took.
+struct Downloaded {
+    int           status     = 0;
+    std::uint64_t bytes      = 0;
+    long          elapsed_ms = 0;
+};
+
 // The seam tests fake. Real transport goes through mcpplibs.tinyhttps.
 class Transport {
 public:
     virtual ~Transport() = default;
     virtual backend::Result<backend::HttpResponseLike> send(const backend::Request& r) = 0;
+    // A credential-free GET streamed to `to` (design §7.8): the bytes never sit
+    // in memory whole, so an asset is bounded by the platform, not by gitany.
+    // This default reads through send() and writes what it got: the fakes'.
+    virtual backend::Result<Downloaded> download(const backend::Request& r, const std::filesystem::path& to) {
+        auto out = send(r);
+        if (!out) return std::unexpected(out.error());
+        if (!out->body_complete)
+            return std::unexpected(backend::Error{backend::ErrCode::Remote, "the download ended before its last byte", "retry", out->status});
+        std::ofstream f(to, std::ios::binary | std::ios::trunc);
+        f.write(out->body.data(), static_cast<std::streamsize>(out->body.size()));
+        if (!f) return std::unexpected(backend::Error{backend::ErrCode::Usage, std::format("cannot write {}", to.string()), "pass a writable path"});
+        return Downloaded{out->status, out->body.size(), out->elapsed_ms};
+    }
     // What a request WOULD be, for --dry-run: the transport's own header
     // names, the ones no plan carries (TinyTransport's is User-Agent).
     virtual std::vector<std::string> extra_header_names() const { return {}; }
@@ -297,7 +317,36 @@ public:
         return user_agent_.empty() ? std::vector<std::string>{} : std::vector<std::string>{"User-Agent"};
     }
 
+    backend::Result<Downloaded> download(const backend::Request& r, const std::filesystem::path& to) override {
+        std::string display;
+        auto        client = client_for(r, display);
+        if (!client) return std::unexpected(client.error());
+        if (deadline_passed()) return std::unexpected(deadline_error(std::format("GET {}", sanitize::redact_url(r.url))));
+        const auto began = std::chrono::steady_clock::now();
+        auto       res   = (*client)->download_to_file(r.url, to, nullptr, nullptr, command_stop());
+        const long ms    = static_cast<long>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - began).count());
+        if (res.cancelled) return std::unexpected(deadline_error(std::format("GET {}", sanitize::redact_url(r.url))));
+        if (res.writeFailed)
+            return std::unexpected(backend::Error{backend::ErrCode::Usage, std::format("cannot write {}: {}", to.string(), res.error),
+                                                  "pass a writable path with room for the file"});
+        if (res.statusCode < 200 || res.statusCode >= 300) {
+            backend::HttpResponseLike seen;
+            seen.status = res.statusCode;
+            auto e      = classify(r, seen);
+            if (res.statusCode == 0 && !res.error.empty()) e.message += ": " + res.error;
+            return std::unexpected(e);
+        }
+        if (!res.error.empty())
+            return std::unexpected(backend::Error{backend::ErrCode::Remote, std::format("GET {} — {}", sanitize::redact_url(r.url), res.error),
+                                                  "retry: the download ended before its last byte", res.statusCode});
+        return Downloaded{res.statusCode, static_cast<std::uint64_t>(res.bytesWritten), ms};
+    }
+
     backend::Result<backend::HttpResponseLike> send(const backend::Request& r) override {
+        std::string proxy_display;
+        auto        acquired = client_for(r, proxy_display);
+        if (!acquired) return std::unexpected(acquired.error());
+        auto& client = *acquired;
         tinyhttps::HttpRequest req;
         if (r.method == "GET") req.method = tinyhttps::Method::GET;
         else if (r.method == "POST") req.method = tinyhttps::Method::POST;
@@ -310,40 +359,6 @@ public:
         detail::add_user_agent(req.headers, user_agent_);
         req.body    = r.body;
 
-        // NO_PROXY is per target: a proxy that exempts this host is not used,
-        // and an unreadable proxy URL is refused before a byte is sent.
-        std::string proxy_url;
-        std::string proxy_display;
-        if (!proxy_.empty()) {
-            const auto chosen = proxy::for_url(r.url, proxy_, no_proxy_, proxy_source_);
-            if (!chosen)
-                return std::unexpected(backend::Error{backend::ErrCode::Usage, "proxy: " + chosen.error(),
-                                                      "fix [http] proxy / HTTPS_PROXY (http, https, socks5, socks5h), or add the host to NO_PROXY"});
-            if (*chosen) {
-                proxy_url     = (*chosen)->url;
-                proxy_display = (*chosen)->display;
-            }
-        }
-        tinyhttps::HttpClientConfig cfg;
-        cfg.maxRedirects         = r.follow_redirects ? 3 : 0;
-        cfg.maxResponseBodyBytes = max_body_bytes;
-        cfg.verifySsl            = verify_tls_;
-        cfg.extraCaFile          = r.ca_file; // trusted beside the system's roots (design §8.5)
-        if (!proxy_url.empty()) cfg.proxy = proxy_url; // CONNECT for https targets; SOCKS for socks5
-        if (timeout_ > std::chrono::seconds::zero()) {
-            const auto ms = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(timeout_).count());
-            cfg.readTimeoutMs    = ms;
-            cfg.connectTimeoutMs = std::min(ms, 10000);
-        }
-        // One client per thread, per redirect policy and per CA file: a client
-        // owns a connection pool and is not synchronized (tinyhttps), and its
-        // config is fixed at construction. Kept across requests, a keep-alive
-        // connection spares the next request its handshake.
-        const int slot = r.follow_redirects ? 1 : 0;
-        thread_local std::map<std::string, std::optional<tinyhttps::HttpClient>> clients[2];
-        const std::string client_key = r.ca_file + "\n" + proxy_url;
-        auto&      client = clients[slot][client_key];
-        if (!client) client.emplace(cfg);
         if (deadline_passed()) return std::unexpected(deadline_error(std::format("{} {}", r.method, sanitize::redact_url(r.url))));
         const auto began = std::chrono::steady_clock::now();
         auto       resp  = client->send(req, command_stop());
@@ -374,6 +389,45 @@ public:
             return std::unexpected(e);
         }
         return out;
+    }
+
+    // The client of this thread for a request's redirect policy, CA file and
+    // proxy; `proxy_display` names the proxy for a remedy. One client per
+    // thread, per redirect policy and per CA file: a client owns a connection
+    // pool and is not synchronized (tinyhttps), and its config is fixed at
+    // construction. Kept across requests, a keep-alive connection spares the
+    // next request its handshake.
+    backend::Result<tinyhttps::HttpClient*> client_for(const backend::Request& r, std::string& proxy_display) {
+        // NO_PROXY is per target: a proxy that exempts this host is not used,
+        // and an unreadable proxy URL is refused before a byte is sent.
+        std::string proxy_url;
+        if (!proxy_.empty()) {
+            const auto chosen = proxy::for_url(r.url, proxy_, no_proxy_, proxy_source_);
+            if (!chosen)
+                return std::unexpected(backend::Error{backend::ErrCode::Usage, "proxy: " + chosen.error(),
+                                                      "fix [http] proxy / HTTPS_PROXY (http, https, socks5, socks5h), or add the host to NO_PROXY"});
+            if (*chosen) {
+                proxy_url     = (*chosen)->url;
+                proxy_display = (*chosen)->display;
+            }
+        }
+        tinyhttps::HttpClientConfig cfg;
+        cfg.maxRedirects         = r.follow_redirects ? 3 : 0;
+        cfg.maxResponseBodyBytes = max_body_bytes;
+        cfg.verifySsl            = verify_tls_;
+        cfg.extraCaFile          = r.ca_file; // trusted beside the system's roots (design §8.5)
+        if (!proxy_url.empty()) cfg.proxy = proxy_url; // CONNECT for https targets; SOCKS for socks5
+        if (timeout_ > std::chrono::seconds::zero()) {
+            const auto ms = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(timeout_).count());
+            cfg.readTimeoutMs    = ms;
+            cfg.connectTimeoutMs = std::min(ms, 10000);
+        }
+        const int slot = r.follow_redirects ? 1 : 0;
+        thread_local std::map<std::string, std::optional<tinyhttps::HttpClient>> clients[2];
+        const std::string client_key = r.ca_file + "\n" + proxy_url;
+        auto&      client = clients[slot][client_key];
+        if (!client) client.emplace(cfg);
+        return &*client;
     }
 
 private:
@@ -514,7 +568,22 @@ backend::Result<backend::HttpResponseLike> send_authed(Transport& transport, con
 // credential is known to the caller, so it is named here: a plain hop that
 // carries it — as a credential header, in a header's value, in its URL — is
 // refused, wherever the hop's URL came from (an answer names it).
+backend::Result<std::monostate> guard_plain(const auth::ResolvedToken& token, const backend::Request& plan);
+
 backend::Result<backend::HttpResponseLike> send_plain(Transport& transport, const auth::ResolvedToken& token, const backend::Request& plan) {
+    if (auto g = guard_plain(token, plan); !g) return std::unexpected(g.error());
+    return transport.send(plan);
+}
+
+// The same hop, streamed to a file (design §7.8): the guards of send_plain, then
+// the bytes go to `to` as they arrive.
+backend::Result<Downloaded> download_plain(Transport& transport, const auth::ResolvedToken& token, const backend::Request& plan,
+                                           const std::filesystem::path& to) {
+    if (auto g = guard_plain(token, plan); !g) return std::unexpected(g.error());
+    return transport.download(plan, to);
+}
+
+backend::Result<std::monostate> guard_plain(const auth::ResolvedToken& token, const backend::Request& plan) {
     if (auto g = guard_url(plan); !g) return std::unexpected(g.error());
     if (auto g = guard_headers(plan); !g) return std::unexpected(g.error());
     static const std::set<std::string, std::less<>> credentials{"authorization", "proxy-authorization", "cookie", "private-token", "x-api-key"};
@@ -535,7 +604,7 @@ backend::Result<backend::HttpResponseLike> send_plain(Transport& transport, cons
                 return std::unexpected(backend::Error{backend::ErrCode::Usage, std::format("the '{}' header's value carries the token's value", sanitize::scrub(name)),
                                                      "an answer that names such a header is hostile; nothing is sent"});
     }
-    return transport.send(plan);
+    return std::monostate{};
 }
 
 // multipart/form-data with ONE file field, as gitee and gitlab accept it. The

@@ -492,6 +492,7 @@ backend::Vars vars_for(const schema::Noun& noun, const schema::Verb& verb, const
         put("head", p.value("head").value_or(""));
         put("base", p.value("base").value_or(""));
         put("labels", p.value("labels").value_or(""));
+        put("label", p.value("label").value_or("")); // issue list's filter, where the platform takes it
     } else if (n == "repo") {
         put("name", p.value("name").value_or(first)); // update's --name; create's positional
         // the rows read --org as `owner`: an organization's repositories, or the create in it;
@@ -509,6 +510,7 @@ backend::Vars vars_for(const schema::Noun& noun, const schema::Verb& verb, const
         put("workflow", p.value("workflow").value_or("")); // run list's filters, where the platform takes them
         put("branch", p.value("branch").value_or(""));
         put("sha", p.value("sha").value_or(""));
+        put("event", p.value("event").value_or(""));
         v["failed"] = p.is_flag_set("failed") ? "true" : ""; // run retry --failed: the jobs that did not pass
     }
     if (n != "commit") put("ref", p.value("ref").value_or(""));
@@ -928,7 +930,16 @@ void run_verb(Invocation& inv, Context& ctx, const schema::Noun& noun, const sch
         break;
     }
     case schema::Flow::release_get:
-        if (positionals.empty()) return report(inv, backend::Error{backend::ErrCode::Usage, "required argument 'tag' missing", "pass the release's tag"});
+        // --latest is the platform's own latest release; a tag named `latest` is
+        // `release get latest` (a repository can have both)
+        if (p.is_flag_set("latest")) {
+            if (!positionals.empty())
+                return report(inv, backend::Error{backend::ErrCode::Usage, "--latest names the release itself: drop the tag, or drop --latest",
+                                                  "gitany release get --latest, or gitany release get <tag>"});
+            out = core::release_latest(ctx.transport, res.b(), res.token, vars, dry_run);
+            break;
+        }
+        if (positionals.empty()) return report(inv, backend::Error{backend::ErrCode::Usage, "required argument 'tag' missing", "pass the release's tag, or --latest"});
         out = core::release_get(ctx.transport, res.b(), res.token, tgt.owner, tgt.repo, positionals[0], dry_run);
         break;
     case schema::Flow::release_edit: {
@@ -968,6 +979,13 @@ void run_verb(Invocation& inv, Context& ctx, const schema::Noun& noun, const sch
     case schema::Flow::commit_checks: {
         core::Page page{limit, p.value_as<long>("page").value_or(1), p.value_as<long>("max-pages").value_or(ctx.settings.max_pages)};
         out = core::commit_checks(ctx.transport, res.b(), res.token, vars, page, dry_run);
+        break;
+    }
+    case schema::Flow::run_download: {
+        std::vector<std::string> names;
+        for (const auto part : std::views::split(p.value("name").value_or(""), ','))
+            if (std::string one(part.begin(), part.end()); !one.empty()) names.push_back(std::move(one));
+        out = core::run_download(ctx.transport, res.b(), res.token, vars, names, std::filesystem::path(p.value("dir").value_or(".")), dry_run);
         break;
     }
     }
@@ -1137,6 +1155,14 @@ std::vector<std::string> human_lines(Invocation& inv) {
         }
         return out;
     }
+    if (shape == "download") {
+        for (const auto& d : inv.data) {
+            if (d.value("expired", false)) out.push_back(std::format("{}: expired, nothing to download", d["name"].get<std::string>()));
+            else out.push_back(std::format("downloaded {} ({} bytes) -> {}", d["name"].get<std::string>(), output::human_value(d["bytes"]),
+                                           d["file"].is_string() ? d["file"].get<std::string>() : std::string("-")));
+        }
+        return out;
+    }
     if (shape == "upload") {
         for (const auto& u : inv.data) {
             if (u.value("ok", true)) out.push_back(std::format("uploaded {} ({} bytes){}", u["file"].get<std::string>(), output::human_value(u["bytes"]),
@@ -1278,6 +1304,17 @@ struct EventTransport final : net::Transport {
     net::Transport& inner;
     Invocation&     inv;
     explicit EventTransport(net::Transport& i, Invocation& in) : inner(i), inv(in) {}
+    backend::Result<net::Downloaded> download(const backend::Request& r, const std::filesystem::path& to) override {
+        auto           out = inner.download(r, to);
+        nlohmann::json f;
+        f["method"] = "GET";
+        f["url"]    = sanitize::redact_url(r.url);
+        f["status"] = out ? out->status : out.error().http;
+        f["ms"]     = out ? out->elapsed_ms : 0;
+        f["bytes"]  = out ? static_cast<long long>(out->bytes) : 0LL;
+        event(inv, "request", f);
+        return out;
+    }
     backend::Result<backend::HttpResponseLike> send(const backend::Request& r) override {
         const auto began = std::chrono::steady_clock::now();
         auto       out   = inner.send(r);
@@ -2235,9 +2272,38 @@ void flow_api(Invocation& inv, Context& ctx, const cl::ParsedArgs& p) {
     nlohmann::json single;
     bool           array_answer = false;
     long           count = 0;
+    // A GET the platform answers with a redirect to its bytes (an artifact's
+    // archive, a release asset by id, a log) is followed without the
+    // credential (gitany#20, G2; design §4.2): the 3xx is the answer of the
+    // authed hop, and the bytes come from the Location to --output-file.
+    if (method == "GET") req.expect_redirect = true;
     for (long page = 0; ; ++page) {
         auto resp = net::send_authed(ctx.transport, res.token, req);
         if (!resp) return report(inv, resp.error());
+        if (resp->status >= 300 && resp->status < 400) {
+            const auto loc = resp->header("Location");
+            if (loc.empty() || out_file.empty()) {
+                // not followed with the credential; with --output-file the bytes are fetched without it
+                auto e = net::classify(req, *resp);
+                if (!loc.empty()) e.remedy = "a redirect is not followed with a credential: pass --output-file PATH to fetch what it names without it";
+                return report(inv, e);
+            }
+            backend::Request dl;
+            dl.method           = "GET";
+            dl.url              = loc;
+            dl.follow_redirects = true;
+            const auto part = std::filesystem::path(out_file + ".part");
+            auto       got  = net::download_plain(ctx.transport, res.token, dl, part);
+            std::error_code ec;
+            if (!got) {
+                std::filesystem::remove(part, ec);
+                return report(inv, got.error());
+            }
+            std::filesystem::rename(part, out_file, ec);
+            if (ec) return report(inv, backend::Error{backend::ErrCode::Usage, std::format("cannot write {}: {}", out_file, ec.message()), "pass a writable path"});
+            set_data(inv, "action", {{"action", "downloaded"}, {"file", out_file}, {"out", out_file}, {"bytes", static_cast<long long>(got->bytes)}, {"platform", res.b().id()}});
+            return;
+        }
         // --include: the status line and the headers as the platform sent
         // them, before the body — through the boundary like every other byte
         if (inv.include) {

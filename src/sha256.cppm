@@ -40,4 +40,25 @@ inline Digest hash(std::string_view data) {
     return d;
 }
 
+// The digest of a file, read 1 MiB at a time: an asset of any size is hashed
+// without holding it. Empty when the file cannot be read to its end.
+inline std::optional<Digest> hash_file(const std::filesystem::path& path) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) return std::nullopt;
+    ::mbedtls_sha256_context ctx;
+    ::mbedtls_sha256_init(&ctx);
+    Digest d{};
+    bool   ok = ::mbedtls_sha256_starts(&ctx, 0) == 0;
+    std::vector<char> slice(1 << 20);
+    while (ok && in) {
+        in.read(slice.data(), static_cast<std::streamsize>(slice.size()));
+        const auto got = in.gcount();
+        if (got > 0) ok = ::mbedtls_sha256_update(&ctx, reinterpret_cast<const unsigned char*>(slice.data()), static_cast<std::size_t>(got)) == 0;
+    }
+    ok = ok && in.eof() && ::mbedtls_sha256_finish(&ctx, d.bytes.data()) == 0;
+    ::mbedtls_sha256_free(&ctx);
+    if (!ok) return std::nullopt;
+    return d;
+}
+
 } // namespace gitany::sha256

@@ -34,6 +34,7 @@ Serves TLS with the self-signed certificate beside it (platform-cert.pem, CN and
 SAN 127.0.0.1, valid to 2036): the HTTP client gitany uses speaks HTTPS only.
 """
 import faulthandler
+import hashlib
 import json
 import os
 import re
@@ -519,13 +520,21 @@ class Handler(BaseHTTPRequestHandler):
             # (measured 2026-12-03) `branch` and `head_sha` narrow the list; the
             # workflow's own route lists its runs alone
             q = parse_qs(query)
+            # (measured 2026-12-04) a run states its trigger, its head's repository,
+            # its definition's path, its attempt, and when it started and last changed
             runs = [
                 {"id": 4242, "name": "CI", "status": "completed", "conclusion": "success", "head_branch": "main",
                  "head_sha": self.SHA_MAIN, "html_url": base + "/o/r/actions/runs/4242",
-                 "created_at": "2026-02-03T04:05:06Z"},
+                 "created_at": "2026-02-03T04:05:06Z", "event": "push", "head_repository": {"full_name": "o/r"},
+                 "path": ".github/workflows/ci.yml", "run_attempt": 2, "run_started_at": "2026-02-03T04:05:06Z",
+                 "updated_at": "2026-02-03T04:07:46Z"},
                 {"id": 4241, "name": "CI", "status": "in_progress", "conclusion": None, "head_branch": "dev",
                  "head_sha": self.SHA_DEV, "html_url": base + "/o/r/actions/runs/4241",
-                 "created_at": "2026-02-04T05:06:07Z"}]
+                 "created_at": "2026-02-04T05:06:07Z", "event": "pull_request", "head_repository": {"full_name": "fork/r"},
+                 "path": ".github/workflows/ci.yml", "run_attempt": 1, "run_started_at": "2026-02-04T05:06:07Z",
+                 "updated_at": "2026-02-04T05:06:30Z"}]
+            if q.get("event"):
+                runs = [r for r in runs if r["event"] == q["event"][0]]
             if q.get("branch"):
                 runs = [r for r in runs if r["head_branch"] == q["branch"][0]]
             if q.get("head_sha"):
@@ -553,8 +562,17 @@ class Handler(BaseHTTPRequestHandler):
         elif re.search(r"/actions/runs/4242/rerun$", path) and method == "POST":
             self.json_reply(201, {})
         elif re.search(r"/actions/runs/4242/artifacts", path) and method == "GET":
-            self.json_reply(200, {"total_count": 1, "artifacts": [
-                {"name": "dist", "size_in_bytes": 12, "archive_download_url": base + "/api/v3/repos/o/r/artifacts/7/zip"}]}, h)
+            self.json_reply(200, {"total_count": 2, "artifacts": [
+                {"id": 7, "name": "dist", "size_in_bytes": len(PAYLOAD), "expired": False,
+                 "digest": "sha256:" + hashlib.sha256(PAYLOAD).hexdigest(),
+                 "archive_download_url": base + "/api/v3/repos/o/r/actions/artifacts/7/zip"},
+                {"id": 6, "name": "old", "size_in_bytes": 3, "expired": True, "digest": None,
+                 "archive_download_url": base + "/api/v3/repos/o/r/actions/artifacts/6/zip"}]}, h)
+        elif re.search(r"/actions/artifacts/7/zip$", path) and method == "GET":
+            # Actions › Download an artifact: a 302 to a signed blob URL (measured 2026-12-04)
+            self.reply(302, b"", headers={"Location": base + "/cdn/dist.zip"})
+        elif api == "/repos/o/r/releases/latest" and method == "GET":
+            self.json_reply(200, release, h)
         elif re.search(r"/actions/workflows$", path) and method == "GET":
             self.json_reply(200, {"total_count": 1, "workflows": [
                 {"id": 3001, "name": "release", "path": ".github/workflows/release.yml", "state": "active",
