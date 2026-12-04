@@ -13,6 +13,87 @@ import gitany.schema;
 using namespace mcpplibs::mtest;
 namespace cl = mcpplibs::cmdline;
 
+
+// The gitany.v1 record (tests/unit/data/gitany.v1.txt): every name a scripted
+// caller may read, one line per part of the envelope, per shape, per command.
+// A key, then its words: a field (a nested one as `rows[].file`), or a value of
+// a closed set (`error.kind`, `action.action`).
+namespace record {
+
+using Lines = std::map<std::string, std::set<std::string>>;
+
+inline void walk(const nlohmann::json& schema, const std::string& path, const std::string& shape, Lines& out) {
+    if (!schema.is_object()) return;
+    if (schema.contains("enum"))
+        for (const auto& v : schema["enum"])
+            out[shape + (path.empty() ? "" : "." + path)].insert(v.is_string() ? v.get<std::string>() : v.dump());
+    if (schema.contains("properties"))
+        for (auto it = schema["properties"].begin(); it != schema["properties"].end(); ++it) {
+            const auto field = path.empty() ? it.key() : path + "." + it.key();
+            out[shape].insert(field);
+            walk(it.value(), field, shape, out);
+        }
+    if (schema.contains("items")) walk(schema["items"], path.empty() ? path : path + "[]", shape, out);
+}
+
+// What the program states now.
+inline Lines current() {
+    Lines out;
+    auto envelope = gitany::output::envelope_schema("none");
+    for (const std::string part : {"error", "meta"}) {
+        walk(envelope["properties"][part], "", part, out);
+        out["envelope"].insert(part);
+    }
+    for (const std::string key : {"schema", "run", "ok", "data"}) out["envelope"].insert(key);
+    // the shapes of the tool commands outside the catalog: a --dry-run's plan, mirror's steps
+    for (const std::string shape : {"requests", "steps"}) walk(gitany::output::data_schema(shape), "", "shape " + shape, out);
+    for (const auto& n : gitany::schema::catalog)
+        for (const auto& v : n.verbs) {
+            const auto shape = std::string(v.shape.ends_with("[]") ? v.shape.substr(0, v.shape.size() - 2) : v.shape);
+            out["command " + gitany::schema::command_name(n.name, v.name)].insert(std::string(v.shape));
+            if (!out.contains("shape " + shape)) walk(gitany::output::data_schema(shape), "", "shape " + shape, out);
+            out["shape " + shape]; // a shape with no field (none, raw) is still a line
+        }
+    return out;
+}
+
+inline std::string text(const Lines& lines) {
+    std::string out = "# gitany.v1: the names a scripted caller may read. A word leaves only with a new schema version;\n"
+                      "# a new word is added here in the change that adds it (tests/unit/schema.cpp).\n";
+    for (const auto& [key, words] : lines) {
+        out += key;
+        for (const auto& w : words) out += " " + w;
+        out += "\n";
+    }
+    return out;
+}
+
+inline Lines parse(std::istream& in) {
+    Lines       out;
+    std::string line;
+    while (std::getline(in, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.empty() || line.starts_with("#")) continue;
+        // the key is one word, or two when it is "command x.y" or "shape x"
+        std::istringstream words(line);
+        std::string        key, word;
+        words >> key;
+        if (key == "command" || key == "shape") {
+            words >> word;
+            key += " " + word;
+        }
+        auto& set = out[key];
+        while (words >> word) set.insert(word);
+    }
+    return out;
+}
+
+inline std::filesystem::path file() {
+    return std::filesystem::absolute(std::filesystem::path(__FILE__)).parent_path() / "data" / "gitany.v1.txt";
+}
+
+} // namespace record
+
 UTest schema_suite{"schema", [] {
     "every noun and verb is named and documented, and its shape is one the envelope knows"_test = [] {
         expect(eq(std::size(gitany::schema::catalog) > 0, true));
@@ -192,6 +273,35 @@ UTest schema_suite{"schema", [] {
                     in_tree = in_tree || (s["name"].get<std::string>() == v.name && s["args"].size() == v.args.size());
                 expect(eq(in_tree, true)) << command << " is not in the tree with its args";
             }
+        }
+    };
+    "the gitany.v1 record holds: no field, shape, command or closed value disappears, and a new one is recorded"_test = [] {
+        std::ifstream in(record::file());
+        expect(fatal(in.good())) << record::file().string() << " is not readable";
+        const auto recorded = record::parse(in);
+        const auto now      = record::current();
+        std::vector<std::string> dropped, unrecorded;
+        for (const auto& [key, words] : recorded) {
+            const auto it = now.find(key);
+            if (it == now.end()) {
+                dropped.push_back(key);
+                continue;
+            }
+            for (const auto& w : words)
+                if (!it->second.contains(w)) dropped.push_back(key + " " + w);
+        }
+        for (const auto& [key, words] : now) {
+            const auto it = recorded.find(key);
+            for (const auto& w : words)
+                if (it == recorded.end() || !it->second.contains(w)) unrecorded.push_back(key + " " + w);
+            if (words.empty() && it == recorded.end()) unrecorded.push_back(key);
+        }
+        if (!dropped.empty() || !unrecorded.empty()) {
+            // the record the program states, to compare with (and, for a new word, to commit)
+            const auto at = std::filesystem::temp_directory_path() / "gitany.v1.txt";
+            std::ofstream(at, std::ios::binary) << record::text(now);
+            for (const auto& d : dropped) expect(false) << "gitany.v1 drops '" << d << "': a word leaves only with a new schema version";
+            for (const auto& u : unrecorded) expect(false) << "'" << u << "' is new: record it in tests/unit/data/gitany.v1.txt (the whole record is at " << at.string() << ")";
         }
     };
 }};

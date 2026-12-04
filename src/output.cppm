@@ -457,9 +457,13 @@ inline nlohmann::json data_schema(std::string_view shape) {
         nlohmann::json action;
         action["type"]  = "string";
         action["enum"]  = {"created", "found", "deleted", "updated", "merged", "closed", "reopened", "archived", "unarchived", "unchanged", "downloaded"};
+        // what a verb names besides: a ref's or a file's sha, the commit a file put made, a download's bytes and where they went
         return detail::obj_schema({{"action", action}, {"kind", detail::t("string")}, {"name", detail::t("string")},
                                    {"number", detail::t("string")}, {"tag", detail::t("string")}, {"file", detail::t("string")},
-                                   {"owner", detail::t("string")}, {"repo", detail::t("string")}, {"platform", detail::t("string")}},
+                                   {"owner", detail::t("string")}, {"repo", detail::t("string")}, {"platform", detail::t("string")},
+                                   {"path", detail::t("string")}, {"sha", detail::t("string")},
+                                   {"commit", detail::nullable(detail::t("string"))}, {"branch", detail::nullable(detail::t("string"))},
+                                   {"bytes", detail::t("integer")}, {"out", detail::t("string")}},
                                   {"action"});
     }
     if (shape == "requests") { // --dry-run: the plan, no credentials

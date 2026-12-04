@@ -252,6 +252,67 @@ void validates(const nlohmann::json& doc, const nlohmann::json& schema) {
     }
 }
 
+
+// The scripted profile (docs/profile.md): its scenario table, one row per
+// command a script runs — the exit code and the fields it reads.
+struct Scenario {
+    int                      exit = 0;
+    std::vector<std::string> args;
+    std::vector<std::string> fields;
+    bool operator==(const Scenario&) const = default;
+};
+
+std::vector<Scenario> scenarios(const fs::path& file) {
+    std::ifstream         in(file);
+    std::vector<Scenario> out;
+    std::string           line;
+    bool                  table = false;
+    // the words between backticks of a cell
+    const auto quoted = [](std::string_view cell) {
+        std::vector<std::string> words;
+        for (std::size_t at = cell.find('`'); at != std::string_view::npos; at = cell.find('`', at)) {
+            const auto end = cell.find('`', at + 1);
+            if (end == std::string_view::npos) break;
+            words.emplace_back(cell.substr(at + 1, end - at - 1));
+            at = end + 1;
+        }
+        return words;
+    };
+    while (std::getline(in, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.starts_with("## ")) table = line.find("scenarios") != std::string::npos || line.find("场景") != std::string::npos;
+        if (!table || !line.starts_with("| ") || line.size() < 3 || !std::isdigit(static_cast<unsigned char>(line[2]))) continue;
+        std::vector<std::string_view> cells;
+        for (auto part : std::views::split(std::string_view(line), '|')) cells.emplace_back(part.begin(), part.end());
+        if (cells.size() < 4) continue;
+        Scenario row;
+        row.exit = std::stoi(std::string(cells[1]));
+        const auto command = quoted(cells[2]);
+        if (command.size() != 1) continue;
+        for (auto word : std::views::split(std::string_view(command[0]), ' '))
+            if (!std::string_view(word.begin(), word.end()).empty()) row.args.emplace_back(word.begin(), word.end());
+        row.fields = quoted(cells[3]);
+        out.push_back(std::move(row));
+    }
+    return out;
+}
+
+// Whether the document carries the field: `data.tag`, `data[].name` (every
+// element, and at least one), `data.rows[].file`. A null value is present.
+bool carries(const nlohmann::json& j, std::string_view path) {
+    const auto dot  = path.find('.');
+    auto       head = path.substr(0, dot);
+    const auto rest = dot == std::string_view::npos ? std::string_view{} : path.substr(dot + 1);
+    const bool each = head.ends_with("[]");
+    if (each) head.remove_suffix(2);
+    if (!j.is_object() || !j.contains(head)) return false;
+    const auto& v = j[std::string(head)];
+    if (!each) return rest.empty() || carries(v, rest);
+    if (!v.is_array() || v.empty()) return false;
+    return std::ranges::all_of(v, [&](const auto& e) { return rest.empty() ? true : carries(e, rest); });
+}
+
+fs::path docs_dir() { return fs::absolute(fs::path(__FILE__)).parent_path().parent_path().parent_path() / "docs"; }
 } // namespace
 
 E2E replay{"replay", [] {
@@ -1897,5 +1958,29 @@ fields = [{{ to = "id", from = "/id", conv = "id" }}, {{ to = "tag", from = "/ta
         }
         expect(rehearsed.size() >= 40) << rehearsed.size() << " verb and platform pairs rehearsed";
         expect(checked.size() >= 40) << checked.size() << " options checked";
+    };
+    "the scripted profile holds: every scenario of docs/profile.md answers its exit code and carries the fields a script reads"_test = [&] {
+        if (platform.base.empty()) skip(platform.why_not());
+        const auto rows = scenarios(docs_dir() / "profile.md");
+        expect(fatal(rows.size() >= 20)) << rows.size() << " scenarios read from docs/profile.md";
+        expect(eq(scenarios(docs_dir() / "profile.zh-CN.md") == rows, true)) << "the two languages state one table";
+        const auto dir = platform.dir("profile");
+        const auto digest = gitany::sha256::hash(payload).hex();
+        write_text(dir / "a.tar.gz", payload);
+        write_text(dir / "b.tar.gz", "other bytes\n");
+        write_text(dir / "pointer.json", "{\"index\":\"v1\"}\n");
+        write_text(dir / "manifest.json", std::format(R"({{"file":"a.tar.gz","sha256":"{}"}})", digest));
+        write_text(dir / "plan.json", std::format(R"([{{"platform":"github","org":"o","repo":"r","tag":"v1","assets":[{{"file":"a.tar.gz","sha256":"{}"}}]}}])", digest));
+        for (const auto& row : rows) {
+            auto args = row.args;
+            args.push_back("--json");
+            auto r = platform.run(args, dir, {{"GITANY_HOST_GITHUB", platform.base}, {"GITANY_TOKEN_GITHUB", token}});
+            std::string line;
+            for (const auto& a : row.args) line += (line.empty() ? "" : " ") + a;
+            expect(e2e::exited(r, row.exit)) << line << " exits " << row.exit << "\n" << show(r);
+            const auto doc = document(r);
+            expect(fatal(is_envelope(doc))) << line << "\n" << show(r);
+            for (const auto& f : row.fields) expect(carries(doc, f)) << line << ": no " << f << " in " << doc.dump();
+        }
     };
 }};
