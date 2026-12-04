@@ -847,6 +847,9 @@ Result<OpResult> release_create(net::Transport& t, const backend::Backend& b, co
     // carried into the create's body (it was dropped on the way)
     Vars vars{{"owner", std::string(org)}, {"repo", std::string(repo)}, {"tag", std::string(tag)}};
     for (const auto& [k, v] : shape) vars[k] = v;
+    // a release without a title is named after its tag, from every caller: GitCode
+    // refuses a create with no name (400), which a mirror plan's release sent
+    if (backend::var(vars, "title").empty()) vars["title"] = std::string(tag);
     auto found = resolve_release(t, b, token, vars, out.requests, dry_run, out);
     if (!found) return std::unexpected(found.error());
     if (dry_run) {
@@ -1372,7 +1375,18 @@ Result<Upload> asset_upload(net::Transport& t, const backend::Backend& b, const 
         if (up) up->action = "uploaded";
         return up;
     }
-    if (!existing->digest.empty() && existing->digest == local_digest) {
+    // A platform that states no digest (GitCode) has its bytes read and hashed:
+    // an ensured upload of the same file is `unchanged` there too, so a rerun of
+    // a plan holds on every platform (it was a conflict, 8, measured 2026-12-04).
+    std::string remote = existing->digest;
+    if (remote.empty() && !dry_run) {
+        const auto scratch = detail::scratch_file("ensure");
+        if (auto got = detail::fetch_asset(t, b, token, org, repo, *existing, scratch); got)
+            remote = sha256::hash_file(scratch).transform([](const auto& d) { return d.hex(); }).value_or("");
+        std::error_code ec;
+        std::filesystem::remove(scratch, ec);
+    }
+    if (!remote.empty() && remote == local_digest) {
         Upload u;
         u.file    = file_name;
         u.bytes   = *length;
@@ -2137,8 +2151,13 @@ Result<std::vector<MirrorStep>> parse_plan(std::string_view text) {
                               !backend::jstr(item, "repo").empty() && !backend::jstr(item, "tag").empty();
         long        after   = -1;
         if (item.contains("after") && item["after"].is_number_integer()) after = item["after"].get<long>();
-        if (after >= 0 && static_cast<std::size_t>(after) == index)
-            return std::unexpected(Error{ErrCode::Usage, std::format("step {} follows itself: \"after\" names another step", index),
+        // `after` names a step, and an entry is one step or one per asset: it may
+        // not name one of its own (the check compared the entry's index, so a plan
+        // whose release entries precede their assets was refused)
+        const std::size_t first = steps.size();
+        const std::size_t span  = assets.empty() ? 1 : assets.size();
+        if (after >= 0 && static_cast<std::size_t>(after) >= first && static_cast<std::size_t>(after) < first + span)
+            return std::unexpected(Error{ErrCode::Usage, std::format("step {} follows itself: \"after\" names another step", after),
                                          "drop after, or name the step this one waits for"});
         if (assets.empty()) {
             if (!base_ok) return std::unexpected(Error{ErrCode::Usage, why, "each entry names platform, org, repo and tag"});
