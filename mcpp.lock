@@ -144,9 +144,9 @@ programs = ["build:mcpplibs.openkal-platform@0.32.1"]
 
 [package."tinyhttps"]
 namespace = "mcpplibs"
-version = "0.3.6"
-source  = "index+mcpplibs@0.3.6"
-hash    = "fnv1a:a8acde8936400c07"
+version = "0.3.7"
+source  = "index+mcpplibs@0.3.7"
+hash    = "fnv1a:a8acdd8936400a54"
 targets = ["aarch64-macos", "x86_64-linux-gnu", "x86_64-linux-musl", "x86_64-openkal", "x86_64-windows-msvc"]
 
 [package."mcpplibs.mwrap.mbedtls"]
