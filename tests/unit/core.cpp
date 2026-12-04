@@ -620,6 +620,18 @@ UTest core_suite{"core", [] {
         expect(!bad);
         auto missing = gitany::core::parse_plan(R"([{"platform":"gitcode","org":"o"}])");
         expect(!missing);
+        // `after` names a step: each release, then its assets waiting for it. Entry 3
+        // waits for step 3 (the second release); the check compared the entry's index.
+        auto ordered = gitany::core::parse_plan(
+            R"([{"platform":"github","org":"o","repo":"r","tag":"v1","assets":[]},)"
+            R"({"platform":"github","org":"o","repo":"r","tag":"v1","after":0,"assets":[{"file":"a","sha256":"x"},{"file":"b","sha256":"y"}]},)"
+            R"({"platform":"github","org":"o","repo":"r","tag":"latest","assets":[]},)"
+            R"({"platform":"github","org":"o","repo":"r","tag":"latest","after":3,"assets":[{"file":"a","sha256":"x"}]}])");
+        expect(fatal(static_cast<bool>(ordered))) << why(ordered);
+        expect(eq((*ordered)[4].after, 3L));
+        auto own = gitany::core::parse_plan(
+            R"([{"platform":"github","org":"o","repo":"r","tag":"v1","assets":[]},{"platform":"github","org":"o","repo":"r","tag":"v1","after":2,"assets":[{"file":"a","sha256":"x"},{"file":"b","sha256":"y"}]}])");
+        expect(fatal(!own)) << "step 2 is the entry's own second asset";
         auto itself = gitany::core::parse_plan(R"([{"platform":"gitcode","org":"o","repo":"r","tag":"v1","after":0}])");
         expect(fatal(!itself)) << "a step that waits for itself never starts";
         expect(eq(itself.error().code, ErrCode::Usage));

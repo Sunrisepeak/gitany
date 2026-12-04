@@ -627,7 +627,7 @@ E2E replay{"replay", [] {
         expect(eq(document(gitlab)["error"]["kind"], "unsupported")) << show(gitlab);
     };
 
-    "a gitcode release created without notes carries its tag as its notes: the platform refuses a bare create"_test = [&] {
+    "a gitcode release created without notes or a name carries its tag as both, from the CLI and from a plan: the platform refuses a bare create"_test = [&] {
         if (platform.base.empty()) skip(platform.why_not());
         const auto dir = platform.dir("bodyless");
         auto r = platform.gitcode({"release", "create", "v7", "-R", "o/r", "--json"}, dir);
@@ -638,6 +638,14 @@ E2E replay{"replay", [] {
         });
         expect(fatal(create != reqs.end()));
         expect(eq((*create)["json"]["body"], "v7")) << create->dump();
+        expect(eq((*create)["json"]["name"], "v7")) << create->dump();
+        // a mirror plan's release: named after its tag too, its assets after it
+        write_text(dir / "plan.json", R"([{"platform":"gitcode","org":"o","repo":"r","tag":"v8","assets":[]},)"
+                                      R"({"platform":"gitcode","org":"o","repo":"r","tag":"v8","after":0,"assets":[]}])");
+        auto ensured = platform.gitcode({"mirror", "--plan", "plan.json", "--json"}, dir);
+        expect(fatal(e2e::succeeded(ensured))) << show(ensured);
+        const auto steps = document(ensured)["data"]["steps"];
+        expect(eq(steps[0]["result"], "ensured")) << show(ensured);
     };
 
     "run watch answers the finished run with its jobs; --anonymous sends no credential and says so"_test = [&] {
@@ -658,6 +666,18 @@ E2E replay{"replay", [] {
         const auto reqs = platform.requests();
         expect(fatal(reqs.size() > before));
         for (std::size_t i = before; i < reqs.size(); ++i) expect(eq(reqs[i]["authorization"].is_null(), true)) << reqs[i].dump();
+    };
+
+    "on a platform that states no digest, an ensured upload of the same bytes is unchanged and other bytes are a conflict (gitcode shape)"_test = [&] {
+        if (platform.base.empty()) skip(platform.why_not());
+        const auto dir = platform.dir("ensure-no-digest");
+        write_text(dir / "a.tar.gz", payload);
+        auto same = platform.gitcode({"asset", "upload", "a.tar.gz", "-T", "v1", "-R", "o/r", "--json"}, dir);
+        expect(fatal(e2e::succeeded(same))) << show(same);
+        expect(eq(document(same)["data"][0]["action"], "unchanged")) << show(same);
+        write_text(dir / "a.tar.gz", "other bytes\n");
+        auto other = platform.gitcode({"asset", "upload", "a.tar.gz", "-T", "v1", "-R", "o/r", "--json"}, dir);
+        expect(fatal(e2e::exited(other, 8))) << show(other);
     };
 
     "an asset past the first 30 of a release is found: verify reads every asset the release lists"_test = [&] {
