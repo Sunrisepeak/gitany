@@ -545,6 +545,21 @@ E2E replay{"replay", [] {
         expect(eq(document(pushes)["data"][0]["head_repo"], "fork/r"));
     };
 
+    "api --input sends the file as the body: the plan counts its bytes, and the platform receives them"_test = [&] {
+        if (platform.base.empty()) skip(platform.why_not());
+        const auto dir = platform.dir("api-input");
+        const std::string content = "{\"message\":\"m\",\"content\":\"aGk=\"}";
+        write_text(dir / "body.json", content);
+        auto plan = platform.github({"api", "-X", "PUT", "repos/o/r/contents/api/input.txt", "--input", "body.json", "--dry-run", "--json"}, dir);
+        expect(fatal(e2e::succeeded(plan))) << show(plan);
+        expect(eq(document(plan)["data"][0]["body_bytes"], static_cast<long long>(content.size()))) << show(plan);
+        auto sent = platform.github({"api", "-X", "PUT", "repos/o/r/contents/api/input.txt", "--input", "body.json", "--json"}, dir);
+        expect(fatal(e2e::succeeded(sent))) << show(sent);
+        auto got = platform.github({"file", "get", "api/input.txt", "-R", "o/r", "--json"}, dir);
+        expect(fatal(e2e::succeeded(got))) << show(got);
+        expect(eq(document(got)["data"]["text"], "hi")) << show(got);
+    };
+
     "api follows a redirect to bytes only into --output-file, and without the credential"_test = [&] {
         if (platform.base.empty()) skip(platform.why_not());
         const auto dir = platform.dir("api-redirect");
