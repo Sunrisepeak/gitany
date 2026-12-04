@@ -498,6 +498,34 @@ E2E replay{"replay", [] {
         expect(eq(mentions(to_file, token), false));
     };
 
+    "mirror --verify only reads: the release must exist, each asset match; a listed asset that answers 404 is not_found, never a mismatch"_test = [&] {
+        if (platform.base.empty()) skip(platform.why_not());
+        const auto dir = platform.dir("mirror-verify");
+        {
+            std::ofstream plan(dir / "plan.json");
+            plan << std::format(R"([{{"platform":"gitcode","org":"o","repo":"r","tag":"v1","assets":[]}},)"
+                                R"({{"platform":"gitcode","org":"o","repo":"r","tag":"v1","assets":[{{"file":"a.tar.gz","sha256":"{0}","path":"a.tar.gz"}}]}},)"
+                                R"({{"platform":"gitcode","org":"o","repo":"r","tag":"v9","assets":[{{"file":"gone.tar.gz","sha256":"{0}"}}]}}])",
+                                gitany::sha256::hash(payload).hex());
+        }
+        const auto before = platform.requests().size();
+        auto r = platform.gitcode({"mirror", "--plan", "plan.json", "--verify", "--json"}, dir);
+        expect(fatal(e2e::exited(r, 7))) << show(r);
+        const auto steps = document(r)["data"]["steps"];
+        expect(fatal(eq(steps.size(), std::size_t{3}))) << show(r);
+        expect(eq(steps[0]["op"], "release.get"));
+        expect(eq(steps[0]["result"], "exists"));
+        expect(eq(steps[1]["op"], "asset.verify")) << "a path in the plan is not uploaded under --verify";
+        expect(eq(steps[1]["result"], "verified"));
+        expect(eq(steps[2]["result"], "failed"));
+        expect(eq(steps[2]["error"]["kind"], "not_found"));
+        const auto reqs = platform.requests();
+        for (std::size_t i = before; i < reqs.size(); ++i)
+            expect(eq(reqs[i]["method"], "GET")) << reqs[i].dump() << " — --verify wrote something";
+        auto both = platform.gitcode({"mirror", "--plan", "plan.json", "--verify", "--replace", "--json"}, dir);
+        expect(fatal(e2e::exited(both, 2))) << show(both);
+    };
+
     "verify downloads the asset through the CDN hop, with no credential on the download"_test = [&] {
         if (platform.base.empty()) skip(platform.why_not());
         const auto dir = platform.dir("verify");

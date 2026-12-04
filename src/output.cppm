@@ -486,8 +486,9 @@ inline nlohmann::json data_schema(std::string_view shape) {
         nlohmann::json step = detail::obj_schema(
             {{"index", detail::t("integer")}, {"op", detail::t("string")}, {"platform", detail::t("string")},
              {"account", detail::t("string")}, {"target", detail::t("object")}, {"file", detail::t("string")},
-             {"ok", detail::t("boolean")}, {"status", detail::t("string")}, {"detail", detail::t("string")}, {"error", error}},
-            {"index", "op", "platform", "ok", "status", "detail"}, true);
+             {"ok", detail::t("boolean")}, {"status", detail::t("string")}, {"detail", detail::t("string")}, {"error", error},
+             {"result", detail::t("string")}},
+            {"index", "op", "platform", "ok", "status", "detail", "result"}, true);
         return detail::obj_schema({{"steps", detail::array_of(std::move(step))}}, {"steps"}, true);
     }
     // the platform's own JSON (api), or an auth/config/history row

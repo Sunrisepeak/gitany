@@ -2384,7 +2384,8 @@ void flow_api(Invocation& inv, Context& ctx, const cl::ParsedArgs& p) {
 nlohmann::json step_json(const core::MirrorStep& step, std::size_t index) {
     nlohmann::json s;
     s["index"]   = static_cast<long>(index);
-    s["op"]      = step.file.empty() ? "release.create" : step.local_path.empty() ? "asset.verify" : "asset.upload";
+    s["op"]      = step.verify_only ? (step.file.empty() ? "release.get" : "asset.verify")
+                   : step.file.empty() ? "release.create" : step.local_path.empty() ? "asset.verify" : "asset.upload";
     s["platform"] = step.backend;
     s["target"]  = {{"owner", step.org}, {"repo", step.repo}, {"tag", step.tag}};
     if (!step.file.empty()) s["file"] = step.file;
@@ -2432,8 +2433,13 @@ void flow_mirror(Invocation& inv, Context& ctx, const cl::ParsedArgs& p) {
     auto steps = core::parse_plan(*text);
     if (!steps) return report(inv, steps.error());
     const bool replace_all = p.is_flag_set("replace");
-    for (auto& step : *steps)
+    const bool verify_only = p.is_flag_set("verify");
+    if (verify_only && replace_all)
+        return report(inv, backend::Error{backend::ErrCode::Usage, "--verify only reads: it replaces nothing", "drop --replace, or drop --verify"});
+    for (auto& step : *steps) {
         if (!step.replace_set) step.replace = replace_all;
+        step.verify_only = verify_only;
+    }
     const bool dry_run = p.is_flag_set("dry-run");
     inv.meta.dry_run   = dry_run;
     if (steps->empty()) return report(inv, backend::Error{backend::ErrCode::Usage, "the plan names no step", "a plan entry names platform, org, repo and tag"});
@@ -2494,10 +2500,11 @@ void flow_mirror(Invocation& inv, Context& ctx, const cl::ParsedArgs& p) {
             s["ok"]       = false;
             s["status"]   = "failed";
             s["detail"]   = *refused[i];
+            s["result"]   = "failed";
             s["account"]  = "";
             s["error"]    = {{"kind", "config"}, {"message", *refused[i]}};
         } else if (dry_run) {
-            s["ok"] = true; s["status"] = "ok"; s["detail"] = "planned";
+            s["ok"] = true; s["status"] = "ok"; s["detail"] = "planned"; s["result"] = "planned";
             s["account"] = eligible[i].empty() ? "" : eligible[i].front();
         } else {
             s["status"] = "pending";
@@ -2615,6 +2622,13 @@ void flow_mirror(Invocation& inv, Context& ctx, const cl::ParsedArgs& p) {
             out[i]["ok"]      = st.outcome.has_value();
             out[i]["status"]  = st.outcome ? "ok" : "failed";
             out[i]["detail"]  = st.outcome ? detail[i] : detail[i].empty() ? st.outcome.error().message : detail[i];
+            // what happened to the asset, one word (gitany#21): uploaded | unchanged | replaced |
+            // verified | ensured | exists on success; conflict | failed otherwise
+            out[i]["result"]  = !st.outcome                                     ? (st.outcome.error().code == backend::ErrCode::Conflict ? "conflict" : "failed")
+                                : detail[i].starts_with("verified")            ? "verified"
+                                : detail[i] == "release ensured"               ? "ensured"
+                                : detail[i] == "release exists"                ? "exists"
+                                                                               : detail[i];
             if (!st.outcome) {
                 out[i]["error"] = {{"kind", output::kind_name(st.outcome.error().code)}, {"message", st.outcome.error().message}, {"http", st.outcome.error().http}};
                 any_failed = true;
@@ -2627,6 +2641,7 @@ void flow_mirror(Invocation& inv, Context& ctx, const cl::ParsedArgs& p) {
     for (std::size_t i = 0; i < steps->size(); ++i) {
         if (out[i]["status"] == "pending") {
             out[i]["ok"] = false; out[i]["status"] = "skipped"; out[i]["detail"] = "not run: --fail-fast, or the step it follows failed"; out[i]["account"] = "";
+            out[i]["result"] = "skipped";
             continue;
         }
         if (out[i]["status"] == "failed") {
@@ -2974,6 +2989,7 @@ cl::App build_app(Invocation& inv, Context& ctx) {
     mirror_cmd.description("run a plan: ensure releases, upload and verify assets, across platforms and accounts")
         .option(takes("plan", "FILE", "the plan: a JSON array of entries"))
         .option(cl::Option("replace").help("replace a same-named asset with different bytes (a plan entry's \"replace\": false still wins)"))
+        .option(cl::Option("verify").help("only read: every release must exist and every asset match its digest (a stale CDN read is retried); nothing is written"))
         .action([&](const cl::ParsedArgs& p) {
                         if (!begin(inv, ctx, p, false, true)) return; // --dry-run plans the steps
             flow_mirror(inv, ctx, p);

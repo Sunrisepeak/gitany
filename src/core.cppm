@@ -1885,6 +1885,7 @@ struct MirrorStep {
     std::string pool;            // v1.1: the pool the step draws from ("" = the scope's default)
     std::string account;         // v1.1: a named account (wins over pool)
     long        after = -1;      // v1.1: the step index this one follows, -1 = none
+    bool        verify_only = false; // mirror --verify: read, never write (gitany#21)
     bool        replace = false; // this asset may overwrite a same-named one with different bytes
     bool        replace_set = false; // the plan stated it, so the top-level --replace does not override it
 };
@@ -1948,11 +1949,45 @@ Result<std::vector<MirrorStep>> parse_plan(std::string_view text) {
     return steps;
 }
 
+namespace detail {
+
+// One asset checked against the plan's digest, with the retry a CDN needs: a
+// platform can serve the object it held before a fresh upload for a while
+// (measured on GitHub by xim-pkgindex's publisher, 2026-12), so a mismatch of
+// bytes that were read is read again, five times at most, 5 s apart. A read
+// that failed is not a mismatch (N11) and is not retried here.
+inline Result<std::string> verify_with_retry(net::Transport& t, const backend::Backend& b, const auth::ResolvedToken& token,
+                                             const MirrorStep& step, std::string_view mismatch) {
+    const ManifestEntry e{step.file, step.expected_sha256, step.expected_xxh64};
+    for (int attempt = 0;; ++attempt) {
+        auto v = asset_verify(t, b, token, step.org, step.repo, step.tag, std::span(&e, 1));
+        if (!v) return std::unexpected(v.error());
+        if (!v->rows.empty() && v->rows.front().error) return std::unexpected(*v->rows.front().error);
+        if (v->all_match()) return std::string(attempt == 0 ? "verified" : "verified after a stale read");
+        if (attempt == 4) return std::unexpected(Error{ErrCode::Verify, std::string(mismatch), "check the published asset against the plan's digest"});
+        if (!net::pause(std::chrono::seconds{5})) return std::unexpected(net::deadline_error("verify " + step.file));
+    }
+}
+
+} // namespace detail
+
 // The work of one step on a given account's token: ensure the release, upload
 // (then verify), or verify. Used by the pool's jobs. The answer is what the
-// summary states; the error is the step's failure with its class.
+// summary states; the error is the step's failure with its class. A step of
+// `mirror --verify` only reads: the release must exist, the asset must match.
 Result<std::string> run_step(net::Transport& t, const backend::Backend& b, const auth::ResolvedToken& token,
                              const MirrorStep& step) {
+    if (step.verify_only) {
+        if (step.file.empty()) {
+            auto rel = release_get(t, b, token, step.org, step.repo, step.tag);
+            if (!rel) return std::unexpected(rel.error());
+            return std::string("release exists");
+        }
+        if (step.expected_sha256.empty() && step.expected_xxh64.empty())
+            return std::unexpected(Error{ErrCode::Usage, std::format("the plan states no digest for '{}': nothing to verify", step.file),
+                                         "give the asset its sha256 in the plan"});
+        return detail::verify_with_retry(t, b, token, step, "sha256 mismatch");
+    }
     if (step.file.empty()) {
         auto rel = release_create(t, b, token, step.org, step.repo, step.tag, {}); // a plan's release is named after its tag
         if (!rel) return std::unexpected(rel.error());
@@ -1963,24 +1998,16 @@ Result<std::string> run_step(net::Transport& t, const backend::Backend& b, const
                                AssetUploadOptions{.replace = step.replace});
         if (!up) return std::unexpected(up.error());
         if (!step.expected_sha256.empty()) {
-            const ManifestEntry e{step.file, step.expected_sha256, step.expected_xxh64};
-            auto v = asset_verify(t, b, token, step.org, step.repo, step.tag, std::span(&e, 1));
-            if (!v) return std::unexpected(v.error());
-            if (!v->rows.empty() && v->rows.front().error) {
-                auto read = *v->rows.front().error;
-                read.message = "uploaded, but its read-back failed: " + read.message;
-                return std::unexpected(read);
+            auto checked = detail::verify_with_retry(t, b, token, step, "uploaded, verify mismatch");
+            if (!checked) {
+                auto e = checked.error();
+                if (e.code != ErrCode::Verify) e.message = "uploaded, but its read-back failed: " + e.message;
+                return std::unexpected(e);
             }
-            if (!v->all_match()) return std::unexpected(Error{ErrCode::Verify, "uploaded, verify mismatch", "check the built artifact"});
         }
         return up->action.empty() ? "uploaded" : up->action;
     }
-    const ManifestEntry e{step.file, step.expected_sha256, step.expected_xxh64};
-    auto                v = asset_verify(t, b, token, step.org, step.repo, step.tag, std::span(&e, 1));
-    if (!v) return std::unexpected(v.error());
-    if (!v->rows.empty() && v->rows.front().error) return std::unexpected(*v->rows.front().error);
-    if (!v->all_match()) return std::unexpected(Error{ErrCode::Verify, "sha256 mismatch", "check the published asset"});
-    return "verified";
+    return detail::verify_with_retry(t, b, token, step, "sha256 mismatch");
 }
 
 } // namespace gitany::core
