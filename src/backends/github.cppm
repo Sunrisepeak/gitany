@@ -48,6 +48,11 @@ constexpr BodyField release_edit_fields[]{{"name", "title"}, {"body", "body"}, {
                                           {"prerelease", "prerelease", "bool", "true"}, {"make_latest", "latest", "string"}};
 // An edit carries what was given and nothing else: a --body alone must not blank the title
 constexpr BodyField discussion_edit_fields[]{{"title", "title"}, {"body", "body"}};
+// A contents write: the message, the bytes as base64, the sha it replaces when
+// it replaces one, the branch when one is named.
+constexpr BodyField file_put_fields[]{{"message", "message", "string", "", true}, {"content", "content", "string", "", true},
+                                      {"sha", "sha", "string"}, {"branch", "branch", "string"}};
+
 constexpr BodyArray labels_array[]{{"labels", "labels", ","}};
 // An issue starts with its labels in the same request (Issues › Create an issue
 // takes `labels`); a pull request's create endpoint takes none, so its labels
@@ -398,6 +403,13 @@ private:
             // Releases › Get a release by tag name.
             {.op = Op::release_get, .method = "GET", .path = "repos/{owner}/{repo}/releases/tags/{tag}",
              .fields = rows::release_fields, .headers = rows::accept},
+            // Repositories › Contents (measured 2026-12-04 on a scratch repository): a
+            // file's blob sha and base64 content; a write PUTs both create and update,
+            // the update naming the sha it replaces (409 when stale, 422 when missing).
+            {.op = Op::file_get, .method = "GET", .path = "repos/{owner}/{repo}/contents/{#path}", .query = "{?ref=ref}",
+             .headers = rows::accept},
+            {.op = Op::file_put, .method = "PUT", .path = "repos/{owner}/{repo}/contents/{#path}", .headers = rows::accept_json,
+             .body_fields = rows::file_put_fields},
             // Releases › Get the latest release: the most recent that is neither a
             // draft nor a prerelease (measured 2026-12-04 on openxlings/xlings).
             {.op = Op::release_latest, .method = "GET", .path = "repos/{owner}/{repo}/releases/latest",
@@ -622,9 +634,6 @@ private:
         {backend::Op::repo_archive, backend::Support::unsupported, "GitHub has no archive endpoint: a repository is archived from its web UI"},
         // A job is not re-run alone: the run is (as a whole, or by its failed jobs).
         {backend::Op::job_retry, backend::Support::unsupported, "GitHub re-runs a run as a whole or by its failed jobs; it publishes no single-job retry"},
-        // file get | put: the contents API, probed in the pull request that adds the rows
-        {backend::Op::file_get, backend::Support::planned, "the contents read is being measured on this platform"},
-        {backend::Op::file_put, backend::Support::planned, "the contents write is being measured on this platform"},
     };
 
     std::vector<OpSpec> rows_; // per instance: the plan closures build urls from base_

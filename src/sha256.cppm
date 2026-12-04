@@ -7,6 +7,7 @@
 export module gitany.sha256;
 
 import std;
+import mcpplibs.mwrap.mbedtls.sha1;
 import mcpplibs.mwrap.mbedtls.sha256;
 
 export namespace gitany::sha256 {
@@ -59,6 +60,26 @@ inline std::optional<Digest> hash_file(const std::filesystem::path& path) {
     ::mbedtls_sha256_free(&ctx);
     if (!ok) return std::nullopt;
     return d;
+}
+
+// The id git gives a file's bytes (a blob): SHA-1 of "blob <size>\0" and the
+// bytes, lowercase hex. What the platforms' contents APIs call a file's `sha`
+// (measured 2026-12-04 on GitHub, GitCode and Gitee): a put compares with it
+// and sends nothing when the bytes are already there.
+inline std::string git_blob_id(std::string_view bytes) {
+    std::string framed = std::format("blob {}", bytes.size());
+    framed.push_back('\0');
+    framed.append(bytes);
+    std::array<std::uint8_t, 20> out{};
+    if (::mbedtls_sha1(reinterpret_cast<const unsigned char*>(framed.data()), framed.size(), out.data()) != 0)
+        throw std::runtime_error("mbedtls_sha1 failed");
+    static constexpr char digits[] = "0123456789abcdef";
+    std::string hex;
+    for (auto b : out) {
+        hex.push_back(digits[b >> 4]);
+        hex.push_back(digits[b & 0x0F]);
+    }
+    return hex;
 }
 
 } // namespace gitany::sha256

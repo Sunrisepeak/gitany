@@ -526,6 +526,46 @@ E2E replay{"replay", [] {
         expect(fatal(e2e::exited(both, 2))) << show(both);
     };
 
+    "file put creates, leaves the same bytes unchanged, replaces only at --expect-sha, and names a conflict; file get reads the blob sha and the text (github and gitcode shapes)"_test = [&] {
+        if (platform.base.empty()) skip(platform.why_not());
+        const auto dir = platform.dir("file");
+        write_text(dir / "one.json", "{\"v\":1}\n");
+        write_text(dir / "two.json", "{\"v\":2}\n");
+        for (const std::string_view shape : {"github", "gitcode"}) {
+            const auto as = [&](std::initializer_list<std::string> args) {
+                return shape == "github" ? platform.github(args, dir) : platform.gitcode(args, dir);
+            };
+            const std::string path = std::format("deep/{}/pointer.json", shape);
+            auto created = as({"file", "put", path, "-R", "o/r", "--from", "one.json", "-m", "create", "--json"});
+            expect(fatal(e2e::succeeded(created))) << show(created);
+            expect(eq(document(created)["data"]["action"], "created")) << shape;
+            const auto first = document(created)["data"]["sha"].get<std::string>();
+            auto same = as({"file", "put", path, "-R", "o/r", "--from", "one.json", "-m", "again", "--json"});
+            expect(eq(document(same)["data"]["action"], "unchanged")) << shape << ": nothing is written for the same bytes";
+            auto bare = as({"file", "put", path, "-R", "o/r", "--from", "two.json", "-m", "replace", "--json"});
+            expect(fatal(e2e::exited(bare, 8))) << show(bare);
+            expect(mentions(bare, "--expect-sha " + first)) << "the remedy names the sha to replace";
+            auto stale = as({"file", "put", path, "-R", "o/r", "--from", "two.json", "-m", "replace", "--expect-sha", std::string(40, '0'), "--json"});
+            expect(fatal(e2e::exited(stale, 8))) << show(stale);
+            auto updated = as({"file", "put", path, "-R", "o/r", "--from", "two.json", "-m", "replace", "--expect-sha", first, "--json"});
+            expect(fatal(e2e::succeeded(updated))) << show(updated);
+            expect(eq(document(updated)["data"]["action"], "updated")) << shape;
+            auto got = as({"file", "get", path, "-R", "o/r", "--json"});
+            expect(fatal(e2e::succeeded(got))) << show(got);
+            expect(eq(document(got)["data"]["text"], "{\"v\":2}\n")) << shape;
+            expect(eq(document(got)["data"]["sha"], document(updated)["data"]["sha"])) << shape;
+            auto missing = as({"file", "get", "nope.json", "-R", "o/r", "--json"});
+            expect(fatal(e2e::exited(missing, 7))) << show(missing);
+            auto escape = as({"file", "get", "../x", "-R", "o/r", "--json"});
+            expect(fatal(e2e::exited(escape, 2))) << show(escape);
+            auto plan = as({"file", "put", path, "-R", "o/r", "--from", "two.json", "-m", "x", "--expect-sha", first, "--dry-run", "--json"});
+            expect(fatal(e2e::succeeded(plan))) << show(plan);
+            expect(eq(document(plan)["data"].size(), std::size_t{2})) << "the read, then the write";
+        }
+        auto gitlab = platform.gitlab({"file", "get", "x.json", "-R", "o/r", "--json"}, dir);
+        expect(eq(document(gitlab)["error"]["kind"], "unsupported")) << show(gitlab);
+    };
+
     "verify downloads the asset through the CDN hop, with no credential on the download"_test = [&] {
         if (platform.base.empty()) skip(platform.why_not());
         const auto dir = platform.dir("verify");

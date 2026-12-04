@@ -981,6 +981,21 @@ void run_verb(Invocation& inv, Context& ctx, const schema::Noun& noun, const sch
         out = core::commit_checks(ctx.transport, res.b(), res.token, vars, page, dry_run);
         break;
     }
+    case schema::Flow::file_get:
+        if (positionals.empty()) return report(inv, backend::Error{backend::ErrCode::Usage, "required argument 'path' missing", "pass the file's path"});
+        vars["path"] = positionals[0];
+        if (auto r = p.value("ref"); r && !r->empty()) vars["ref"] = *r;
+        out = core::file_get(ctx.transport, res.b(), res.token, vars, std::filesystem::path(p.value("out").value_or("")), dry_run);
+        break;
+    case schema::Flow::file_put:
+        if (positionals.empty()) return report(inv, backend::Error{backend::ErrCode::Usage, "required argument 'path' missing", "pass the file's path"});
+        vars["path"]    = positionals[0];
+        vars["message"] = p.value("message").value_or("");
+        if (auto br = p.value("branch"); br && !br->empty()) vars["branch"] = *br;
+        out = core::file_put(ctx.transport, res.b(), res.token, vars, std::filesystem::path(p.value("from").value_or("")),
+                             p.value("expect-sha").value_or(""), dry_run);
+        if (out && !dry_run && out->data.value("action", "") == "unchanged") inv.human_override = std::format("unchanged: {} is already those bytes", positionals[0]);
+        break;
     case schema::Flow::run_download: {
         std::vector<std::string> names;
         for (const auto part : std::views::split(p.value("name").value_or(""), ','))

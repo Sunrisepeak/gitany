@@ -57,7 +57,7 @@ std::vector<std::filesystem::path>& rehearsal_dirs() {
 
 // A rehearsal directory: a project checkout the examples can run in — the
 // sheets' examples name no -R where the checkout's remote says the target —
-// holding the small files they name (dist/my-tool.tar.gz, manifest.jsonl).
+// holding the small files they name (dist/my-tool.tar.gz, manifest.jsonl, pointers.json).
 std::filesystem::path rehearsal_dir() {
     static unsigned n = 0;
     auto dir = std::filesystem::temp_directory_path() /
@@ -66,6 +66,7 @@ std::filesystem::path rehearsal_dir() {
     std::filesystem::create_directories(dir / "dist");
     { std::ofstream f(dir / "dist" / "my-tool.tar.gz"); f << "bytes"; }
     { std::ofstream f(dir / "manifest.jsonl"); f << R"({"file":"my-tool.tar.gz","sha256":"0000000000000000000000000000000000000000000000000000000000000000"})" << '\n'; }
+    { std::ofstream f(dir / "pointers.json"); f << "{}\n"; } // file put --from
     // the checkout: what gitany reads of a repository, the nearest .git/config and its remotes; no git is run
     std::filesystem::create_directories(dir / ".git");
     { std::ofstream f(dir / ".git" / "HEAD"); f << "ref: refs/heads/main\n"; }

@@ -33,6 +33,7 @@ Standard library only; one thread per connection (gitany may open several).
 Serves TLS with the self-signed certificate beside it (platform-cert.pem, CN and
 SAN 127.0.0.1, valid to 2036): the HTTP client gitany uses speaks HTTPS only.
 """
+import base64
 import faulthandler
 import hashlib
 import json
@@ -53,6 +54,55 @@ LOG = sys.argv[2] if len(sys.argv) > 2 else "requests.jsonl"
 PAYLOAD = b"the asset's bytes, as the release publishes them\n"
 LOCK = threading.Lock()
 SEEN = {}  # token -> requests so far (the tired behaviours count)
+# The contents route's files, per platform prefix and path: their bytes. Shapes
+# measured 2026-12-04 on scratch repositories: GitHub PUTs both create and update
+# (409 on a stale sha, 422 when an existing file's sha is missing); GitCode POSTs a
+# create and PUTs an update (400 for both refusals); a missing file is 404.
+FILES = {}
+
+
+def blob_id(data):
+    return hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
+
+
+def contents(handler, prefix, path, method, base):
+    """The contents route of one platform shape; False when the path is not one."""
+    m = re.match(r"/repos/o/r/contents/(.+)$", path)
+    if not m:
+        return False
+    name = m.group(1)
+    key = (prefix, name)
+    with LOCK:
+        current = FILES.get(key)
+    if method == "GET":
+        if current is None:
+            handler.json_reply(404, {"message": "Not Found"})
+        else:
+            b64 = base64.b64encode(current).decode()
+            if prefix == "github":  # github wraps the base64 at 60 columns
+                b64 = "\n".join(b64[i:i + 60] for i in range(0, len(b64), 60)) + "\n"
+            handler.json_reply(200, {"type": "file", "path": name, "name": name.rsplit("/", 1)[-1], "size": len(current),
+                                     "sha": blob_id(current), "encoding": "base64", "content": b64})
+        return True
+    body = handler.json_body or {}
+    data = base64.b64decode(body.get("content", ""))
+    sha = body.get("sha")
+    refuse = 409 if prefix == "github" else 400
+    if current is None and sha:
+        handler.json_reply(404 if prefix == "github" else 400, {"message": "sha given for a file that does not exist"})
+    elif current is not None and not sha:
+        handler.json_reply(422 if prefix == "github" else 400, {"message": "\"sha\" wasn't supplied."})
+    elif current is not None and sha != blob_id(current):
+        handler.json_reply(refuse, {"message": "%s does not match %s" % (name, sha)})
+    elif prefix != "github" and method == "POST" and current is not None:
+        handler.json_reply(400, {"message": "file exists"})
+    else:
+        with LOCK:
+            FILES[key] = data
+        handler.json_reply(201 if current is None else 200,
+                           {"content": {"path": name, "sha": None if prefix == "gitcode" else blob_id(data)},
+                            "commit": {"sha": "c0ffee%034d" % len(FILES)}})
+    return True
 RATE_LIMITED = set()  # tokens that got a 429, for a case to count them
 LINKS = []  # gitlab: the release links made in this run — the list starts empty
 GITCODE_UPLOADED = []  # gitcode: assets this run put on a release
@@ -270,6 +320,8 @@ class Handler(BaseHTTPRequestHandler):
     # gitcode (gitee-like) v5 under /api/v5
     def gitcode(self, path, method, base):
         h = self.budget()
+        if contents(self, "gitcode", path[len("/api/v5"):], method, base):
+            return
         if path == "/api/v5/user/repos" and method == "POST":
             self.json_reply(201, {"name": self.json_body["name"], "full_name": "mirror-bot/" + self.json_body["name"],
                                   "html_url": base + "/mirror-bot/" + self.json_body["name"]}, h)
@@ -444,6 +496,8 @@ class Handler(BaseHTTPRequestHandler):
     # github REST v3 under /api/v3
     def github(self, path, method, base, query=""):
         api = path[len("/api/v3"):]
+        if contents(self, "github", api, method, base):
+            return
         h = {"X-RateLimit-Remaining": "4321", "X-RateLimit-Limit": "5000", "X-RateLimit-Reset": str(int(time.time()) + 1800)}
         # POISON: a platform answer naming another host in a spelling two readers take
         # differently — `https://127.0.0.1:8443@<host>/elsewhere` is host <host> after the '@',

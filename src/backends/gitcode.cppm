@@ -22,6 +22,11 @@ import gitany.backend.model;
 // The rows' tables. Not exported: the partition reaches them through ops().
 namespace gitany::backend::gitcode::rows {
 
+// A contents write: the message, the bytes as base64, the sha it replaces when
+// it replaces one, the branch when one is named.
+constexpr BodyField file_put_fields[]{{"message", "message", "string", "", true}, {"content", "content", "string", "", true},
+                                      {"sha", "sha", "string"}, {"branch", "branch", "string"}};
+
 using enum Conv;
 
 constexpr Header accept[]     = {{"Accept", "application/json"}};
@@ -264,6 +269,15 @@ private:
             // 获取仓库的单个 Release (by tag): GET /releases/tags/{tag}.
             {.op = Op::release_get, .method = "GET", .path = "repos/{owner}/{repo}/releases/tags/{tag}",
              .fields = rows::release_fields, .headers = rows::accept},
+            // The contents route (measured 2026-12-04 on a scratch repository): a file's
+            // blob sha and base64 content; POST creates, PUT replaces the sha it names
+            // (a stale one answers 400).
+            {.op = Op::file_get, .method = "GET", .path = "repos/{owner}/{repo}/contents/{#path}", .query = "{?ref=ref}",
+             .headers = rows::accept},
+            {.op = Op::file_put, .method = "POST", .path = "repos/{owner}/{repo}/contents/{#path}", .headers = rows::accept_json,
+             .when = "!sha", .body_fields = rows::file_put_fields},
+            {.op = Op::file_put, .method = "PUT", .path = "repos/{owner}/{repo}/contents/{#path}", .headers = rows::accept_json,
+             .when = "sha", .body_fields = rows::file_put_fields},
             // The latest release (measured 2026-12-04 on xlings-res-1/gitany: 200, the
             // newest release that is not a prerelease, in the release's own shape).
             {.op = Op::release_latest, .method = "GET", .path = "repos/{owner}/{repo}/releases/latest",
@@ -450,9 +464,7 @@ private:
         {backend::Op::run_logs, backend::Support::unsupported, "a job's step log is a POST query answering JSON (actions/runs/{id}/jobs/{job}/logs), not a byte stream: gitany api -X POST /api/v8/repos/<owner>/<repo>/actions/runs/<id>/jobs/<job>/logs"},
         {backend::Op::run_artifacts, backend::Support::planned, "the run's artifacts route answered an empty list to a credentialed probe; the item shape is unverified"},
         {backend::Op::artifact_download, backend::Support::planned, "no artifact has been read from a run here yet, so its archive route is unverified"},
-        // file get | put: the contents API, probed in the pull request that adds the rows
-        {backend::Op::file_get, backend::Support::planned, "the contents read is being measured on this platform"},
-        {backend::Op::file_put, backend::Support::planned, "the contents write is being measured on this platform"},
+
         {backend::Op::workflow_list, backend::Support::planned, "the workflows route answered an empty list for a repository that has run a workflow; the item shape is unverified"},
         {backend::Op::workflow_start, backend::Support::planned, "the dispatch route is published (actions/workflows/{id}/dispatches, /api/v8: `ref` and an `inputs` object); its body's exact shape is unverified — no pipeline was started on the probe account's behalf"},
         // A job is not retried alone: the failed jobs of a run are, by their ids.

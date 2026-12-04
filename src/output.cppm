@@ -284,6 +284,15 @@ inline constexpr Field artifact_fields[] = {
     {"url", "string|null", Class::base, "the archive download url the platform names"},
 };
 inline constexpr std::string_view artifact_columns[] = {"name", "size"};
+// One file of a repository (file get): what the contents route states.
+inline constexpr Field content_fields[] = {
+    {"path", "string", Class::base, "the file's path from the repository's root"},
+    {"ref", "string|null", Class::base, "the ref it was read at (null: the default branch)"},
+    {"sha", "string", Class::base, "its git blob id: what file put --expect-sha names"},
+    {"size", "number", Class::base, "bytes"},
+    {"text", "string|null", Class::base, "the bytes as text when they are UTF-8 without a NUL, else null (file get -o writes them)"},
+};
+inline constexpr std::string_view content_columns[] = {"path", "sha", "size"};
 inline constexpr Field workflow_fields[] = {
     {"id", "string", Class::base, "the workflow's id, as the platform's string spells it"},
     {"name", "string|null", Class::base, "its name"},
@@ -312,6 +321,7 @@ inline constexpr Resource resources[] = {
     {"search_result", "one hit of a search", tables::search_result_fields, tables::search_result_columns},
     {"run", "one CI execution", tables::run_fields, tables::run_columns},
     {"artifact", "an artifact of a run", tables::artifact_fields, tables::artifact_columns},
+    {"content", "one file of a repository at a ref", tables::content_fields, tables::content_columns},
     {"workflow", "a CI definition", tables::workflow_fields, tables::workflow_columns},
     {"job", "one job of a run", tables::job_fields, tables::job_columns},
     {"check", "one check of a commit", tables::check_fields, tables::check_columns},
@@ -446,7 +456,7 @@ inline nlohmann::json data_schema(std::string_view shape) {
         // a write verb's answer: what acted, and what happened
         nlohmann::json action;
         action["type"]  = "string";
-        action["enum"]  = {"created", "found", "deleted", "updated", "merged", "closed", "reopened", "archived", "unarchived"};
+        action["enum"]  = {"created", "found", "deleted", "updated", "merged", "closed", "reopened", "archived", "unarchived", "unchanged", "downloaded"};
         return detail::obj_schema({{"action", action}, {"kind", detail::t("string")}, {"name", detail::t("string")},
                                    {"number", detail::t("string")}, {"tag", detail::t("string")}, {"file", detail::t("string")},
                                    {"owner", detail::t("string")}, {"repo", detail::t("string")}, {"platform", detail::t("string")}},

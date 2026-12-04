@@ -23,6 +23,7 @@ import gitany.backend;
 import gitany.net;
 import gitany.sanitize;
 import gitany.sha256;
+import gitany.vault;
 import mcpplibs.mwrap.xxhash;
 import mcpplibs.os.fs;
 import nlohmann.json;
@@ -56,6 +57,26 @@ int exit_code(const Error& e) {
 }
 
 namespace detail {
+
+// Whether bytes are UTF-8 a JSON string can carry as text: every sequence well
+// formed, no surrogate, nothing past U+10FFFF, no overlong form.
+inline bool valid_utf8(std::string_view s) {
+    for (std::size_t i = 0; i < s.size();) {
+        const auto c = static_cast<unsigned char>(s[i]);
+        std::size_t n = c < 0x80 ? 1 : (c >> 5) == 0x6 ? 2 : (c >> 4) == 0xE ? 3 : (c >> 3) == 0x1E ? 4 : 0;
+        if (n == 0 || i + n > s.size()) return false;
+        std::uint32_t cp = n == 1 ? c : n == 2 ? (c & 0x1F) : n == 3 ? (c & 0x0F) : (c & 0x07);
+        for (std::size_t k = 1; k < n; ++k) {
+            const auto d = static_cast<unsigned char>(s[i + k]);
+            if ((d >> 6) != 0x2) return false;
+            cp = (cp << 6) | (d & 0x3F);
+        }
+        if ((n == 2 && cp < 0x80) || (n == 3 && cp < 0x800) || (n == 4 && cp < 0x10000) || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF))
+            return false;
+        i += n;
+    }
+    return true;
+}
 
 // A file of this process's own under the system's temporary directory, for a
 // download that is hashed and dropped. The name is unique per call.
@@ -1756,6 +1777,174 @@ Result<OpResult> run_download(net::Transport& t, const backend::Backend& b, cons
 Result<OpResult> release_latest(net::Transport& t, const backend::Backend& b, const auth::ResolvedToken& token, Vars vars,
                                 bool dry_run = false) {
     return run_op(t, b, token, backend::Op::release_latest, std::move(vars), {}, dry_run);
+}
+
+// --- file get | put: one file of a repository through the contents API (gitany#21, V8) -----------
+
+// A repository path as the contents route takes it: each segment encoded, the
+// slashes kept. Refused when it could name something else: empty, absolute, a
+// `.` or `..` segment, a backslash, a control character.
+Result<std::string> content_path(std::string_view path) {
+    const auto refuse = [&](std::string_view why) {
+        return std::unexpected(Error{ErrCode::Usage, std::format("'{}' is not a file's path in a repository: {}", path, why),
+                                     "name it from the repository's root, as a/b/file.json"});
+    };
+    if (path.empty() || path.front() == '/' || path.back() == '/') return refuse("it is empty or starts or ends with /");
+    std::string out;
+    for (const auto part : std::views::split(path, '/')) {
+        const std::string_view seg(part.begin(), part.end());
+        if (seg.empty() || seg == "." || seg == "..") return refuse("a segment is empty, . or ..");
+        if (std::ranges::any_of(seg, [](unsigned char c) { return c < 0x20 || c == 0x7F || c == '\\'; })) return refuse("it holds a control character or a backslash");
+        out += (out.empty() ? "" : "/") + backend::url_encode(seg);
+    }
+    return out;
+}
+
+// What the platform holds at a path: nothing, or a file with its blob id and
+// bytes. Gitee answers a missing path with 200 and `[]` (measured 2026-12-04),
+// GitHub and GitCode with 404: both read as absent. A directory is not a file.
+struct ContentState {
+    bool        exists = false;
+    std::string sha;
+    std::string bytes;
+};
+
+Result<ContentState> content_state(net::Transport& t, const backend::Backend& b, const auth::ResolvedToken& token, const Vars& vars,
+                                   std::vector<backend::Request>& requests) {
+    auto req = plan(b, backend::Op::file_get, vars);
+    if (!req) return std::unexpected(req.error());
+    requests.push_back(*req);
+    auto resp = detail::checked(net::send_authed(t, token, *req));
+    if (!resp) {
+        if (resp.error().code == ErrCode::NotFound) return ContentState{};
+        return std::unexpected(resp.error());
+    }
+    const auto j = backend::parse_json(resp->body);
+    if (j.is_array()) return ContentState{};
+    if (!j.is_object()) return std::unexpected(Error{ErrCode::Remote, "the platform's answer for the file is not an object", "retry"});
+    if (backend::jstr(j, "type") != "" && backend::jstr(j, "type") != "file")
+        return std::unexpected(Error{ErrCode::Usage, std::format("'{}' is a {}, not a file", backend::var(vars, "path"), backend::jstr(j, "type")),
+                                     "name a file"});
+    std::string b64 = backend::jstr(j, "content");
+    std::erase_if(b64, [](char c) { return c == '\n' || c == '\r' || c == ' '; }); // GitHub wraps it at 60 columns
+    auto raw = vault::detail::unb64(b64);
+    if (!raw) return std::unexpected(Error{ErrCode::Remote, "the file's content is not base64 as the platform said", "read it through the web UI"});
+    ContentState s;
+    s.exists = true;
+    s.sha    = backend::jstr(j, "sha");
+    s.bytes.assign(reinterpret_cast<const char*>(raw->data()), raw->size());
+    if (s.sha.empty()) s.sha = sha256::git_blob_id(s.bytes);
+    return s;
+}
+
+// `file get PATH [--ref R] [-o OUT]`: the file's blob id, size, and its text when it
+// is UTF-8 without a NUL; -o writes the bytes whatever they are.
+Result<OpResult> file_get(net::Transport& t, const backend::Backend& b, const auth::ResolvedToken& token, Vars vars,
+                          const std::filesystem::path& out_file, bool dry_run = false) {
+    if (auto ok = need(b, backend::Op::file_get); !ok) return std::unexpected(ok.error());
+    const std::string shown(backend::var(vars, "path"));
+    auto encoded = content_path(shown);
+    if (!encoded) return std::unexpected(encoded.error());
+    vars["path"] = *encoded;
+    OpResult out;
+    if (dry_run) {
+        auto req = plan(b, backend::Op::file_get, vars);
+        if (!req) return std::unexpected(req.error());
+        out.requests.push_back(*req);
+        return out;
+    }
+    auto s = content_state(t, b, token, vars, out.requests);
+    if (!s) return std::unexpected(s.error());
+    if (!s->exists)
+        return std::unexpected(Error{ErrCode::NotFound, std::format("no file '{}' in {}/{}{}", shown, backend::var(vars, "owner"), backend::var(vars, "repo"),
+                                                                    backend::var(vars, "ref").empty() ? "" : " at " + std::string(backend::var(vars, "ref"))),
+                                     "check the path and --ref"});
+    const bool text = s->bytes.find('\0') == std::string::npos && detail::valid_utf8(s->bytes);
+    out.data = {{"path", shown}, {"ref", backend::var(vars, "ref").empty() ? nlohmann::json(nullptr) : nlohmann::json(std::string(backend::var(vars, "ref")))},
+                {"sha", s->sha}, {"size", static_cast<long long>(s->bytes.size())}, {"text", text ? nlohmann::json(s->bytes) : nlohmann::json(nullptr)}};
+    if (!out_file.empty()) {
+        std::ofstream o(out_file, std::ios::binary | std::ios::trunc);
+        o.write(s->bytes.data(), static_cast<std::streamsize>(s->bytes.size()));
+        if (!o) return std::unexpected(Error{ErrCode::Usage, std::format("cannot write {}", out_file.string()), "pass a writable -o path"});
+        out.data["out"] = out_file.string();
+    }
+    return out;
+}
+
+// `file put PATH --from FILE -m MSG [--branch B] [--expect-sha SHA]`: one file, one
+// commit. Without --expect-sha it only creates: the same bytes already there is
+// unchanged, other bytes a conflict (8). With it, it replaces only while the
+// file is at that sha: checked here before the write (GitCode and Gitee answer a
+// stale sha with a bare 400, GitHub with 409), and read again after a refused
+// write, so a race lost to another writer is a conflict, never a guess.
+Result<OpResult> file_put(net::Transport& t, const backend::Backend& b, const auth::ResolvedToken& token, Vars vars,
+                          const std::filesystem::path& from, std::string_view expect_sha, bool dry_run = false) {
+    if (auto ok = need(b, backend::Op::file_put); !ok) return std::unexpected(ok.error());
+    const std::string shown(backend::var(vars, "path"));
+    auto encoded = content_path(shown);
+    if (!encoded) return std::unexpected(encoded.error());
+    vars["path"] = *encoded;
+    auto bytes = read_file(from);
+    if (!bytes) return std::unexpected(bytes.error());
+    const auto local = sha256::git_blob_id(*bytes);
+    vars["content"] = vault::detail::b64(std::as_bytes(std::span(bytes->data(), bytes->size())));
+    // the read is at the branch the write goes to
+    if (!backend::var(vars, "branch").empty()) vars["ref"] = std::string(backend::var(vars, "branch"));
+    OpResult out;
+    const auto conflict = [&](std::string message, std::string remedy) {
+        return std::unexpected(Error{ErrCode::Conflict, std::move(message), std::move(remedy)});
+    };
+    if (dry_run) {
+        auto get = plan(b, backend::Op::file_get, vars);
+        if (!get) return std::unexpected(get.error());
+        get->purpose = "what the file holds now: absent, the same bytes, or the sha --expect-sha names";
+        out.requests.push_back(*get);
+        Vars w = vars;
+        if (!expect_sha.empty()) w["sha"] = std::string(expect_sha);
+        auto put = plan(b, backend::Op::file_put, w);
+        if (!put) return std::unexpected(put.error());
+        put->when = expect_sha.empty() ? "when the file is absent" : "when the file is at --expect-sha";
+        out.requests.push_back(*put);
+        return out;
+    }
+    auto now = content_state(t, b, token, vars, out.requests);
+    if (!now) return std::unexpected(now.error());
+    const auto answer = [&](std::string action, std::string commit) {
+        out.data = {{"action", std::move(action)}, {"kind", "file"}, {"path", shown}, {"sha", local},
+                    {"commit", commit.empty() ? nlohmann::json(nullptr) : nlohmann::json(commit)},
+                    {"branch", backend::var(vars, "branch").empty() ? nlohmann::json(nullptr) : nlohmann::json(std::string(backend::var(vars, "branch")))},
+                    {"platform", b.id()}, {"owner", std::string(backend::var(vars, "owner"))}, {"repo", std::string(backend::var(vars, "repo"))}};
+        return out;
+    };
+    if (now->exists && now->sha == local) return answer("unchanged", "");
+    if (!now->exists && !expect_sha.empty())
+        return conflict(std::format("'{}' does not exist, and --expect-sha names {}", shown, expect_sha), "drop --expect-sha to create it");
+    if (now->exists && expect_sha.empty())
+        return conflict(std::format("'{}' exists with other bytes (blob {}); a put without --expect-sha only creates", shown, now->sha),
+                        std::format("pass --expect-sha {} to replace it", now->sha));
+    if (now->exists && now->sha != expect_sha)
+        return conflict(std::format("'{}' is at blob {}, not {}: someone else wrote it", shown, now->sha, expect_sha),
+                        "read it again (gitany file get), merge, and put with the sha you read");
+    Vars w = vars;
+    if (now->exists) w["sha"] = now->sha;
+    auto req = plan(b, backend::Op::file_put, w);
+    if (!req) return std::unexpected(req.error());
+    out.requests.push_back(*req);
+    auto resp = detail::checked(net::send_authed(t, token, *req));
+    if (!resp) {
+        // refused: read again, and say conflict when the file moved under us
+        std::vector<backend::Request> again_reqs;
+        auto again = content_state(t, b, token, vars, again_reqs);
+        if (again && ((again->exists && again->sha != now->sha) || (again->exists != now->exists)))
+            return conflict(std::format("'{}' changed while it was being written (now blob {})", shown, again->exists ? again->sha : "absent"),
+                            "read it again (gitany file get), merge, and put with the sha you read");
+        return std::unexpected(resp.error());
+    }
+    out.http = resp->status;
+    out.last = *resp;
+    const auto j = backend::parse_json(resp->body);
+    std::string commit = j.is_object() ? backend::jstr(backend::at_pointer(j, "/commit"), "sha") : std::string{};
+    return answer(now->exists ? "updated" : "created", commit);
 }
 
 // --- refs: a name resolves to its commit before anything points at it ---------------------------

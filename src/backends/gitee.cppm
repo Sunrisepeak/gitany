@@ -22,6 +22,11 @@ import gitany.backend.model;
 // The rows' tables. Not exported: the partition reaches them through ops().
 namespace gitany::backend::gitee::rows {
 
+// A contents write: the message, the bytes as base64, the sha it replaces when
+// it replaces one, the branch when one is named.
+constexpr BodyField file_put_fields[]{{"message", "message", "string", "", true}, {"content", "content", "string", "", true},
+                                      {"sha", "sha", "string"}, {"branch", "branch", "string"}};
+
 using enum Conv;
 
 constexpr Header accept[]     = {{"Accept", "application/json"}};
@@ -251,6 +256,15 @@ private:
             // 获取仓库单个 Release: GET /releases/tags/{tag}.
             {.op = Op::release_get, .method = "GET", .path = "repos/{owner}/{repo}/releases/tags/{tag}",
              .fields = rows::release_fields, .headers = rows::accept},
+            // The contents route (measured 2026-12-04 on a scratch repository): a file's
+            // blob sha and base64 content; POST creates, PUT replaces the sha it names
+            // (a stale one answers 400).
+            {.op = Op::file_get, .method = "GET", .path = "repos/{owner}/{repo}/contents/{#path}", .query = "{?ref=ref}",
+             .headers = rows::accept},
+            {.op = Op::file_put, .method = "POST", .path = "repos/{owner}/{repo}/contents/{#path}", .headers = rows::accept_json,
+             .when = "!sha", .body_fields = rows::file_put_fields},
+            {.op = Op::file_put, .method = "PUT", .path = "repos/{owner}/{repo}/contents/{#path}", .headers = rows::accept_json,
+             .when = "sha", .body_fields = rows::file_put_fields},
             // The same release: its `assets` is the list.
             {.op = Op::assets_list, .method = "GET", .path = "repos/{owner}/{repo}/releases/tags/{tag}",
              .items = "/assets", .fields = rows::asset_fields, .headers = rows::accept},
@@ -412,9 +426,7 @@ private:
         {backend::Op::run_artifacts, backend::Support::planned, "no artifacts route was found with a credential; the account's repositories run no pipeline"},
         {backend::Op::artifact_download, backend::Support::planned, "no artifacts route was found with a credential; the account's repositories run no pipeline"},
         {backend::Op::release_latest, backend::Support::planned, "releases/latest answered 404 on the repositories probed (2026-12-04), none of which had a release; unmeasured on one that has"},
-        // file get | put: the contents API, probed in the pull request that adds the rows
-        {backend::Op::file_get, backend::Support::planned, "the contents read is being measured on this platform"},
-        {backend::Op::file_put, backend::Support::planned, "the contents write is being measured on this platform"},
+
         {backend::Op::run_jobs, backend::Support::planned, "actions/jobs answered 404 to a credentialed probe; the job shape is unverified until a repository with a pipeline is read"},
         {backend::Op::job_retry, backend::Support::planned, "no single-job route was found with a credential; the account's repositories run no pipeline"},
         {backend::Op::workflow_list, backend::Support::unsupported, "the probe found no workflow route (gitee's pipelines live outside the v5 API)"},

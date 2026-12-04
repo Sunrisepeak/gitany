@@ -274,9 +274,9 @@ private:
         {backend::Op::run_artifacts, backend::Support::unsupported, "a pipeline's artifacts hang off its jobs, not the pipeline (gitany api .../jobs lists them)"},
         {backend::Op::artifact_download, backend::Support::unsupported, "a pipeline's artifacts hang off its jobs, not the pipeline (gitany api .../jobs/<id>/artifacts reads one)"},
         {backend::Op::release_latest, backend::Support::planned, "GitLab names it releases/permalink/latest; not yet measured on an instance"},
-        // file get | put: the contents API, probed in the pull request that adds the rows
-        {backend::Op::file_get, backend::Support::planned, "the contents read is being measured on this platform"},
-        {backend::Op::file_put, backend::Support::planned, "the contents write is being measured on this platform"},
+        // GitLab's files route (repository/files/:path) has another shape: not yet measured on an instance
+        {backend::Op::file_get, backend::Support::planned, "GitLab reads a file through repository/files/:path, a shape not yet measured on an instance"},
+        {backend::Op::file_put, backend::Support::planned, "GitLab writes a file through repository/files/:path, a shape not yet measured on an instance"},
         {backend::Op::workflow_list, backend::Support::unsupported, "gitlab names no workflow entity: a pipeline is its ref's .gitlab-ci.yml"},
         {backend::Op::workflow_start, backend::Support::unsupported, "a pipeline is started by its ref (gitany api .../pipelines POST ref=…) — no workflow entity to dispatch"},
         // (design §3.1): a commit's results are commit statuses here, and no
