@@ -543,6 +543,11 @@ class Handler(BaseHTTPRequestHandler):
             tag = api.rsplit("/", 1)[1]
             if tag == "v1":
                 self.json_reply(200, release, h)
+            elif tag == "v35":
+                # a release with more assets than a page of a list holds (xim-index's holds 310)
+                many = [{"id": 1000 + i, "name": "f%02d.bin" % i, "size": len(PAYLOAD), "browser_download_url": base + "/dl/f%02d.bin" % i}
+                        for i in range(1, 36)]
+                self.json_reply(200, dict(release, id=935, tag_name="v35", assets=many), h)
             else:
                 self.json_reply(404, {"message": "Not Found", "documentation_url": base + "/docs"}, h)
         elif re.search(r"/releases/assets/\d+$", api) and method == "DELETE":

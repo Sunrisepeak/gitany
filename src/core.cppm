@@ -1144,8 +1144,12 @@ std::vector<backend::Request> describe_steps(const backend::Backend& b, const ba
 Result<nlohmann::json> assets_of_release(net::Transport& t, const backend::Backend& b, const auth::ResolvedToken& token,
                                          std::string_view org, std::string_view repo, std::string_view tag, bool& draft,
                                          std::string& release_id) {
+    // Every page: a release with more than a page of assets (xlings-res/xim-index's
+    // rolling release holds 310) answered its first 30 only, so an asset past them
+    // read as absent, an ensured upload sent it again, and the platform refused the
+    // duplicate (the "listing stops at 30" xim-pkgindex worked around with gh).
     Vars vars{{"owner", std::string(org)}, {"repo", std::string(repo)}, {"tag", std::string(tag)}, {"limit", "100"}, {"page", "1"}};
-    auto listed = run_op(t, b, token, backend::Op::assets_list, vars, {});
+    auto listed = run_op(t, b, token, backend::Op::assets_list, vars, Page{.limit = 0});
     if (listed) return std::move(listed->data);
     if (listed.error().code != ErrCode::NotFound) return std::unexpected(listed.error());
     OpResult resolved;
@@ -1157,7 +1161,7 @@ Result<nlohmann::json> assets_of_release(net::Transport& t, const backend::Backe
     release_id = backend::jstr(**release, "id");
     if (release_id.empty()) return std::unexpected(listed.error());
     vars["release_id"] = release_id;
-    auto again = run_op(t, b, token, backend::Op::assets_list, vars, {});
+    auto again = run_op(t, b, token, backend::Op::assets_list, vars, Page{.limit = 0});
     if (!again) return std::unexpected(again.error());
     draft = true;
     return std::move(again->data);
@@ -2048,7 +2052,7 @@ Result<OpResult> asset_delete(net::Transport& t, const backend::Backend& b, cons
         out.requests.push_back(*del);
         return out;
     }
-    auto     listed = run_op(t, b, token, backend::Op::assets_list, list_vars, {});
+    auto     listed = run_op(t, b, token, backend::Op::assets_list, list_vars, Page{.limit = 0}); // every page, as assets_of_release
     if (!listed) return std::unexpected(listed.error());
     out.requests.insert(out.requests.end(), listed->requests.begin(), listed->requests.end());
     out.last = listed->last;

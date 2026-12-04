@@ -599,6 +599,15 @@ E2E replay{"replay", [] {
         for (std::size_t i = before; i < reqs.size(); ++i) expect(eq(reqs[i]["authorization"].is_null(), true)) << reqs[i].dump();
     };
 
+    "an asset past the first 30 of a release is found: verify reads every asset the release lists"_test = [&] {
+        if (platform.base.empty()) skip(platform.why_not());
+        const auto dir = platform.dir("thirty-five");
+        write_text(dir / "m.json", std::format(R"({{"file":"f35.bin","sha256":"{}"}})", gitany::sha256::hash(payload).hex()));
+        auto r = platform.github({"asset", "verify", "-R", "o/r", "--tag", "v35", "--manifest", "m.json", "--json"}, dir);
+        expect(fatal(e2e::succeeded(r))) << show(r);
+        expect(eq(document(r)["data"]["ok"], true));
+    };
+
     "verify downloads the asset through the CDN hop, with no credential on the download"_test = [&] {
         if (platform.base.empty()) skip(platform.why_not());
         const auto dir = platform.dir("verify");
