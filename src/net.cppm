@@ -63,6 +63,9 @@ public:
     // What a request WOULD be, for --dry-run: the transport's own header
     // names, the ones no plan carries (TinyTransport's is User-Agent).
     virtual std::vector<std::string> extra_header_names() const { return {}; }
+    // Whether send() streams a request's body_file itself. A transport that
+    // does not (the fakes) is handed the file's bytes in `body` instead.
+    virtual bool streams_body_file() const { return false; }
 };
 
 // The largest body `send()` will hold: a release asset bigger than this is
@@ -317,6 +320,8 @@ public:
         return user_agent_.empty() ? std::vector<std::string>{} : std::vector<std::string>{"User-Agent"};
     }
 
+    bool streams_body_file() const override { return true; }
+
     backend::Result<Downloaded> download(const backend::Request& r, const std::filesystem::path& to) override {
         std::string display;
         auto        client = client_for(r, display);
@@ -358,6 +363,41 @@ public:
         req.headers = r.headers;
         detail::add_user_agent(req.headers, user_agent_);
         req.body    = r.body;
+        if (!r.body_file.empty()) {
+            // what precedes, the file, what follows: read as they are sent (tinyhttps 0.3.7)
+            std::error_code ec;
+            const auto      size = std::filesystem::file_size(r.body_file, ec);
+            auto            in   = std::make_shared<std::ifstream>(r.body_file, std::ios::binary);
+            if (ec || !*in)
+                return std::unexpected(backend::Error{backend::ErrCode::Usage, std::format("{} cannot be read", r.body_file), "pass a readable file"});
+            const auto head = std::make_shared<std::string>(std::move(req.body));
+            const auto tail = std::make_shared<std::string>(r.body_tail);
+            const auto file = static_cast<std::int64_t>(size);
+            req.body.clear();
+            req.bodySource = tinyhttps::BodySource{
+                static_cast<std::int64_t>(head->size()) + file + static_cast<std::int64_t>(tail->size()),
+                [head, tail, in, file](std::int64_t offset, std::span<char> out) -> std::int64_t {
+                    const auto h = static_cast<std::int64_t>(head->size());
+                    if (offset < h) {
+                        const auto n = std::min<std::int64_t>(h - offset, static_cast<std::int64_t>(out.size()));
+                        std::memcpy(out.data(), head->data() + offset, static_cast<std::size_t>(n));
+                        return n;
+                    }
+                    if (offset < h + file) {
+                        in->clear();
+                        in->seekg(offset - h);
+                        const auto want = std::min<std::int64_t>(h + file - offset, static_cast<std::int64_t>(out.size()));
+                        in->read(out.data(), static_cast<std::streamsize>(want));
+                        const auto got = in->gcount();
+                        return got > 0 ? static_cast<std::int64_t>(got) : -1;
+                    }
+                    const auto at = offset - h - file;
+                    const auto n  = std::min<std::int64_t>(static_cast<std::int64_t>(tail->size()) - at, static_cast<std::int64_t>(out.size()));
+                    if (n <= 0) return -1;
+                    std::memcpy(out.data(), tail->data() + at, static_cast<std::size_t>(n));
+                    return n;
+                }};
+        }
 
         if (deadline_passed()) return std::unexpected(deadline_error(std::format("{} {}", r.method, sanitize::redact_url(r.url))));
         const auto began = std::chrono::steady_clock::now();
@@ -438,6 +478,30 @@ private:
     std::string          no_proxy_;
     std::string          proxy_source_;
 };
+
+namespace detail {
+
+// The whole body of a request whose bytes are in a file, for a transport that
+// does not stream: what precedes, the file, what follows.
+inline backend::Result<backend::Request> materialized(backend::Request r) {
+    if (r.body_file.empty()) return r;
+    std::ifstream in(r.body_file, std::ios::binary);
+    if (!in) return std::unexpected(backend::Error{backend::ErrCode::Usage, std::format("{} cannot be read", r.body_file), "pass a readable file"});
+    r.body.append(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    r.body += r.body_tail;
+    r.body_file.clear();
+    r.body_tail.clear();
+    return r;
+}
+
+inline backend::Result<backend::HttpResponseLike> send_body(Transport& transport, const backend::Request& r) {
+    if (r.body_file.empty() || transport.streams_body_file()) return transport.send(r);
+    auto whole = materialized(r);
+    if (!whole) return std::unexpected(whole.error());
+    return transport.send(*whole);
+}
+
+} // namespace detail
 
 // The retry policy of the thread (design §7.4): idempotent requests are retried
 // on 408/429/5xx and transport failures, `retries` times at most, after
@@ -545,7 +609,7 @@ backend::Result<backend::HttpResponseLike> send_authed(Transport& transport, con
     r.permissions_header         = token.permissions_header; // what a refusal's permissions header is called
     const auto& policy = retry_policy();
     for (int attempt = 0;; ++attempt) {
-        auto out = transport.send(r);
+        auto out = detail::send_body(transport, r);
         if (!out) {
             // a request that may have been applied before the failure left the
             // remote state unknown (design §7.5): the real request decides
@@ -572,7 +636,7 @@ backend::Result<std::monostate> guard_plain(const auth::ResolvedToken& token, co
 
 backend::Result<backend::HttpResponseLike> send_plain(Transport& transport, const auth::ResolvedToken& token, const backend::Request& plan) {
     if (auto g = guard_plain(token, plan); !g) return std::unexpected(g.error());
-    return transport.send(plan);
+    return detail::send_body(transport, plan);
 }
 
 // The same hop, streamed to a file (design §7.8): the guards of send_plain, then
@@ -614,6 +678,25 @@ struct MultipartBody {
     std::string content_type; // the whole header value, boundary included
     std::string body;
 };
+
+// The same one-field multipart around a file that is streamed, not held: the
+// part's head and the closing boundary, the file's bytes go between them. The
+// boundary is "gitany-" and the file's own sha256, a string the file cannot
+// hold short of a SHA-256 fixed point, so no scan of the bytes is needed.
+struct MultipartFrame {
+    std::string content_type;
+    std::string head;
+    std::string tail;
+};
+
+inline MultipartFrame multipart_frame(std::string_view field, std::string_view file_name, std::string_view sha256_hex) {
+    const std::string boundary = std::format("gitany-{}", sha256_hex);
+    return MultipartFrame{"multipart/form-data; boundary=" + boundary,
+                          std::format("--{}\r\nContent-Disposition: form-data; name=\"{}\"; filename=\"{}\"\r\n"
+                                      "Content-Type: application/octet-stream\r\n\r\n",
+                                      boundary, field, file_name),
+                          std::format("\r\n--{}--\r\n", boundary)};
+}
 
 inline MultipartBody multipart(std::string_view field, std::string_view file_name, std::string_view bytes) {
     // A fast non-cryptographic digest is all a boundary needs (index module

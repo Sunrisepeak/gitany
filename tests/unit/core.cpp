@@ -497,19 +497,27 @@ UTest core_suite{"core", [] {
             expect(up.error().message.find("line break") != std::string::npos) << up.error().message;
             expect(eq(t.sent.size(), std::size_t{2})) << "the list and the prepare; nothing was put";
         }
-        // an asset past what a send holds is refused before a byte is read
+        // an asset past what a send can hold (256 MiB, the cap of 2026.12.3) goes up from
+        // the file: the put names the file and carries none of its bytes in memory
         {
-            Fake t;
+            struct Streaming final : gitany::net::Transport {
+                Fake inner;
+                bool streams_body_file() const override { return true; }
+                Result<HttpResponseLike> send(const Request& r) override { return inner.send(r); }
+            } t;
             const fs::path big = dir / "big.bin";
             { std::ofstream out(big, std::ios::binary); }
             std::error_code ec;
             fs::resize_file(big, static_cast<std::uintmax_t>(gitany::net::max_body_bytes) + 1, ec);
             if (ec) skip("this volume cannot make a sparse file that large");
+            t.inner.script = {ok(R"({"tag_name":"v1","id":"77","assets":[]})"), ok(R"({"url":"https://obs.example.com/put","headers":{}})"), ok("")};
             auto up = gitany::core::asset_upload(t, *b, tok(), "o", "r", "v1", big);
-            expect(fatal(!up));
-            expect(eq(up.error().code, ErrCode::Usage)) << up.error().message;
-            expect(up.error().message.find("bytes") != std::string::npos) << up.error().message;
-            expect(eq(t.sent.size(), std::size_t{0}));
+            expect(fatal(up.has_value())) << (up ? std::string() : up.error().message);
+            expect(eq(up->bytes, static_cast<std::uint64_t>(gitany::net::max_body_bytes) + 1));
+            expect(fatal(t.inner.sent.size() >= std::size_t{3}));
+            expect(eq(t.inner.sent[2].body_file, big.string())) << "the bytes come from the file";
+            expect(eq(t.inner.sent[2].body.size(), std::size_t{0})) << "and none of them sit in the request";
+            fs::remove(big, ec);
         }
         std::error_code ec;
         fs::remove_all(dir, ec);

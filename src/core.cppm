@@ -1180,8 +1180,8 @@ namespace detail {
 // The bytes of an asset already on the release: the draft route when the
 // release is a draft, the plain download otherwise. Used by replace's backup
 // and by a verify that cannot trust a platform digest.
-Result<std::string> fetch_asset(const net::Transport&, const backend::Backend&, const auth::ResolvedToken&, std::string_view,
-                                std::string_view, const AssetRef&);
+Result<std::uint64_t> fetch_asset(net::Transport&, const backend::Backend&, const auth::ResolvedToken&, std::string_view,
+                                  std::string_view, const AssetRef&, const std::filesystem::path&);
 
 } // namespace detail
 
@@ -1190,7 +1190,8 @@ Result<std::string> fetch_asset(const net::Transport&, const backend::Backend&, 
 // instead of sending them.
 Result<Upload> upload_bytes(net::Transport& t, const backend::Backend& b, const auth::ResolvedToken& token,
                             std::string_view org, std::string_view repo, std::string_view tag, std::string_view release_id,
-                            std::string_view file_name, std::string_view bytes, bool dry_run = false) {
+                            std::string_view file_name, const std::filesystem::path& file, std::uint64_t size,
+                            std::string_view digest, bool dry_run = false) {
     Vars vars{{"owner", std::string(org)}, {"repo", std::string(repo)}, {"tag", std::string(tag)}, {"file", std::string(file_name)}};
     if (!release_id.empty()) vars["release_id"] = std::string(release_id);
     const auto* row = b.row(backend::Op::asset_upload, vars);
@@ -1198,7 +1199,7 @@ Result<Upload> upload_bytes(net::Transport& t, const backend::Backend& b, const 
         return std::unexpected(Error{ErrCode::Internal, std::format("{} states no upload steps", b.id()), "this is a bug in the rows"});
     Upload u;
     u.file  = std::string(file_name);
-    u.bytes = bytes.size();
+    u.bytes = size;
     if (dry_run) {
         u.action = "planned";
         return u;
@@ -1208,15 +1209,19 @@ Result<Upload> upload_bytes(net::Transport& t, const backend::Backend& b, const 
         const auto& step = row->steps[i];
         auto        req  = plan_step(b, step, vars, answers);
         if (!req) return std::unexpected(req.error());
+        // The asset's bytes are streamed from the file (design §7.8): no copy
+        // in memory, so the platform's limit is the only one.
         if (step.body == "@file") {
             if (step.content_type.empty()) {
-                auto mp                      = net::multipart("file", std::string(file_name), bytes);
-                req->headers["Content-Type"] = mp.content_type;
-                req->body                    = std::move(mp.body);
+                auto frame                   = net::multipart_frame("file", file_name, digest);
+                req->headers["Content-Type"] = frame.content_type;
+                req->body                    = std::move(frame.head);
+                req->body_tail               = std::move(frame.tail);
             } else {
                 req->headers["Content-Type"] = std::string(step.content_type);
-                req->body                    = std::string(bytes);
+                req->body.clear();
             }
+            req->body_file = file.string();
         }
         auto sent = step.authed ? net::send_authed(t, token, *req) : net::send_plain(t, token, *req);
         if (!sent) return std::unexpected(sent.error());
@@ -1239,8 +1244,12 @@ Result<Upload> upload_bytes(net::Transport& t, const backend::Backend& b, const 
 
 namespace detail {
 
-Result<std::string> fetch_asset(net::Transport& t, const backend::Backend& b, const auth::ResolvedToken& token,
-                                std::string_view org, std::string_view repo, const AssetRef& ref) {
+Result<std::uint64_t> fetch_asset(net::Transport& t, const backend::Backend& b, const auth::ResolvedToken& token,
+                                  std::string_view org, std::string_view repo, const AssetRef& ref, const std::filesystem::path& to) {
+    const auto kept = [](Result<net::Downloaded> got) -> Result<std::uint64_t> {
+        if (!got) return std::unexpected(got.error());
+        return got->bytes;
+    };
     if (ref.draft) {
         auto req = b.asset_content(Vars{{"owner", std::string(org)}, {"repo", std::string(repo)}, {"asset_id", ref.id}});
         if (!req) return std::unexpected(Error{ErrCode::Unsupported, std::format("{} has no route for a draft asset's bytes", b.id()),
@@ -1252,19 +1261,17 @@ Result<std::string> fetch_asset(net::Transport& t, const backend::Backend& b, co
             const auto loc = first->header("Location");
             if (loc.empty()) return std::unexpected(Error{ErrCode::Remote, "the draft asset redirected without naming where", "retry"});
             backend::Request dl{.method = "GET", .url = loc, .follow_redirects = true};
-            auto file = net::send_plain(t, token, dl);
-            if (!file) return std::unexpected(file.error());
-            if (!file->body_complete) return std::unexpected(Error{ErrCode::Remote, "truncated download", "retry"});
-            return std::move(file->body);
+            return kept(net::download_plain(t, token, dl, to));
         }
-        return std::move(first->body);
+        if (!first->body_complete) return std::unexpected(Error{ErrCode::Remote, "truncated download", "retry"});
+        std::ofstream out(to, std::ios::binary | std::ios::trunc);
+        out.write(first->body.data(), static_cast<std::streamsize>(first->body.size()));
+        if (!out) return std::unexpected(Error{ErrCode::Usage, std::format("cannot write {}", to.string()), "free some room in the temporary directory"});
+        return static_cast<std::uint64_t>(first->body.size());
     }
     if (ref.url.empty()) return std::unexpected(Error{ErrCode::Remote, "the asset states no download url", "gitany asset list"});
     backend::Request dl{.method = "GET", .url = ref.url, .follow_redirects = true};
-    auto file = net::send_plain(t, token, dl);
-    if (!file) return std::unexpected(file.error());
-    if (!file->body_complete) return std::unexpected(Error{ErrCode::Remote, "truncated download", "retry"});
-    return std::move(file->body);
+    return kept(net::download_plain(t, token, dl, to));
 }
 
 } // namespace detail
@@ -1278,17 +1285,17 @@ Result<Upload> asset_upload(net::Transport& t, const backend::Backend& b, const 
                             std::string_view repo, std::string_view tag, const std::filesystem::path& path,
                             bool dry_run = false, AssetUploadOptions opts = {}) {
     if (auto ok = need(b, backend::Op::asset_upload); !ok) return std::unexpected(ok.error());
+    // The file is hashed and sent from disk, never held whole: an asset is
+    // bounded by the platform, not by gitany (design §7.8; the 256 MiB cap of
+    // 2026.12.3 refused eleven of xlings-res's assets).
     auto length = file_bytes(path);
     if (!length) return std::unexpected(length.error());
-    if (*length > static_cast<std::uint64_t>(net::max_body_bytes))
-        return std::unexpected(Error{ErrCode::Usage, std::format("{} is {} bytes; an asset is at most {} bytes", path.string(), *length, net::max_body_bytes),
-                                    "a larger file goes up through the platform's own release page"});
-    auto bytes = read_file(path);
-    if (!bytes) return std::unexpected(bytes.error());
     const std::string file_name = std::filesystem::path(os::fs::generic(path)).filename().string();
-    if (file_name.empty() || bytes->empty())
+    if (file_name.empty() || *length == 0)
         return std::unexpected(Error{ErrCode::Usage, std::format("{} is empty or has no name", path.string()), "pass the path of the asset to upload"});
-    const auto local_digest = sha256::hash(*bytes).hex();
+    const auto hashed = sha256::hash_file(path);
+    if (!hashed) return std::unexpected(Error{ErrCode::Usage, std::format("{} cannot be read", path.string()), "pass a readable file"});
+    const auto local_digest = hashed->hex();
 
     // The release and its assets: a draft is read by id, a published one by tag.
     bool        draft = false;
@@ -1315,14 +1322,14 @@ Result<Upload> asset_upload(net::Transport& t, const backend::Backend& b, const 
     }
 
     if (!existing) {
-        auto up = upload_bytes(t, b, token, org, repo, tag, release_id, file_name, *bytes, dry_run);
+        auto up = upload_bytes(t, b, token, org, repo, tag, release_id, file_name, path, *length, local_digest, dry_run);
         if (up) up->action = "uploaded";
         return up;
     }
     if (!existing->digest.empty() && existing->digest == local_digest) {
         Upload u;
         u.file    = file_name;
-        u.bytes   = bytes->size();
+        u.bytes   = *length;
         u.url     = existing->url;
         u.action  = "unchanged";
         return u;
@@ -1342,7 +1349,7 @@ Result<Upload> asset_upload(net::Transport& t, const backend::Backend& b, const 
     if (dry_run) {
         Upload u;
         u.file    = file_name;
-        u.bytes   = bytes->size();
+        u.bytes   = *length;
         u.url     = existing->url;
         u.action  = "replaced";
         u.previous_digest = existing->digest;
@@ -1350,24 +1357,31 @@ Result<Upload> asset_upload(net::Transport& t, const backend::Backend& b, const 
     }
 
     // Back up the old bytes before anything is deleted.
-    std::string backup_path;
-    std::string backup;
+    // The old bytes go to a private file under the temporary directory, streamed.
+    std::string   backup_path;
+    std::uint64_t backup_bytes = 0;
+    std::string   backup_digest;
     if (opts.backup) {
-        auto old = detail::fetch_asset(t, b, token, org, repo, *existing);
-        if (!old)
+        backup_path = (std::filesystem::temp_directory_path() / std::format("gitany-backup-{}-{}", std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()), file_name)).string();
+        {
+            std::ofstream touch(backup_path, std::ios::binary | std::ios::trunc);
+        }
+        std::error_code ec;
+        std::filesystem::permissions(backup_path, std::filesystem::perms::owner_read | std::filesystem::perms::owner_write, std::filesystem::perm_options::replace, ec);
+        auto old = detail::fetch_asset(t, b, token, org, repo, *existing, backup_path);
+        if (!old) {
+            std::filesystem::remove(backup_path, ec);
             return std::unexpected(Error{ErrCode::Conflict,
                 std::format("asset '{}' exists but its old bytes cannot be read ({}); nothing was replaced", file_name, old.error().message),
                 "the old bytes stay reachable; use --no-backup to accept that they will not be recoverable"});
-        backup = std::move(*old);
-        if (!existing->digest.empty() && sha256::hash(backup).hex() != existing->digest)
+        }
+        backup_bytes  = *old;
+        backup_digest = sha256::hash_file(backup_path).transform([](const auto& d) { return d.hex(); }).value_or("");
+        if (!existing->digest.empty() && backup_digest != existing->digest) {
+            std::filesystem::remove(backup_path, ec);
             return std::unexpected(Error{ErrCode::Verify, std::format("the backup of '{}' does not match the platform's digest; nothing was replaced", file_name),
                                           "read the asset with gitany asset list, then retry"});
-        backup_path = (std::filesystem::temp_directory_path() / std::format("gitany-backup-{}-{}", std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()), file_name)).string();
-        std::ofstream out(backup_path, std::ios::binary | std::ios::trunc);
-        out.write(backup.data(), static_cast<std::streamsize>(backup.size()));
-        out.close();
-        std::error_code ec;
-        std::filesystem::permissions(backup_path, std::filesystem::perms::owner_read | std::filesystem::perms::owner_write, std::filesystem::perm_options::replace, ec);
+        }
     }
 
     // Re-list once, so the delete names the id the decision saw.
@@ -1389,14 +1403,14 @@ Result<Upload> asset_upload(net::Transport& t, const backend::Backend& b, const 
                                       "read it again, then repeat the replace"});
 
     auto rollback = [&](const backend::Error& failure) -> Result<Upload> {
-        if (backup.empty()) {
+        if (backup_bytes == 0) {
             if (!backup_path.empty()) std::filesystem::remove(backup_path);
             Error e = failure;
             e.uncertain = true;
             e.message += std::format("; --no-backup: the old bytes are NOT recoverable");
             return std::unexpected(e);
         }
-        auto restored = upload_bytes(t, b, token, org, repo, tag, release_id, file_name, backup);
+        auto restored = upload_bytes(t, b, token, org, repo, tag, release_id, file_name, backup_path, backup_bytes, backup_digest);
         if (restored) {
             if (!backup_path.empty()) std::filesystem::remove(backup_path);
             Error e = failure;
@@ -1417,7 +1431,7 @@ Result<Upload> asset_upload(net::Transport& t, const backend::Backend& b, const 
     auto deleted = net::send_authed(t, token, *del);
     if (!deleted) return rollback(deleted.error());
 
-    auto up = upload_bytes(t, b, token, org, repo, tag, release_id, file_name, *bytes);
+    auto up = upload_bytes(t, b, token, org, repo, tag, release_id, file_name, path, *length, local_digest);
     if (!up) return rollback(up.error());
 
     // Verify the new bytes: the platform's digest when it states one, else a download.
@@ -1428,8 +1442,11 @@ Result<Upload> asset_upload(net::Transport& t, const backend::Backend& b, const 
     }
     bool ok = !check->digest.empty() ? check->digest == local_digest : false;
     if (check->digest.empty()) {
-        auto downloaded = detail::fetch_asset(t, b, token, org, repo, *check);
-        ok = downloaded && sha256::hash(*downloaded).hex() == local_digest;
+        const auto scratch    = detail::scratch_file("readback");
+        auto       downloaded = detail::fetch_asset(t, b, token, org, repo, *check, scratch);
+        ok = downloaded && sha256::hash_file(scratch).transform([](const auto& d) { return d.hex(); }).value_or("") == local_digest;
+        std::error_code ec;
+        std::filesystem::remove(scratch, ec);
     }
     if (!ok) {
         Error e{ErrCode::Verify, std::format("the replaced '{}' does not match the local bytes", file_name), "check the uploaded file"};
@@ -1438,7 +1455,7 @@ Result<Upload> asset_upload(net::Transport& t, const backend::Backend& b, const 
     if (!backup_path.empty()) std::filesystem::remove(backup_path);
     up->action = "replaced";
     up->previous_digest = existing->digest;
-    up->previous_bytes  = backup.size();
+    up->previous_bytes  = backup_bytes;
     return up;
 }
 

@@ -1304,6 +1304,7 @@ struct EventTransport final : net::Transport {
     net::Transport& inner;
     Invocation&     inv;
     explicit EventTransport(net::Transport& i, Invocation& in) : inner(i), inv(in) {}
+    bool streams_body_file() const override { return inner.streams_body_file(); }
     backend::Result<net::Downloaded> download(const backend::Request& r, const std::filesystem::path& to) override {
         auto           out = inner.download(r, to);
         nlohmann::json f;

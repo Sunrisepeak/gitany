@@ -1113,6 +1113,11 @@ struct Request {
     std::string                        url;
     std::map<std::string, std::string> headers;
     std::string                        body;
+    // An asset's bytes streamed from a file (design §7.8), never held whole:
+    // the request's body is `body`, then the file's bytes, then `body_tail`
+    // (a multipart's part head and closing boundary). Empty = no file.
+    std::string                        body_file;
+    std::string                        body_tail;
     // A redirect re-sends every header, a credential included, to whatever
     // host the Location names (tinyhttps copies the request). So it is off
     // unless the request carries no credential and a CDN hop is normal
