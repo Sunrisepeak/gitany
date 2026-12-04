@@ -31,7 +31,9 @@ import gitany.sanitize;
 
 export namespace gitany::backend {
 
-enum class ErrCode { Auth, RateLimit, Remote, Verify, Config, Usage, NotFound, Conflict, Internal, Unsupported };
+// Timeout: a bound of gitany's own ran out (the command's deadline, a wait's
+// limit), exit 5 as a remote failure is, told apart so a caller can rerun.
+enum class ErrCode { Auth, RateLimit, Remote, Verify, Config, Usage, NotFound, Conflict, Internal, Unsupported, Timeout };
 
 // A failure: its class, what happened, what to do next, and the facts an agent
 // branches on. `http` is the status the platform answered (0: no response),

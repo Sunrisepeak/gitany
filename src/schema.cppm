@@ -52,6 +52,9 @@ struct Verb {
     bool             needs_repo  = true;  // -R applies
     std::span<const Arg> args;
     std::span<const Opt> opts;
+    // It moves a file or waits by design (an upload, a download, a watch): the
+    // default deadline of a CI run (120 s) does not apply, its idle bound does.
+    bool                 long_running = false;
 };
 
 struct Noun {
@@ -202,11 +205,11 @@ inline constexpr std::array release_verbs{
 };
 
 inline constexpr std::array asset_verbs{
-    Verb{"upload", backend::Op::none, "upload files to the release at --tag (ensured: the same name and digest is unchanged; --replace overwrites)", "upload", Flow::asset_upload, false, true, true, files_arg_only, asset_upload_opts},
-    Verb{"verify", backend::Op::none, "download the release's assets and compare them with --manifest", "verify", Flow::asset_verify, false, false, true, none_arg, asset_verify_opts},
+    Verb{"upload", backend::Op::none, "upload files to the release at --tag (ensured: the same name and digest is unchanged; --replace overwrites)", "upload", Flow::asset_upload, false, true, true, files_arg_only, asset_upload_opts, true},
+    Verb{"verify", backend::Op::none, "download the release's assets and compare them with --manifest", "verify", Flow::asset_verify, false, false, true, none_arg, asset_verify_opts, true},
     Verb{"list", backend::Op::assets_list, "the release's assets", "asset[]", Flow::op, false, false, true, none_arg, tag_opt_only},
     Verb{"download", backend::Op::none, "download <file> of the release (no credential on the download)", "action", Flow::asset_download, false, false, true,
-         file_arg_only, asset_download_opts},
+         file_arg_only, asset_download_opts, true},
     Verb{"delete", backend::Op::none, "delete <file> from the release (listed first: a missing one is reported)", "action", Flow::asset_delete, true, true, true,
          file_arg_only, tag_opt_only},
 };
@@ -219,7 +222,7 @@ inline constexpr std::array pr_verbs{
     Verb{"comment", backend::Op::pr_comment, "comment (--body or --body-file)", "action", Flow::op, false, true, true, number_arg_only, comment_opts},
     Verb{"comments", backend::Op::pr_comments, "the comments", "comment[]", Flow::op, false, false, true, number_arg_only, list_opts},
     Verb{"labels", backend::Op::pr_labels, "add the labels (--labels a,b)", "action", Flow::op, false, true, true, number_arg_only, labels_opt_only},
-    Verb{"merge", backend::Op::pr_merge, "merge the pull request (--method picks the way; a draft, a conflict or a moved head is refused before the merge)", "action", Flow::op, true, true, true, number_arg_only, pr_merge_opts},
+    Verb{"merge", backend::Op::pr_merge, "merge the pull request (--method picks the way; a draft, a conflict or a moved head is refused before the merge)", "action", Flow::op, true, true, true, number_arg_only, pr_merge_opts, true},
     Verb{"close", backend::Op::pr_close, "close the pull request", "action", Flow::op, true, true, true, number_arg_only, none_opt},
     Verb{"reopen", backend::Op::pr_reopen, "reopen the pull request", "action", Flow::op, false, true, true, number_arg_only, none_opt},
     Verb{"files", backend::Op::pr_files, "the files the pull request changes", "file[]", Flow::op, false, false, true, number_arg_only, list_opts},
@@ -277,7 +280,7 @@ inline constexpr std::array run_verbs{
     Verb{"cancel", backend::Op::run_cancel, "cancel a run", "action", Flow::op, true, true, true, id_arg_only, none_opt},
     Verb{"retry", backend::Op::run_retry, "run it again (--failed: only the jobs that did not pass)", "action", Flow::run_retry, false, true, true, id_arg_only,
          run_retry_opts},
-    Verb{"logs", backend::Op::run_logs, "the run's log, raw bytes (no envelope)", "raw", Flow::op, false, false, true, id_arg_only, none_opt},
+    Verb{"logs", backend::Op::run_logs, "the run's log, raw bytes (no envelope)", "raw", Flow::op, false, false, true, id_arg_only, none_opt, true},
     Verb{"artifacts", backend::Op::run_artifacts, "the run's artifacts", "artifact[]", Flow::op, false, false, true, id_arg_only, none_opt},
 };
 inline constexpr std::array workflow_verbs{

@@ -49,6 +49,71 @@ public:
 // read as truncated and reported as such, never hashed from half its bytes.
 inline constexpr std::int64_t max_body_bytes = 256ll * 1024 * 1024;
 
+// --- the command's deadline (design §7.4) -------------------------------------------------------
+//
+// One bound for the whole command, `--timeout` / GITANY_TIMEOUT: when it passes,
+// every request in flight is abandoned through tinyhttps's stop token and every
+// later one is refused at once, so a pool's workers end too. It is apart from
+// the per-read bound (`[http] timeout`), which a transfer that keeps moving
+// never meets.
+struct Deadline {
+    std::stop_source                 source;
+    std::chrono::seconds             limit{0};
+    std::mutex                       mutex;
+    std::condition_variable_any      wake;
+    bool                             done = false;
+    // Declared last, destroyed first: its stop ends the wait, then it joins.
+    std::optional<std::jthread>      watch;
+};
+
+inline Deadline& deadline() {
+    static Deadline d;
+    return d;
+}
+
+// The token every send carries; never stopped while no deadline is armed.
+inline std::stop_token command_stop() { return deadline().source.get_token(); }
+
+inline bool deadline_passed() { return deadline().source.stop_requested(); }
+
+// Arms the deadline once; a second call, or a limit of 0, changes nothing.
+inline void arm_deadline(std::chrono::seconds limit) {
+    auto& d = deadline();
+    if (limit.count() <= 0 || d.watch) return;
+    d.limit = limit;
+    d.watch.emplace([&d, limit](std::stop_token own) {
+        std::unique_lock lock(d.mutex);
+        if (!d.wake.wait_for(lock, own, limit, [&d] { return d.done; }) && !own.stop_requested()) d.source.request_stop();
+    });
+}
+
+// Ends the watch at the command's end, so the process does not wait for it.
+inline void disarm_deadline() {
+    auto& d = deadline();
+    if (!d.watch) return;
+    {
+        std::lock_guard lock(d.mutex);
+        d.done = true;
+    }
+    d.wake.notify_all();
+    d.watch.reset();
+}
+
+inline backend::Error deadline_error(std::string_view what) {
+    return backend::Error{backend::ErrCode::Timeout,
+                          std::format("{} — the command's deadline of {}s passed", what, deadline().limit.count()),
+                          "raise --timeout / GITANY_TIMEOUT, or 0 for none; a transfer is bounded by its idle time ([http] timeout) instead"};
+}
+
+// Waits `wait` unless the deadline passes first; false when it did.
+inline bool pause(std::chrono::milliseconds wait) {
+    std::mutex                  m;
+    std::condition_variable_any cv;
+    std::unique_lock            lock(m);
+    cv.wait_for(lock, command_stop(), wait, [] { return false; });
+    return !deadline_passed();
+}
+
 // The host of a URL as a send reads it — through the one parser, so a URL
 // that parser refuses (userinfo, a port that is not a number) has no host
 // here either, and a request to it is refused before that matters.
@@ -106,11 +171,25 @@ inline std::string spoken_permissions(const std::string& stated) {
 // same not_found a platform's is.
 inline backend::Error classify(const backend::Request& r, const backend::HttpResponseLike& out) {
     using backend::ErrCode;
-    const auto message = backend::jstr(backend::parse_json(out.body), "message");
+    const auto answer  = backend::parse_json(out.body);
+    const auto message = backend::jstr(answer, "message");
     backend::Error e;
     e.http    = out.status;
     e.message = std::format("{} {} -> {}", r.method, sanitize::redact_url(r.url), out.status);
     if (!message.empty()) e.message += std::format(": {}", message);
+    // GitHub states why it refused a request's content in `errors[].message`
+    // ("must be a collaborator", measured 2026-12-04 on a pull request create),
+    // where `message` says only "Validation Failed". Each is a short fact of the
+    // platform's; at most three, each bounded, all through the sanitizer.
+    if (answer.is_object() && answer.contains("errors") && answer["errors"].is_array()) {
+        int shown = 0;
+        for (const auto& item : answer["errors"]) {
+            const auto why = item.is_object() ? backend::jstr(item, "message") : std::string{};
+            if (why.empty() || shown == 3) continue;
+            e.message += std::format("{} {}", shown == 0 ? " —" : ";", sanitize::scrub(why.substr(0, 200)));
+            ++shown;
+        }
+    }
     const bool rate_limited_403 = out.status == 403 && out.header("X-RateLimit-Remaining") == "0";
     switch (out.status) {
     case 401:
@@ -202,8 +281,10 @@ public:
     // Verification off is a recorded degradation the CLI must announce (a
     // self-managed instance behind a private CA, the loopback fake in tests);
     // it is never the transport's own decision. `timeout` is the config's
-    // [http] timeout in seconds: the bound of one read and of the connect
-    // (0: the library's own, 10 s to connect and 60 s to read).
+    // [http] timeout in seconds: how long one read or write waits for progress
+    // (tinyhttps 0.3.7 bounds every recv and send with it, inside a TLS record
+    // too), and at most 10 s of it to connect (0: the library's own, 10 s to
+    // connect and 60 s to read).
     // `user_agent` is what every request names itself with — the CLI hands in
     // `gitany/<version>`, the transport does not know the program's version;
     // empty adds none.
@@ -263,8 +344,10 @@ public:
         const std::string client_key = r.ca_file + "\n" + proxy_url;
         auto&      client = clients[slot][client_key];
         if (!client) client.emplace(cfg);
+        if (deadline_passed()) return std::unexpected(deadline_error(std::format("{} {}", r.method, sanitize::redact_url(r.url))));
         const auto began = std::chrono::steady_clock::now();
-        auto       resp  = client->send(req);
+        auto       resp  = client->send(req, command_stop());
+        if (resp.cancelled) return std::unexpected(deadline_error(std::format("{} {}", r.method, sanitize::redact_url(r.url))));
 
         backend::HttpResponseLike out;
         out.status        = resp.statusCode;
@@ -417,12 +500,12 @@ backend::Result<backend::HttpResponseLike> send_authed(Transport& transport, con
             e.uncertain = maybe && !r.idempotent();
             out = std::unexpected(e);
         }
-        const bool retryable = !out && r.idempotent() && attempt < policy.retries &&
+        const bool retryable = !out && out.error().code != backend::ErrCode::Timeout && r.idempotent() && attempt < policy.retries &&
                                (out.error().http == 0 || out.error().http == 408 || out.error().http == 429 || out.error().http >= 500);
         if (!retryable) return out;
         const auto wait = detail::backoff_for(policy, attempt, out.error());
         if (policy.on_retry) policy.on_retry(r, out.error(), attempt + 1, wait);
-        std::this_thread::sleep_for(wait);
+        if (!pause(wait)) return std::unexpected(deadline_error(std::format("{} {}", r.method, sanitize::redact_url(r.url))));
     }
 }
 

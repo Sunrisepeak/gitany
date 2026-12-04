@@ -45,7 +45,8 @@ std::vector<env_entry> clean_env() {
                                {"GITANY_TOKEN", std::nullopt}, {"GITANY_PLATFORM", std::nullopt}, {"GITANY_HOST", std::nullopt},
                                {"GITANY_OUTPUT_FORMAT", std::nullopt}, {"GITANY_TLS_VERIFY", std::nullopt}, {"GITANY_PARALLEL", std::nullopt},
                                {"GITANY_CONFIG", std::nullopt}, {"GITANY_HOME", std::nullopt}, {"GITANY_NO_HISTORY", std::nullopt},
-                               {"CI", std::nullopt}, {"NO_COLOR", std::nullopt},
+                               {"CI", std::nullopt}, {"NO_COLOR", std::nullopt}, {"GITANY_TIMEOUT", std::nullopt},
+                               {"GITANY_HTTP_TIMEOUT", std::nullopt}, {"GITANY_HTTP_RETRIES", std::nullopt},
                                {"HTTPS_PROXY", std::nullopt}, {"https_proxy", std::nullopt}, {"ALL_PROXY", std::nullopt},
                                {"all_proxy", std::nullopt}, {"NO_PROXY", std::nullopt}, {"no_proxy", std::nullopt}};
     for (const std::string_view platform : {"GITHUB", "GITLAB", "GITEE", "GITCODE"}) {
@@ -599,8 +600,17 @@ E2E cli{"cli", [] {
         auto        env = config_env(dir);
         auto list = run({"config", "list"}, env);
         expect(fatal(e2e::succeeded(list))) << show(list);
-        expect(mentions(list, "output.format\thuman\tconfig")) << show(list);
-        expect(mentions(list, "defaults.limit\t30\tconfig")) << show(list);
+        // a value the file does not state is the built-in default, and says so (gitany#20, G5)
+        expect(mentions(list, "output.format\thuman\tdefault")) << show(list);
+        expect(mentions(list, "defaults.limit\t30\tdefault")) << show(list);
+        expect(mentions(list, "http.timeout\t30\tdefault")) << show(list);
+        // every [http] and [defaults] number has an environment name (gitany#20, G1)
+        auto with_env = env;
+        with_env.push_back({"GITANY_HTTP_TIMEOUT", "7"});
+        with_env.push_back({"GITANY_TIMEOUT", "90"});
+        auto from_env = run({"config", "list"}, with_env);
+        expect(mentions(from_env, "http.timeout\t7\tenvironment")) << show(from_env);
+        expect(mentions(from_env, "defaults.timeout\t90\tenvironment")) << show(from_env);
         auto get = run({"config", "get", "output.format"}, env);
         expect(fatal(e2e::succeeded(get))) << show(get);
         expect(eq(get.out, "human\n")) << show(get);
@@ -610,6 +620,7 @@ E2E cli{"cli", [] {
         expect(eq(document(run({"config", "get", "output.format"}, env))["data"]["value"], "json"));
         expect(fatal(e2e::succeeded(run({"config", "set", "defaults.limit", "7"}, env))));
         expect(mentions(run({"config", "get", "defaults.limit"}, env), "7"));
+        expect(mentions(run({"config", "list", "--output-format", "human"}, env), "defaults.limit\t7\tconfig")) << "a stated value is the config's";
         expect(fatal(e2e::succeeded(run({"config", "set", "http.tls_verify", "false"}, env))));
         expect(mentions(run({"config", "get", "http.tls_verify"}, env), "false"));
         expect(mentions(run({"config", "list"}, env), "degraded: TLS certificate verification is OFF"));

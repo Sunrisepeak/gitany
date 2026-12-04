@@ -103,8 +103,16 @@ struct Settings {
     long        limit         = 30;
     long        parallel      = 4;
     long        max_pages     = 100;
-    long        timeout_s     = 300;
+    // [http] timeout: how long one read or write waits for progress. 300 until
+    // 2026.12.4.1, when it bounded nothing inside a TLS record (tinyhttps#28)
+    // and one stalled read could hold a job for twenty minutes with the retries.
+    long        timeout_s     = 30;
     long        retries       = 3;
+    // [defaults] timeout: the whole command's bound, seconds; 0 = none.
+    long        deadline_s    = 0;
+    // The keys the file states, "table.key": `config list` says `config` for
+    // these and `default` for the rest.
+    std::set<std::string> stated;
     bool        tls_verify    = true;
     std::string proxy;         // [http] proxy; env HTTPS_PROXY/ALL_PROXY wins
     std::string no_proxy;      // [http] no_proxy; env NO_PROXY wins
@@ -150,8 +158,9 @@ inline constexpr KeyInfo config_keys[] = {
     {"defaults", "limit", "integer", "30", "", "the default --limit of a list (0 = all pages)"},
     {"defaults", "max_pages", "integer", "100", "", "the most pages a list reads"},
     {"defaults", "parallel", "integer", "4", "GITANY_PARALLEL", "the default --parallel of the pool"},
-    {"http", "timeout", "integer", "300", "", "a command's total budget, seconds"},
-    {"http", "retries", "integer", "3", "", "idempotent retries on 408/429/5xx"},
+    {"defaults", "timeout", "integer", "0", "GITANY_TIMEOUT", "the whole command's bound, seconds (--timeout); 0 = none, and 120 under CI for a command that moves no file"},
+    {"http", "timeout", "integer", "30", "GITANY_HTTP_TIMEOUT", "how long one read or write waits for progress, seconds (at most 10 of it to connect)"},
+    {"http", "retries", "integer", "3", "GITANY_HTTP_RETRIES", "idempotent retries on 408/429/5xx and on a read that timed out"},
     {"http", "tls_verify", "boolean", "true", "GITANY_TLS_VERIFY", "certificate verification; off is a recorded degradation"},
     {"http", "proxy", "string", "", "HTTPS_PROXY", "the proxy (http, https, socks5, socks5h); HTTPS_PROXY/ALL_PROXY win"},
     {"http", "no_proxy", "string", "", "NO_PROXY", "hosts that bypass the proxy: a host, a domain suffix, *"},
@@ -256,6 +265,7 @@ inline void parse_settings(const toml::table& tbl, ParsedConfig& out) {
             }
             const std::string type(info->type);
             Settings&         s = out.settings;
+            s.stated.insert(std::format("{}.{}", table, key));
             const auto set_long = [&](long& slot) {
                 if (const auto* v = value.as_integer()) slot = static_cast<long>(v->get());
                 else out.errors.push_back(std::format("[{}]: '{}' is not an integer", table, key));
@@ -282,6 +292,7 @@ inline void parse_settings(const toml::table& tbl, ParsedConfig& out) {
             if (table == "defaults" && key == "limit") set_long(s.limit);
             else if (table == "defaults" && key == "max_pages") set_long(s.max_pages);
             else if (table == "defaults" && key == "parallel") set_long(s.parallel);
+            else if (table == "defaults" && key == "timeout") set_long(s.deadline_s);
             else if (table == "http" && key == "timeout") set_long(s.timeout_s);
             else if (table == "http" && key == "retries") set_long(s.retries);
             else if (table == "http" && key == "tls_verify") {

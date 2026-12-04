@@ -402,6 +402,38 @@ E2E replay{"replay", [] {
         expect(eq(by_token(platform.requests(), flaky_write).size(), std::size_t{1})) << "a POST is sent once";
     };
 
+    "a platform that stalls ends at the command's deadline: kind timeout, exit 5, nothing retried past it"_test = [&] {
+        if (platform.base.empty()) skip(platform.why_not());
+        const auto dir = platform.dir("stall");
+        const std::string stall = "STALLAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        const auto began = std::chrono::steady_clock::now();
+        auto r = platform.gitcode({"tag", "list", "-R", "o/r", "--json", "--timeout", "2"}, dir, stall);
+        const auto took = std::chrono::steady_clock::now() - began;
+        expect(fatal(e2e::exited(r, 5))) << show(r);
+        expect(eq(document(r)["error"]["kind"], "timeout")) << show(r);
+        expect(mentions(r, "deadline of 2s")) << show(r);
+        expect(took < std::chrono::seconds{12}) << "the 30 s stall was cut at the deadline";
+        // GITANY_TIMEOUT is the same bound, from the environment
+        auto e = platform.gitcode({"tag", "list", "-R", "o/r", "--json"}, dir, stall, {{"GITANY_TIMEOUT", "2"}});
+        expect(fatal(e2e::exited(e, 5))) << show(e);
+        expect(eq(document(e)["error"]["kind"], "timeout")) << show(e);
+    };
+
+    "a listed asset whose download answers 404 is not_found (7), never a digest mismatch"_test = [&] {
+        if (platform.base.empty()) skip(platform.why_not());
+        const auto dir = platform.dir("gone");
+        {
+            std::ofstream m(dir / "manifest.json");
+            m << std::format(R"({{"file":"gone.tar.gz","sha256":"{}"}})", gitany::sha256::hash(payload).hex());
+        }
+        auto r = platform.gitcode({"asset", "verify", "-R", "o/r", "--tag", "v9", "--manifest", "manifest.json", "--json"}, dir);
+        expect(fatal(e2e::exited(r, 7))) << show(r);
+        const auto row = document(r)["data"]["rows"][0];
+        expect(eq(row["match"], false));
+        expect(eq(row["actual"], "")) << "nothing was hashed";
+        expect(eq(row["error"]["http"], 404)) << show(r);
+    };
+
     "verify downloads the asset through the CDN hop, with no credential on the download"_test = [&] {
         if (platform.base.empty()) skip(platform.why_not());
         const auto dir = platform.dir("verify");

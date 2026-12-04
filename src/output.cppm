@@ -481,7 +481,7 @@ inline nlohmann::json data_schema(std::string_view shape) {
 inline nlohmann::json envelope_schema(std::string_view shape) {
     nlohmann::json kind;
     kind["type"] = "string";
-    kind["enum"] = {"usage", "config", "auth", "rate_limit", "remote", "not_found", "conflict", "verify", "internal", "unsupported"};
+    kind["enum"] = {"usage", "config", "auth", "rate_limit", "remote", "not_found", "conflict", "verify", "internal", "unsupported", "timeout"};
     nlohmann::json exit_codes;
     exit_codes["type"] = "integer";
     exit_codes["enum"] = {1, 2, 3, 4, 5, 6, 7, 8};
@@ -618,6 +618,7 @@ inline std::string kind_name(backend::ErrCode code) {
     case backend::ErrCode::Conflict: return "conflict";
     case backend::ErrCode::Internal: return "internal";
     case backend::ErrCode::Unsupported: return "unsupported";
+    case backend::ErrCode::Timeout:  return "timeout";
     }
     return "internal";
 }

@@ -276,7 +276,10 @@ inline backend::Result<std::vector<const config::Account*>> pool(std::span<const
         if (scoped.empty())
             return std::unexpected(backend::Error{backend::ErrCode::Config,
                                                  std::format("no account for {}{}", backend_id, host.empty() ? "" : "/" + std::string(host)),
-                                                 "run `gitany auth add <name> --platform " + std::string(backend_id) + "`"});
+                                                 std::format("set GITANY_TOKEN_{}, or run `gitany auth add <name> --platform {}`",
+                                                             std::string(backend_id) | std::views::transform([](char c) { return static_cast<char>(std::toupper(c)); })
+                                                                 | std::ranges::to<std::string>(),
+                                                             backend_id)});
         return scoped;
     }
     const config::Pool* p = nullptr;

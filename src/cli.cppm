@@ -61,6 +61,8 @@ struct Invocation {
     bool           silent   = false; // api --silent: nothing printed, the exit code is the answer
     bool           include  = false; // api --include: the status line and the headers before the body
     bool           raw_answer = false; // a byte stream was the answer (run logs, auth token): no envelope follows it
+    long           deadline_s = 0;     // the whole command's bound, seconds; 0 = none (design §7.4)
+    bool           deadline_stated = false; // --timeout, GITANY_TIMEOUT or the config named one, 0 included
     std::filesystem::path home; // the tool's directory (GITANY_HOME / ~/.gitany), for what is kept
     std::vector<std::string> secrets;
 
@@ -558,6 +560,9 @@ void learn(Invocation& inv, const Resolved& r, const core::OpResult& res, long l
 // flow, the data.
 void run_verb(Invocation& inv, Context& ctx, const schema::Noun& noun, const schema::Verb& verb, const cl::ParsedArgs& p) {
     inv.meta.command = schema::command_name(noun.name, verb.name);
+    // A CI run that states no bound gets one, unless the verb moves a file or
+    // waits by design: a stalled platform then costs two minutes, not the job.
+    if (inv.ci && !inv.deadline_stated && !verb.long_running) net::arm_deadline(std::chrono::seconds{120});
     Scoped           h(ctx.log, inv, inv.meta.command);
     const auto       positionals = p.positionals;
     // a required option, refused before the account and before any request
@@ -882,7 +887,14 @@ void run_verb(Invocation& inv, Context& ctx, const schema::Noun& noun, const sch
         if (!v) return report(inv, v.error());
         set_data(inv, "verify", v->json());
         inv.meta.target = {{"owner", tgt.owner}, {"repo", tgt.repo}, {"tag", p.value("tag").value_or("")}};
-        if (!v->all_match()) inv.exit_code = 6;
+        // A mismatch is 6; a row that could not be read was not compared, and
+        // its class decides (7 for a missing asset, 5 for a failed download),
+        // unless a real mismatch is in the same report (design §5.2's order).
+        if (!v->all_match()) {
+            const bool mismatch = std::ranges::any_of(v->rows, [](const auto& r) { return !r.match && !r.error; });
+            const auto failed   = std::ranges::find_if(v->rows, [](const auto& r) { return r.error.has_value(); });
+            inv.exit_code = mismatch || failed == v->rows.end() ? 6 : core::exit_code(*failed->error);
+        }
         return;
     }
     case schema::Flow::asset_download: {
@@ -1305,6 +1317,18 @@ bool begin(Invocation& inv, const Context& ctx, const cl::ParsedArgs& p, bool ra
     inv.silent       = p.is_flag_set("silent");
     inv.include      = p.is_flag_set("include") && inv.format != output::Format::json && inv.format != output::Format::ndjson;
     inv.ci           = inv.ci || p.is_flag_set("ci");
+    // The whole command's bound (design §7.4): --timeout > GITANY_TIMEOUT >
+    // [defaults] timeout; a CI run's default is armed by the verb (run_verb),
+    // which knows whether it moves a file.
+    if (auto t = p.value("timeout")) {
+        if (t->empty() || t->find_first_not_of("0123456789") != std::string::npos) {
+            report(inv, {backend::ErrCode::Usage, std::format("--timeout takes a number of seconds, not '{}'", *t), "pass --timeout N (0: no bound)"});
+            return false;
+        }
+        inv.deadline_s = std::stol(*t);
+        inv.deadline_stated = true;
+    }
+    if (inv.deadline_s > 0) net::arm_deadline(std::chrono::seconds{inv.deadline_s});
     inv.log_ndjson   = p.value("log-format").value_or("human") == "ndjson";
     inv.time_format  = p.value("time-format").value_or(ctx.settings.time_format);
     inv.color        = ctx.settings.color == "always" || (ctx.settings.color == "auto" && output::stdout_is_tty() && !ctx.env.contains("NO_COLOR") && !p.is_flag_set("no-color"));
@@ -1809,14 +1833,15 @@ void flow_auth_token(Invocation& inv, Context& ctx, const cl::ParsedArgs& p) {
 
 void flow_config_list(Invocation& inv, const Context& ctx) {
     nlohmann::json rows = nlohmann::json::array();
-    const auto     source_of = [&](std::string_view env) -> std::string {
-        return env.empty() || !ctx.env.contains(std::string(env)) ? "config" : "environment";
-    };
+    // environment > config > default: what decided the value, as `config get` reads it
     const auto add = [&](std::string_view table, std::string_view key, std::string value, std::string_view env) {
         nlohmann::json x;
-        x["key"]    = std::format("{}.{}", table, key);
+        const auto     name = std::format("{}.{}", table, key);
+        x["key"]    = name;
         x["value"]  = std::move(value);
-        x["source"] = source_of(env);
+        x["source"] = !env.empty() && ctx.env.contains(std::string(env)) ? "environment"
+                      : ctx.settings.stated.contains(name)              ? "config"
+                                                                         : "default";
         rows.push_back(std::move(x));
     };
     const auto& s = ctx.settings;
@@ -1826,8 +1851,9 @@ void flow_config_list(Invocation& inv, const Context& ctx) {
     add("defaults", "limit", std::to_string(s.limit), "");
     add("defaults", "max_pages", std::to_string(s.max_pages), "");
     add("defaults", "parallel", std::to_string(s.parallel), "GITANY_PARALLEL");
-    add("http", "timeout", std::to_string(s.timeout_s), "");
-    add("http", "retries", std::to_string(s.retries), "");
+    add("defaults", "timeout", std::to_string(s.deadline_s), "GITANY_TIMEOUT");
+    add("http", "timeout", std::to_string(s.timeout_s), "GITANY_HTTP_TIMEOUT");
+    add("http", "retries", std::to_string(s.retries), "GITANY_HTTP_RETRIES");
     add("http", "tls_verify", s.tls_verify ? "true" : "false", "GITANY_TLS_VERIFY");
     set_data(inv, "raw", std::move(rows));
     if (inv.format == output::Format::human) {
@@ -1851,6 +1877,7 @@ void flow_config_get(Invocation& inv, const Context& ctx, const std::string& key
     else if (table == "defaults" && name == "limit") value = std::to_string(s.limit);
     else if (table == "defaults" && name == "max_pages") value = std::to_string(s.max_pages);
     else if (table == "defaults" && name == "parallel") value = std::to_string(s.parallel);
+    else if (table == "defaults" && name == "timeout") value = std::to_string(s.deadline_s);
     else if (table == "http" && name == "timeout") value = std::to_string(s.timeout_s);
     else if (table == "http" && name == "retries") value = std::to_string(s.retries);
     else if (table == "http" && name == "tls_verify") value = s.tls_verify ? "true" : "false";
@@ -2652,6 +2679,7 @@ cl::App build_app(Invocation& inv, Context& ctx) {
         .option(cl::Option("quiet").short_name('q').global(true).help("warnings off (errors stay)"))
         .option(cl::Option("no-color").global(true).help("no colour in human output"))
         .option(cl::Option("debug-tokens").global(true).help("release quarantined output instead of refusing it (refused in CI)"))
+        .option(cl::Option("timeout").global(true).takes_value().value_name("SECONDS").help("the whole command's bound (GITANY_TIMEOUT; 0: none; under CI 120 for a command that moves no file)"))
         .option(cl::Option("ci").global(true).help("state that this run is in CI: what a runner's logged output forbids is refused here too (--token, --debug-tokens, --allow-query-auth, GITANY_TLS_VERIFY=0)"));
 
     cl::App self_cmd("self");
@@ -3109,6 +3137,7 @@ int run(int argc, char* argv[]) {
     // platform and by number, a bounded set (design §6.6)
     std::vector<std::string> keys{"GITANY_TOKEN", "GITANY_PLATFORM", "GITANY_HOST", "GITANY_CONFIG", "GITANY_HOME", "HOME", "USERPROFILE", "CI",
                                   "GITANY_TLS_VERIFY", "GITANY_CA_FILE", "GITANY_NO_HISTORY", "GITANY_REPO", "GITANY_OUTPUT_FORMAT", "GITANY_PARALLEL", "NO_COLOR",
+                                  "GITANY_TIMEOUT", "GITANY_HTTP_TIMEOUT", "GITANY_HTTP_RETRIES",
                                   "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy", "NO_PROXY", "no_proxy"};
     for (const auto& key : keys)
         if (auto v = os::env::get(key); v && (!v->empty() || key == "CI")) env[key] = *v; // CI= (empty) is a CI too: the variable is what a runner sets
@@ -3214,7 +3243,22 @@ int run(int argc, char* argv[]) {
         }
         config_text = text.value_or("");
     }
-    const auto parsed = config::parse(config_text);
+    auto parsed = config::parse(config_text);
+    // Every [http] and [defaults] number has an environment name, read here
+    // (flag > env > config > default): a CI job sets them without a file.
+    for (const auto& [name, slot] : {std::pair<std::string_view, long*>{"GITANY_HTTP_TIMEOUT", &parsed.settings.timeout_s},
+                                     {"GITANY_HTTP_RETRIES", &parsed.settings.retries},
+                                     {"GITANY_TIMEOUT", &parsed.settings.deadline_s}}) {
+        const auto it = env.find(std::string(name));
+        if (it == env.end()) continue;
+        if (it->second.empty() || it->second.find_first_not_of("0123456789") != std::string::npos) {
+            err(inv, std::format("{}: '{}' is not a number of seconds; the config's value stays", name, it->second));
+            continue;
+        }
+        *slot = std::stol(it->second);
+    }
+    inv.deadline_s      = parsed.settings.deadline_s;
+    inv.deadline_stated = env.contains("GITANY_TIMEOUT") || parsed.settings.stated.contains("defaults.timeout");
     // an alias expands to gitany arguments only (design §3.5)
     auto expanded = expand_aliases(kept, parsed.aliases);
     if (!expanded) {
@@ -3315,6 +3359,7 @@ int run(int argc, char* argv[]) {
     auto app = build_app(inv, ctx);
     schema_root = &app;
     const int code = app.run(static_cast<int>(cargv.size()) - 1, cargv.data());
+    net::disarm_deadline();
     finish(inv);
     print(inv);
     return inv.exit_code != 0 ? inv.exit_code : code;

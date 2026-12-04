@@ -46,7 +46,8 @@ int exit_code(const Error& e) {
     case ErrCode::Usage:
     case ErrCode::Config:
     case ErrCode::Unsupported: return 2;
-    case ErrCode::Remote:   return 5;
+    case ErrCode::Remote:
+    case ErrCode::Timeout:  return 5;
     case ErrCode::NotFound: return 7;
     case ErrCode::Conflict: return 8;
     case ErrCode::Internal: return 1;
@@ -303,6 +304,10 @@ Result<nlohmann::json> parse(const backend::Backend& b, backend::Op op, std::str
     // a write the platform acknowledges with an empty body (a delete, a merge):
     // the status is the answer; nothing is read
     if (row->method != "GET" && body.find_first_not_of(" \t\r\n") == std::string_view::npos) return nlohmann::json::object();
+    // a write whose row maps no field reads nothing from the answer either: GitHub
+    // acknowledges added labels with the issue's whole label array (measured
+    // 2026-12-04), and the status is the answer
+    if (row->method != "GET" && row->fields.empty() && !list) return nlohmann::json::object();
     const auto j = backend::parse_json(body);
     if (j.is_discarded()) return std::unexpected(Error{ErrCode::Remote, "the platform's answer is not JSON", "retry"});
     const auto map_one = [&](const nlohmann::json& item) -> nlohmann::json {
@@ -1444,6 +1449,10 @@ struct VerifyRow {
     std::string expected_xxh64;
     std::string actual_xxh64;
     bool        match = false;
+    // The read failed: the asset is not listed, or its download did not answer
+    // with all its bytes. Nothing was hashed, so this is no mismatch (N11 of the
+    // xim-pkgindex design: a 404 body used to be hashed and called one).
+    std::optional<Error> error;
 };
 
 struct VerifyReport {
@@ -1462,6 +1471,8 @@ struct VerifyReport {
             x["expected"] = row.expected_sha256;
             x["actual"]   = row.actual_sha256;
             x["match"]    = row.match;
+            if (row.error) x["error"] = {{"kind", row.error->code == ErrCode::NotFound ? "not_found" : "remote"},
+                                         {"http", row.error->http}, {"message", row.error->message}};
             if (!row.expected_xxh64.empty() || !row.actual_xxh64.empty()) {
                 x["xxh64_expected"] = row.expected_xxh64;
                 x["xxh64_actual"]   = row.actual_xxh64;
@@ -1488,6 +1499,7 @@ Result<VerifyReport> asset_verify(net::Transport& t, const backend::Backend& b, 
         VerifyRow row{entry.file, entry.expected_sha256, "", entry.expected_xxh64, "", false};
         auto      ref = asset_ref(t, b, token, org, repo, tag, entry.file);
         if (!ref) {
+            row.error = ref.error();
             report.rows.push_back(std::move(row));
             continue;
         }
@@ -1511,6 +1523,8 @@ Result<VerifyReport> asset_verify(net::Transport& t, const backend::Backend& b, 
         dl.follow_redirects = true;
         auto file           = net::send_plain(t, token, dl);
         if (!file || !file->body_complete) {
+            row.error = file ? Error{ErrCode::Remote, std::format("the download of '{}' ended before its last byte", entry.file), "retry", file->status}
+                             : file.error();
             report.rows.push_back(std::move(row));
             continue;
         }
@@ -1824,6 +1838,11 @@ Result<std::string> run_step(net::Transport& t, const backend::Backend& b, const
             const ManifestEntry e{step.file, step.expected_sha256, step.expected_xxh64};
             auto v = asset_verify(t, b, token, step.org, step.repo, step.tag, std::span(&e, 1));
             if (!v) return std::unexpected(v.error());
+            if (!v->rows.empty() && v->rows.front().error) {
+                auto read = *v->rows.front().error;
+                read.message = "uploaded, but its read-back failed: " + read.message;
+                return std::unexpected(read);
+            }
             if (!v->all_match()) return std::unexpected(Error{ErrCode::Verify, "uploaded, verify mismatch", "check the built artifact"});
         }
         return up->action.empty() ? "uploaded" : up->action;
@@ -1831,6 +1850,7 @@ Result<std::string> run_step(net::Transport& t, const backend::Backend& b, const
     const ManifestEntry e{step.file, step.expected_sha256, step.expected_xxh64};
     auto                v = asset_verify(t, b, token, step.org, step.repo, step.tag, std::span(&e, 1));
     if (!v) return std::unexpected(v.error());
+    if (!v->rows.empty() && v->rows.front().error) return std::unexpected(*v->rows.front().error);
     if (!v->all_match()) return std::unexpected(Error{ErrCode::Verify, "sha256 mismatch", "check the published asset"});
     return "verified";
 }

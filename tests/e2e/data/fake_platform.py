@@ -16,7 +16,10 @@ POISON) names its upload target and its next page with a userinfo URL, the
 spelling two URL readers take as two hosts — and what a tired one does: a
 token that starts with RATELIMIT is answered 429 with Retry-After every time,
 one that starts with INVALID is answered 401, one that starts with FLAKY gets
-a 503 on its first request and succeeds after.
+a 503 on its first request and succeeds after, and one that starts with STALL
+is answered nothing for 30 s with the connection open (a platform that stalls).
+Release v9 lists an asset whose download answers 404, as GitCode did on
+2026-12-04 for an asset it had just listed.
 It does what GitHub does too (measured 2026-12-03): its shape under /api/v3
 answers 403 to a request that carries no User-Agent, whatever the token.
 
@@ -150,6 +153,10 @@ class Handler(BaseHTTPRequestHandler):
         if token.startswith("INVALID"):
             self.json_reply(401, {"message": "Unauthorized"})
             return True
+        if token.startswith("STALL"):
+            time.sleep(30)
+            self.json_reply(504, {"message": "too late"})
+            return True
         if token.startswith("FLAKY") and n == 1:
             self.json_reply(503, {"message": "upstream unavailable"})
             return True
@@ -234,6 +241,8 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(302, b"", headers={"Location": base + "/cdn/" + path[4:]})
         elif path.startswith("/log/"):  # the signed hop a run's log redirect names
             self.reply(200, ("log line one\nlog line two\ntoken: %s\n" % LAST_CRED).encode(), "text/plain")
+        elif path == "/cdn/gone.tar.gz":  # listed, and not there (GitCode, 2026-12-04)
+            self.json_reply(404, {"error_code": "NOT_PATH", "error_message": "path does not exist"})
         elif path.startswith("/cdn/"):
             self.reply(200, PAYLOAD, "application/octet-stream")
         # --- who the token is (every platform spells /user its own way)
@@ -371,12 +380,14 @@ class Handler(BaseHTTPRequestHandler):
             self.json_reply(200, [{"id": 3, "number": 1, "title": "v1.0", "state": "open", "due_on": "2026-12-31T00:00:00+08:00"}], h)
         elif "/releases/tags/" in path and method == "GET":
             tag = path.rsplit("/", 1)[1]
-            known = {"v1": (77, "Release one"), "v0": (76, "Release zero")}
+            known = {"v1": (77, "Release one"), "v0": (76, "Release zero"), "v9": (79, "Release nine")}
             if tag not in known:
                 self.json_reply(404, {"message": "Not Found Release"})
             else:
                 rid, name = known[tag]
                 assets = [{"id": 9, "name": "a.tar.gz", "size": len(PAYLOAD), "browser_download_url": base + "/dl/a.tar.gz"}]
+                if tag == "v9":
+                    assets = [{"id": 99, "name": "gone.tar.gz", "size": len(PAYLOAD), "browser_download_url": base + "/dl/gone.tar.gz"}]
                 with LOCK:
                     assets += list(GITCODE_UPLOADED)
                 self.json_reply(200, {"tag_name": tag, "id": rid, "name": name, "created_at": "2026-11-30T18:49:28+08:00",
