@@ -365,8 +365,11 @@ backend::Result<target::Target> resolve_target(Invocation& inv, const Context& c
 // The account for a scope (design §6.1) and its header. The scope's host is
 // the target's spelling of it: "" for a platform's own host, an override for
 // a self-managed instance; an account matches when its host matches that.
+backend::Result<Resolved> resolve_anonymous(Invocation& inv, const Scope& scope, const target::Target* tgt);
+
 backend::Result<Resolved> resolve_account(Invocation& inv, Context& ctx, const Scope& scope, std::string_view name,
                                           const cl::ParsedArgs& p, const target::Target* tgt) {
+    if (p.is_flag_set("anonymous")) return resolve_anonymous(inv, scope, tgt);
     auto acc = auth::pick(ctx.accounts, name, scope.backend, scope.host);
     if (!acc) return std::unexpected(acc.error());
     const auto* desc = backend::find((*acc)->backend);
@@ -405,6 +408,30 @@ backend::Result<Resolved> resolve_account(Invocation& inv, Context& ctx, const S
     inv.meta.backend = desc->id;
     inv.meta.account = (*acc)->name;
     inv.meta.host    = r.tgt.host.empty() ? std::string(desc->web_host) : r.tgt.host;
+    return r;
+}
+
+// --anonymous (gitany#21, U2): the platform's own API with no credential, said
+// as a degradation with the unauthenticated limit the platform states.
+backend::Result<Resolved> resolve_anonymous(Invocation& inv, const Scope& scope, const target::Target* tgt) {
+    const auto* desc = backend::find(scope.backend.empty() ? std::string_view{"github"} : std::string_view{scope.backend});
+    if (!desc) return std::unexpected(unknown_platform(scope.backend, ""));
+    Resolved r;
+    r.desc            = desc;
+    r.token.anonymous = true;
+    r.token.backend   = desc->id;
+    r.token.account   = "anonymous";
+    if (tgt) r.tgt = *tgt;
+    r.tgt.backend  = desc->id;
+    r.tgt.api_base = auth::api_base(*desc, scope.host);
+    r.backend_     = backend::make(desc->id, scope.host);
+    const auto note = std::format("anonymous: no credential is sent; {}'s limit for an unauthenticated client applies{}", desc->id,
+                                  desc->id == std::string_view{"github"} ? " (60 requests an hour per address)" : "");
+    inv.meta.degradations.push_back(note);
+    warn(inv, note);
+    inv.meta.backend = desc->id;
+    inv.meta.account = "anonymous";
+    inv.meta.host    = std::string(desc->web_host);
     return r;
 }
 
@@ -1003,6 +1030,22 @@ void run_verb(Invocation& inv, Context& ctx, const schema::Noun& noun, const sch
                              p.value("expect-sha").value_or(""), dry_run);
         if (out && !dry_run && out->data.value("action", "") == "unchanged") inv.human_override = std::format("unchanged: {} is already those bytes", positionals[0]);
         break;
+    case schema::Flow::run_watch: {
+        long every = p.value_as<long>("interval").value_or(10);
+        if (every < 1) every = 1;
+        out = core::run_watch(ctx.transport, res.b(), res.token, vars, std::chrono::seconds{every},
+                              p.value_as<long>("max-pages").value_or(ctx.settings.max_pages), dry_run, [&inv](const nlohmann::json& run) {
+                                  event(inv, "run.poll", {{"id", backend::jstr(run, "id")}, {"status", backend::jstr(run, "status")}});
+                              });
+        if (out && !dry_run && p.is_flag_set("exit-status")) {
+            const auto word = backend::jstr(out->data, "conclusion");
+            if (word != "success" && word != "skipped") {
+                err(inv, std::format("run {} concluded {}", positionals.empty() ? "" : positionals[0], word.empty() ? "none" : word));
+                inv.exit_code = 5;
+            }
+        }
+        break;
+    }
     case schema::Flow::run_download: {
         std::vector<std::string> names;
         for (const auto part : std::views::split(p.value("name").value_or(""), ','))
@@ -2675,6 +2718,75 @@ void flow_mirror(Invocation& inv, Context& ctx, const cl::ParsedArgs& p) {
     inv.exit_code = worst;
 }
 
+// --- doctor (gitany#21, U4) ------------------------------------------------------------------------
+
+// What a first diagnosis needs, on any system: the version, the home and its
+// config (and whether a reader other than the owner can open it), the accounts
+// by name and source (never a token), the proxy as it is displayed, the roots,
+// and a timed credential-free GET of each built-in platform's API.
+void flow_doctor(Invocation& inv, Context& ctx) {
+    nlohmann::json d;
+    d["version"] = std::string(version);
+    d["home"]    = config::home_dir(ctx.env).value_or(std::filesystem::path{}).string();
+    if (const auto path = config::config_path(ctx.env)) {
+        std::error_code ec;
+        const bool exists = std::filesystem::exists(*path, ec);
+        nlohmann::json c{{"path", path->string()}, {"exists", exists}};
+        if (exists) {
+            const auto perms = std::filesystem::status(*path, ec).permissions();
+            using std::filesystem::perms;
+            c["private"] = (perms & (perms::group_all | perms::others_all)) == perms::none;
+        }
+        d["config"] = std::move(c);
+    }
+    nlohmann::json accounts = nlohmann::json::array();
+    for (const auto& a : ctx.accounts)
+        accounts.push_back({{"name", a.name}, {"platform", a.backend}, {"source", a.source == config::Source::env ? "env" : "config"}, {"default", a.is_default}});
+    d["accounts"] = std::move(accounts);
+    std::string proxy;
+    for (const std::string_view name : {"HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"})
+        if (const auto it = ctx.env.find(std::string(name)); it != ctx.env.end() && !it->second.empty()) {
+            proxy = std::format("{} (from {})", sanitize::redact_url(it->second), name);
+            break;
+        }
+    if (proxy.empty() && !ctx.settings.proxy.empty()) proxy = sanitize::redact_url(ctx.settings.proxy) + " (from [http] proxy)";
+    d["proxy"] = proxy.empty() ? nlohmann::json(nullptr) : nlohmann::json(proxy);
+    const auto roots = os::env::get("SSL_CERT_FILE");
+    d["roots"] = roots && !roots->empty() ? nlohmann::json(std::format("SSL_CERT_FILE={}", *roots)) : nlohmann::json("the system's");
+    d["timeout"] = {{"idle_s", ctx.settings.timeout_s}, {"command_s", inv.deadline_s}};
+    nlohmann::json reach = nlohmann::json::array();
+    for (const auto& desc : backend::builtins()) {
+        backend::Request r;
+        r.method = "GET";
+        r.url    = std::string(desc.api_base) + (std::string_view(desc.api_base).ends_with('/') ? "" : "/");
+        auth::ResolvedToken none;
+        none.anonymous = true;
+        const auto began = std::chrono::steady_clock::now();
+        auto       got   = net::send_authed(ctx.transport, none, r);
+        const auto ms    = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - began).count();
+        // any answer is reach: the platform's API root may answer 404 or 401 to a bare GET
+        const int status = got ? got->status : got.error().http;
+        reach.push_back({{"platform", desc.id}, {"url", r.url}, {"reached", status != 0}, {"status", status}, {"ms", static_cast<long>(ms)},
+                         {"error", got || status != 0 ? nlohmann::json(nullptr) : nlohmann::json(got.error().message)}});
+    }
+    d["reach"] = std::move(reach);
+    set_data(inv, "raw", d);
+    if (inv.format == output::Format::human) {
+        inv.human_rendered = true;
+        inv.out_lines.push_back(sink_line(inv, std::format("gitany {}  home {}", version, d["home"].get<std::string>())));
+        if (d.contains("config"))
+            inv.out_lines.push_back(sink_line(inv, std::format("config {} {}{}", d["config"]["path"].get<std::string>(),
+                                                               d["config"]["exists"].get<bool>() ? "exists" : "absent",
+                                                               d["config"].value("private", true) ? "" : " — readable by others: chmod 600 it")));
+        inv.out_lines.push_back(sink_line(inv, std::format("accounts {}  proxy {}  roots {}", d["accounts"].size(),
+                                                           proxy.empty() ? "none" : proxy, d["roots"].get<std::string>())));
+        for (const auto& x : d["reach"])
+            inv.out_lines.push_back(sink_line(inv, std::format("{:<8} {}  {} ms{}", x["platform"].get<std::string>(),
+                                                               x["reached"].get<bool>() ? "reached" : "UNREACHED", x["ms"].get<long>(),
+                                                               x["error"].is_string() ? "  " + x["error"].get<std::string>() : std::string())));
+    }
+}
+
 // --- history --------------------------------------------------------------------------------------
 
 void flow_history(Invocation& inv, Context& ctx, const cl::ParsedArgs& p) {
@@ -2783,6 +2895,7 @@ cl::App build_app(Invocation& inv, Context& ctx) {
         .option(cl::Option("quiet").short_name('q').global(true).help("warnings off (errors stay)"))
         .option(cl::Option("no-color").global(true).help("no colour in human output"))
         .option(cl::Option("debug-tokens").global(true).help("release quarantined output instead of refusing it (refused in CI)"))
+        .option(cl::Option("anonymous").global(true).help("send no credential: a public read on a machine with no account (the platform's unauthenticated limit applies)"))
         .option(cl::Option("timeout").global(true).takes_value().value_name("SECONDS").help("the whole command's bound (GITANY_TIMEOUT; 0: none; under CI 120 for a command that moves no file)"))
         .option(cl::Option("ci").global(true).help("state that this run is in CI: what a runner's logged output forbids is refused here too (--token, --debug-tokens, --allow-query-auth, GITANY_TLS_VERIFY=0)"));
 
@@ -3110,6 +3223,15 @@ cl::App build_app(Invocation& inv, Context& ctx) {
     });
     self_cmd.subcommand(completion_cmd);
     root.subcommand(completion_cmd.hidden());
+
+    cl::App doctor_cmd("doctor");
+    doctor_cmd.description("what this gitany sees: its version, home, config, accounts, proxy and roots, and how fast each platform answers").action(
+        [&](const cl::ParsedArgs& p) {
+            if (!begin(inv, ctx, p)) return;
+            Scoped h(ctx.log, inv, "doctor");
+            flow_doctor(inv, ctx);
+        });
+    self_cmd.subcommand(doctor_cmd);
 
     cl::App version_cmd("version");
     version_cmd.group(schema::group_of("version"));

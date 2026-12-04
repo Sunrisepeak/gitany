@@ -39,7 +39,7 @@ struct Opt {
 // upload's two hops).
 enum class Flow : std::uint8_t { op, repo_create, repo_get, repo_delete, repo_set_default, ref_create, asset_upload, asset_verify,
                                  asset_download, asset_delete, release_create, release_get, release_edit, release_delete,
-                                 run_view, run_retry, commit_checks, run_download, file_get, file_put };
+                                 run_view, run_retry, commit_checks, run_download, file_get, file_put, run_watch };
 
 struct Verb {
     std::string_view name;
@@ -114,6 +114,8 @@ inline constexpr Opt from_req_opt{"from", '\0', "FILE", "the new content, read f
 inline constexpr Opt message_req_opt{"message", 'm', "text", "the commit's message", {}, true};
 inline constexpr Opt file_branch_opt{"branch", '\0', "branch", "the branch the commit goes to (default: the default branch)", {}};
 inline constexpr Opt expect_sha_opt{"expect-sha", '\0', "sha", "replace the file only while it is at this blob sha; without it a put only creates", {}};
+inline constexpr Opt interval_opt{"interval", '\0', "SECONDS", "seconds between two reads of the run (default 10)", {}};
+inline constexpr Opt exit_status_flag{"exit-status", '\0', "", "a run that did not succeed exits 5 (the answer is the run either way)", {}, false, true};
 inline constexpr Opt wait_mergeable_opt{"wait-mergeable", '\0', "SECONDS", "wait this long for the platform to compute mergeability (0: one read, no wait)", {}};
 
 // The options a verb cannot run without: refused before any request, named.
@@ -178,6 +180,7 @@ inline constexpr std::array label_create_opts{color_opt, description_opt};
 inline constexpr std::array max_pages_opt_only{max_pages_opt};
 inline constexpr std::array run_list_opts{workflow_opt, branch_opt, sha_opt, event_opt, limit_opt, page_opt};
 inline constexpr std::array run_download_opts{artifact_names_opt, dir_opt};
+inline constexpr std::array run_watch_opts{interval_opt, exit_status_flag};
 inline constexpr std::array run_retry_opts{failed_flag};
 
 inline constexpr std::array repo_verbs{
@@ -306,6 +309,8 @@ inline constexpr std::array run_verbs{
     Verb{"list", backend::Op::run_list, "the runs, newest first (--workflow, --branch and --sha narrow them where the platform takes them)", "run[]", Flow::op,
          false, false, true, none_arg, run_list_opts},
     Verb{"view", backend::Op::run_get, "one run, with its jobs (where the platform lists them)", "run", Flow::run_view, false, false, true, id_arg_only, none_opt},
+    Verb{"watch", backend::Op::none, "wait for the run to finish, then answer it with its jobs (bounded by --timeout)", "run", Flow::run_watch, false, false, true,
+         id_arg_only, run_watch_opts, true},
     Verb{"jobs", backend::Op::run_jobs, "the run's jobs", "job[]", Flow::op, false, false, true, id_arg_only, list_opts},
     Verb{"cancel", backend::Op::run_cancel, "cancel a run", "action", Flow::op, true, true, true, id_arg_only, none_opt},
     Verb{"retry", backend::Op::run_retry, "run it again (--failed: only the jobs that did not pass)", "action", Flow::run_retry, false, true, true, id_arg_only,
@@ -359,7 +364,7 @@ inline constexpr std::pair<std::string_view, std::string_view> root_commands[]{
 // `gitany self <command>`: the commands that manage the tool itself, in the
 // order its help lists them.
 inline constexpr std::string_view self_commands[]{
-    "alias", "auth", "completion", "config", "history", "platforms", "schema", "version",
+    "alias", "auth", "completion", "config", "doctor", "history", "platforms", "schema", "version",
 };
 
 // The root's visible commands, in the help's order: section by section, by

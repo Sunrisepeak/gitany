@@ -577,6 +577,23 @@ inline backend::Result<std::monostate> guard_headers(const backend::Request& r) 
 backend::Result<backend::HttpResponseLike> send_authed(Transport& transport, const auth::ResolvedToken& token,
                                                        const backend::Request& plan) {
     if (auto g = guard_url(plan); !g) return std::unexpected(g.error());
+    if (token.anonymous) {
+        // nothing to inject and nothing to guard: the request is a public read,
+        // retried as any idempotent read is
+        if (auto g = guard_headers(plan); !g) return std::unexpected(g.error());
+        backend::Request r = plan;
+        r.follow_redirects = false;
+        const auto& policy = retry_policy();
+        for (int attempt = 0;; ++attempt) {
+            auto       out       = detail::send_body(transport, r);
+            const bool retryable = !out && out.error().code != backend::ErrCode::Timeout && r.idempotent() && attempt < policy.retries &&
+                                   (out.error().http == 0 || out.error().http == 408 || out.error().http == 429 || out.error().http >= 500);
+            if (!retryable) return out;
+            const auto wait = detail::backoff_for(policy, attempt, out.error());
+            if (policy.on_retry) policy.on_retry(r, out.error(), attempt + 1, wait);
+            if (!pause(wait)) return std::unexpected(deadline_error(std::format("{} {}", r.method, sanitize::redact_url(r.url))));
+        }
+    }
     const auto authority = backend::url_authority(plan.url);
     if (authority->scheme != "https")
         // On another scheme the credential is text on the wire, wherever the

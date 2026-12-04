@@ -1771,6 +1771,23 @@ Result<OpResult> run_download(net::Transport& t, const backend::Backend& b, cons
     return out;
 }
 
+// Waits for a run to finish (gitany#21, V5; design §7.7): the run is read every
+// `interval`, its jobs with it once it is done. The wait is bounded by the
+// command's deadline (--timeout), never by a limit of its own.
+Result<OpResult> run_watch(net::Transport& t, const backend::Backend& b, const auth::ResolvedToken& token, Vars vars,
+                           std::chrono::seconds interval, long max_pages, bool dry_run = false,
+                           const std::function<void(const nlohmann::json&)>& on_poll = {}) {
+    if (dry_run) return run_view(t, b, token, std::move(vars), max_pages, true);
+    for (;;) {
+        auto plain = run_op(t, b, token, backend::Op::run_get, vars);
+        if (!plain) return std::unexpected(plain.error());
+        if (on_poll) on_poll(plain->data);
+        if (backend::jstr(plain->data, "status") == "done") return run_view(t, b, token, vars, max_pages, false);
+        if (!net::pause(interval)) return std::unexpected(net::deadline_error(std::format("run {} is still {}", backend::var(vars, "id"),
+                                                                                         backend::jstr(plain->data, "status"))));
+    }
+}
+
 // The release the platform calls its latest (gitany#20, G3): not a draft, not a
 // prerelease, by the platform's own rule, read through its own route. A tag
 // named `latest` is another thing (`release get latest`).

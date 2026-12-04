@@ -579,6 +579,26 @@ E2E replay{"replay", [] {
         expect(eq((*create)["json"]["body"], "v7")) << create->dump();
     };
 
+    "run watch answers the finished run with its jobs; --anonymous sends no credential and says so"_test = [&] {
+        if (platform.base.empty()) skip(platform.why_not());
+        const auto dir = platform.dir("watch");
+        auto w = platform.github({"run", "watch", "4242", "-R", "o/r", "--interval", "1", "--exit-status", "--json"}, dir);
+        expect(fatal(e2e::succeeded(w))) << show(w);
+        expect(eq(document(w)["data"]["status"], "done"));
+        expect(eq(document(w)["data"]["jobs"].size(), std::size_t{3}));
+        const auto before = platform.requests().size();
+        // the fake's own host names the instance: with no account, nothing else would
+        const auto host = platform.base.substr(std::string_view("https://").size());
+        auto anon = platform.run({"release", "get", "--latest", "-R", host + "/o/r", "--platform", "github", "--anonymous", "--json"}, dir);
+        expect(fatal(e2e::succeeded(anon))) << show(anon);
+        expect(eq(document(anon)["meta"]["account"], "anonymous"));
+        const auto notes = document(anon)["meta"]["degradations"];
+        expect(std::ranges::any_of(notes, [](const auto& n) { return n.template get<std::string>().starts_with("anonymous: "); })) << notes.dump();
+        const auto reqs = platform.requests();
+        expect(fatal(reqs.size() > before));
+        for (std::size_t i = before; i < reqs.size(); ++i) expect(eq(reqs[i]["authorization"].is_null(), true)) << reqs[i].dump();
+    };
+
     "verify downloads the asset through the CDN hop, with no credential on the download"_test = [&] {
         if (platform.base.empty()) skip(platform.why_not());
         const auto dir = platform.dir("verify");
