@@ -20,6 +20,7 @@ $ gitany issue create --title "upload fails on gitee" --body "steps to reproduce
 |---|---|---|
 | a long body from a file (or stdin with `-`) | `--body-file notes.md` | `--body <text>`, or none |
 | closed issues too | `--state open\|closed\|all` | `open` |
+| only the issues with a label | `issue list --label <name>` | every label |
 | fewer issues, or a later page | `--limit N`, `--page N`, `--max-pages N` | every page, bounded |
 
 ## Heuristics

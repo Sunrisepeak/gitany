@@ -37,7 +37,7 @@ $ gitany workflow start release.yml --ref main -R github.com/acme/my-tool --dry-
 | To | In order | See |
 |---|---|---|
 | start CI on demand | `workflow list` → `workflow start <id> --ref main` → `run list` | `gitany run --agent-skill-doc` |
-| watch CI | `run list` → `run view` → `run logs` | `gitany run --agent-skill-doc` |
+| watch CI | `run list` → `run watch` → `run logs` | `gitany run --agent-skill-doc` |
 | a release pipeline | `tag create` → `workflow start release.yml --ref v1.2.0` | `gitany tag --agent-skill-doc` |
 
 ## Reference

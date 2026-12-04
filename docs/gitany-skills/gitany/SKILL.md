@@ -13,7 +13,8 @@ below is relative to this skill's directory, `docs/gitany-skills/gitany/`.
 
 ## The rules
 
-- A token travels in a request header, only to its account's hosts, and never after a redirect.
+- A token travels in a request header, only to its account's hosts, and never after a redirect;
+  a redirect to bytes (an artifact, a log) is read without it. `--anonymous` sends none at all.
 - Every byte of output passes one fail-closed sanitizer: the token is masked by value, and
   credential-shaped residue refuses the whole answer.
 - A platform's error body is hostile input: parsed to a kind and a message, never echoed.
@@ -32,7 +33,9 @@ below is relative to this skill's directory, `docs/gitany-skills/gitany/`.
 | ship a release | `tag create` → `release create` → `asset upload` → `asset verify` → `release edit --draft false` | `gitany tag --agent-skill-doc`, `gitany release --agent-skill-doc`, `gitany asset --agent-skill-doc` |
 | manage the tool | `gitany self auth`, `gitany self config`, `gitany self platforms`, `gitany self schema`, `gitany self history` | `gitany self --agent-skill-doc` |
 | mirror everywhere | accounts and a plan → `mirror --dry-run` → `mirror` → `history` | `gitany mirror --agent-skill-doc`, `gitany history --agent-skill-doc` |
-| watch CI | `run list` → `run view` → `run logs` → `workflow start` | `gitany run --agent-skill-doc`, `gitany workflow --agent-skill-doc` |
+| watch CI | `run list` → `run watch` → `run logs` → `workflow start` | `gitany run --agent-skill-doc`, `gitany workflow --agent-skill-doc` |
+| gate on CI's output | `run list --sha <head> --event push` → `run download` | `gitany run --agent-skill-doc` |
+| change one file elsewhere | `file get` → `file put --expect-sha` | `gitany file --agent-skill-doc` |
 | find something | `search repo`, `search issue`, `search pr`, `search code` | `gitany search --agent-skill-doc` |
 | call what no verb names | `platforms show <id>` → `api` | `gitany api --agent-skill-doc`, `gitany platforms --agent-skill-doc` |
 | a platform of your own | the TOML → `platforms validate` → `platforms add` | `gitany platforms --agent-skill-doc`, [the grammar](../../platforms.md) |
@@ -52,6 +55,9 @@ each description, ends this skill.
 - A draft release is read by tag through a list fallback; its assets are listed and downloaded by
   id. A proxy in the environment is used (`HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY`), never an argv
   flag. An upload with the same name and a different digest is a conflict (8) unless `--replace`.
+- Time is bounded twice: each wait for the network by `[http] timeout` (30 s), the whole command
+  by `--timeout` (unset; 120 s in CI for a verb that moves no file). A bound that fires is
+  `kind: "timeout"`, exit 5. A script's guarantees are [the scripted profile](../../profile.md).
 - Every invocation appends one line to `~/.gitany/history.jsonl`
   (`gitany history --agent-skill-doc`).
 
@@ -59,11 +65,12 @@ each description, ends this skill.
 
 | When | Ask |
 |---|---|
+| a first command fails on a new machine | `gitany self doctor`: the version, the home, the accounts, the proxy, the roots, and how fast each platform answers |
 | a token is refused, or "no account" | `gitany auth list` (each token as `***last4`), then `gitany auth test <name>` |
 | what would be sent | the command with `--dry-run`: method, URL, header names — never a credential |
 | what a command answers, or an exit code | `gitany schema <noun.verb>`; the classes in the contract |
 | what a run did | `gitany history --last 10`, `--op`, `--run` |
-| which setting won | `gitany config list`: the value and its source (flag > env > config > platform default) |
+| which setting won | `gitany config list`: the value and its source (`environment`, `config` or `default`) |
 | whether a platform serves a verb | `gitany platforms`, `gitany platforms show <id>` |
 | output refused as credential-shaped | the residue is in the data; find it with `--debug-tokens` off CI, never ship it |
 

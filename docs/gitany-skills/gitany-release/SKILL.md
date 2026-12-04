@@ -38,6 +38,10 @@ $ gitany release create v1.2.0 --name "1.2.0" --body "the 1.2.0 notes" -R github
   matched by tag for at most ten pages. A fallback that cannot run keeps the 404 and says why in
   `meta.degradations`. There is no `release publish`: `--draft false` is the publication.
 - `release delete` is destructive: `--yes` off a terminal, and it reads the release first.
+- `release get --latest` reads the platform's own latest release (GitHub and GitCode: the newest
+  that is neither a draft nor a prerelease), not a tag named `latest`; it takes no tag.
+- On GitCode a release created without notes takes its tag as its notes: the platform refuses an
+  empty one. `release edit` there sends the current name and notes with the change.
 - `release get` does not nest assets: `asset list --tag <tag>` is the assets' entry point;
   `gitany asset --agent-skill-doc` builds on them.
 

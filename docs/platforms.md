@@ -104,13 +104,22 @@ headers = ["Accept: application/json", "Content-Type: application/json"]
 | `body` | a JSON template: `{name}` puts the value as a JSON string, `{=name}` escapes it inside a string of yours |
 | `page` | `none`, `link_next`, `next_header` or `page_param` |
 | `items` | a JSON pointer to the array inside an answer |
-| `fields` | `[{ to, from, conv }]`: an answer field read from a JSON pointer and converted — `text`, `id`, `number`, `boolean`, `first_line`, `state`, `rfc3339`, `epoch_ms` (a platform's milliseconds; 0 reads null), `size`, `present`, `base_name`, `dir_name`, `web_repo`, `names` (an array of objects → their `name`, an array of strings as is), `result_word` (a status word that is the phase and the outcome both → `success | failure | cancelled | skipped | timed_out`) |
+| `fields` | `[{ to, from, conv }]`: an answer field read from a JSON pointer and converted — `text`, `id`, `number`, `boolean`, `first_line`, `state`, `rfc3339`, `epoch_ms` (a platform's milliseconds; 0 reads null), `size`, `present`, `base_name`, `dir_name`, `web_repo`, `names` (an array of objects → their `name`, an array of strings as is), `result_word` (a status word that is the phase and the outcome both → `success | failure | cancelled | skipped | timed_out`), `digest` (`sha256:<hex>` or `<hex>` → the lowercase hex; another algorithm's digest reads null) |
 | `headers` | fixed headers, `Name: value` |
 | `vars` | `[{ name, tmpl, map }]`: a variable computed before the request |
 | `body_fields` | `[{ name, from, type, truth, required }]`: a create's or an edit's body, assembled from the flags (`type` is `string`, `bool` or `number`; a `bool` names its `truth`) |
 | `body_arrays`, `body_pairs` | `[{ name, from, split }]`: a member that is the option's value split into an array; `[{ name, from, item_sep, kv_sep }]`: a member that is an object of its `key=value` items (a dispatch's inputs) |
 | `steps`, `uploaded_url_pointer`, `stamp` | the upload's hops: a prepared target, then the bytes — copy them from a built-in |
 | `skip_when_present`, `nested_to`, `nested_from`, `nested_fields`, `when`, `post` | the refinements a platform's answer shape needs; `when` is `"x"`, `"!x"`, `"x=v"` or `"!x=v"`; `platforms show` of a built-in is the reference |
+
+Four ops are a flow's request rather than a verb of their own: `release.latest` (`release get
+--latest`), `run.download` (an artifact's archive for `run download`; its answer is the
+redirect to the bytes), and `file.get`, `file.put` (`file get | put`). A file's rows name the
+path as `{#path}`: the flow encodes it segment by segment and refuses `..`, `.`, a leading `/`, a
+backslash and control characters before the row is rendered. A put's body takes `message`,
+`content` (base64, made by the flow), `branch`, and `sha` when it replaces; a platform that
+creates with one method and replaces with another states two rows, `when = "!sha"` and
+`when = "sha"` (GitCode and Gitee: `POST`, then `PUT`).
 
 ## What validate keeps
 

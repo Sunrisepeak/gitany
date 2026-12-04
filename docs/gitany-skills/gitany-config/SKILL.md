@@ -27,15 +27,19 @@ $ gitany config set output.format json
 
 ## Heuristics
 
-- `config list` shows the effective value and its source — the question "which setting won" is
-  answered there, not guessed.
+- `config list` shows the effective value and its source — `environment`, `config` or `default`;
+  the question "which setting won" is answered there, not guessed.
 - Accounts, hosts and pools are edited by the `auth` and `platforms` verbs, never by
   `config set`: those tables have invariants the verbs keep (0600, token references, host
   allow-lists).
 - `config set` writes atomically — a temporary file, then a rename — so a parallel reader never
   sees a half-written config.
-- Timeouts and retries live under `[http]` (`http.timeout`, `http.retries`), the history under
-  `[history]` (`gitany history --agent-skill-doc`); the key list is `gitany config list`.
+- Time has two keys. `http.timeout` (`GITANY_HTTP_TIMEOUT`, default 30) bounds each wait for the
+  network; a transfer that keeps moving is not cut. `defaults.timeout` (`GITANY_TIMEOUT`, or
+  `--timeout`) bounds a whole command; unset, except 120 s in CI for a verb that moves no file.
+  `http.retries` (`GITANY_HTTP_RETRIES`, default 3) retries an idempotent read.
+- The history lives under `[history]` (`gitany history --agent-skill-doc`); the key list is
+  `gitany config list`.
 
 ## Scenarios
 

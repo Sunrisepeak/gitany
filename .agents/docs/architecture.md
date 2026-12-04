@@ -122,17 +122,18 @@ flowchart LR
 | `repo` | list · create · get · update · delete · archive;`repo set-default <target>` |
 | `tag` · `branch` | list · create(`--ref`)· delete |
 | `commit` | get · list · compare(`--base` · `--head`)· checks |
-| `release` | list · create · get · edit · delete |
+| `release` | list · create · get(`--latest`)· edit · delete |
 | `asset` | upload(`--replace` · `--no-backup`)· verify · list · download · delete |
+| `file` | get(`--ref` · `-o`)· put(`--from` · `-m` · `--branch` · `--expect-sha`):仓库里的一个文件,经平台的 contents 路由读写,不 clone |
 | `pr` | list · get · create · edit · comment · comments · labels · merge · close · reopen · files · reviews |
-| `issue` | list · get · create · edit · comment · comments · close · reopen |
+| `issue` | list(`--label`)· get · create · edit · comment · comments · close · reopen |
 | `label` · `milestone` | list;`label` 另有 create · delete |
-| `run` | list(`--workflow` · `--branch` · `--sha`)· view · jobs · cancel · retry(`--failed`)· logs · artifacts |
+| `run` | list(`--workflow` · `--branch` · `--sha` · `--event`)· view · watch(§7.7)· jobs · cancel · retry(`--failed`)· logs · artifacts · download(`-n` · `-D`) |
 | `workflow` | list · start |
 | `search` | repo · issue · pr · code |
-| `mirror` | `--plan <file>`(Flow,§7.6) |
+| `mirror` | `--plan <file>`(Flow,§7.6);`--verify` 只读 |
 | `api` | 透传(§3.4) |
-| `auth` · `config` · `platforms` · `schema` | 工具命令,根上可见 |
+| `auth` · `config` · `platforms` · `schema` | 工具命令,根上可见;`self doctor` 给出首次诊断所需的全部事实 |
 | `self` | `alias` · `auth` · `completion` · `config` · `history` · `platforms` · `schema` · `version`;根只列 `self` 一节 |
 | 根 help | 两组、无二级:`SUBCOMMANDS`(19)与 `SELF MANAGEMENT`(`self`);`alias`/`completion`/`history`/`version` 是根的隐藏别名 |
 
@@ -231,6 +232,9 @@ alias 只展开为 gitany 的参数,不经过 shell。补全由命令树生成�
 (§4.5);两者实现同一个接口。
 
 ### 4.2 操作即数据:`OpSpec` 行
+
+`Op` 是一个序号,一个平台服务的操作集合是 `OpSet`(`std::bitset`)。2026.12.3 用 64 位的掩码,64 位全部占用之后
+无法再加动词;集合只用于"是否服务"的判断,序号的值不进入任何持久的形式(平台文件与历史按名字写操作)。
 
 | 成员 | 内容 |
 |---|---|
@@ -377,6 +381,10 @@ accounts = ["gc-mirror-1", "gc-mirror-2"]
 
 `--pool NAME` 不看默认,取池里该作用域的全部账号进入 §7 的调度。环境的账号先于文件的账号。
 
+`--anonymous` 不选账号:请求不带任何凭据,目标的 host 给出 API 的地址,`meta.degradations` 记下"匿名"与平台对
+未认证客户端的限额(GitHub 每个地址每小时 60 次)。用途是公开仓库的读:没有账号的新机器,以及不持有 secret 的 CI
+观察作业。写操作照常由平台以 401 拒绝。
+
 ### 6.2 状态目录
 
 ```
@@ -463,8 +471,20 @@ worker 在该作用域的 Slot 里选下一个可用的,即 ready 且令牌桶�
 ### 7.4 重试与故障隔离
 
 408、5xx、传输失败:幂等的 Job(GET、HEAD)在同一 Slot 重试至多 3 次,退避 0.5 s · 2ⁿ 加 jitter,尊重 `Retry-After`;
-非幂等的 Job 不重试。重试只在传输层做一层,池的冷却是另一层。传输每线程一个 `HttpClient` 的实例;请求体的上限
-256 MiB;代理、`NO_PROXY` 与代理认证见 §8.2。
+非幂等的 Job 不重试。重试只在传输层做一层,池的冷却是另一层。传输每线程一个 `HttpClient` 的实例;代理、`NO_PROXY`
+与代理认证见 §8.2。
+
+两种时限,各管一件事:
+
+- **空闲时限** `[http] timeout`(`GITANY_HTTP_TIMEOUT`,默认 30 s):每一次 `recv` 与 `send` 等待进展的上限,其中至多
+  10 s 用于建立连接。tinyhttps 0.3.7 起它约束 TLS 记录内部的读;此前记录读到一半时对端停住,读会一直等下去
+  (tinyhttps#28,这正是 OpenKal 下停在 `kal_stream_read` 的那一类卡住)。持续有进展的传输不受它限制,无论总共多久。
+  2026.12.3 的默认值是 300 s,加上 3 次重试,一次读最坏等待 20 分钟;现在最坏约 2 分钟。
+- **整条命令的时限** `--timeout` / `GITANY_TIMEOUT` / `[defaults] timeout`,默认不设,桌面上的大传输不被截断。CI
+  中(`CI` 变量或 `--ci`)未声明时取 120 s,但不约束搬运文件或按设计等待的动词(目录的 `long_running`:asset 的
+  upload、download、verify,run 的 logs、download、watch,pr merge)。时限由一个看门线程在到期时停止进程级的
+  `std::stop_source`,在途的请求经 tinyhttps 的 stop token 立即返回,之后的请求与重试的退避都不再开始。触发的时限
+  是 `error.kind = "timeout"`,退出码 5,不重试。
 
 ### 7.5 不确定结果
 
@@ -478,11 +498,42 @@ POST、PUT、DELETE 发出后连接断开时,远端可能已经做了:不盲重�
 是用法错误;`after: <step index>` 声明依赖,无 `after` 的步骤可并行。输出按计划的顺序。并行的适用面:`mirror`;
 多文件的 `asset upload` 与 `asset verify`;多目标 `-R` 的 list。
 
+- 每步的记录带 `result` 一词:`uploaded`、`unchanged`、`replaced`、`verified`、`ensured`、`exists`、`conflict`、
+  `failed`、`skipped`、`planned`。调用方读这个词与 `error.kind`,不解析 `detail`。
+- `--verify` 只读:release 步骤检查 release 存在,asset 步骤比较摘要,计划里的 `path` 不上传,`--replace` 被拒绝。
+- 字节被读到却与摘要不符时,重读至多 5 次,间隔 5 s:CDN 在一次新的上传之后可能仍返回旧的对象。下载失败(404、
+  截断)不是不符,按自身的类别报告(7 或 5),不重读;2026.12.3 曾把 404 的错误体拿去计算摘要,报成不符(6)。
+- 查找一个 asset 时读完 release 的全部页。此前按默认的 30 项截断,第 31 项之后的 asset 被当作不存在,确保式的
+  上传因此重复上传,被平台以重名拒绝。
+
 ### 7.7 Flow:`run watch`
 
-设计如下,尚未实现。`gitany run watch ID [--interval S] [--timeout S] [--json]` 轮询 `run view` 到终态:判定只依赖
-归一化的 `status` 与 `conclusion`;success → 0,failure、cancelled、skipped → 5,超时 → 5。间隔默认 10 s,下限 3 s;
-`--json` 是 NDJSON 的事件流。
+`gitany run watch ID [--interval S] [--exit-status]` 每隔 `S` 秒(默认 10,下限 1)读一次执行,`status` 为 `done`
+时以 `run view` 的形状(含 jobs)作答。等待只受整条命令的时限约束(`--timeout`,§7.4),不另设上限;到期是
+`timeout`。默认退出码 0,结论由调用方读 `conclusion`;`--exit-status` 时 `success` 与 `skipped` 以外的结论退出 5。
+每次读出是一个 `run.poll` 事件(`-v` 或 `--log-format ndjson` 可见)。
+
+### 7.8 流式传输
+
+文件不整体进入内存。下载经 tinyhttps 的 `download_to_file` 写入 `<out>.part`,完整后再改名;`asset verify` 与
+`mirror` 写入临时目录中的私有文件,用 `sha256::hash_file` 按 1 MiB 的片计算摘要后删除。上传的请求以 `body_file`
+指名文件:传输把"之前的字节、文件、之后的字节"组成 tinyhttps 的 `BodySource`,边读边发,`Content-Length` 是三者
+之和;不流式的传输(测试的假实现)得到读入内存的整体。multipart 的边界是 `gitany-` 加文件自身的 sha256:文件不
+可能包含它,所以无需扫描文件。替换的备份与回读同样经文件。2026.12.3 的 256 MiB 上限因此取消,一个 asset 的大小只
+受平台的限制(xlings-res 有 11 个 asset 超过 256 MiB,最大 704 MiB)。
+
+### 7.9 Flow:`file get | put`
+
+仓库里的一个文件,经平台的 contents 路由读写,不经 git 传输(仍是非目标)。2026-12-04 在临时仓库实测:GitHub、
+GitCode、Gitee 的读返回同一形状(`sha` 是 git 的 blob id,`content` 是 base64,GitHub 每 60 列换行);GitHub 用 PUT
+创建与替换,GitCode 与 Gitee 用 POST 创建、PUT 替换;sha 过期时 GitHub 回 409,GitCode 与 Gitee 回不带原因的
+400;Gitee 对不存在的路径回 200 与 `[]`。因此:
+
+- `put` 不带 `--expect-sha` 时只创建:同样的字节是 `unchanged`(不提交),不同的字节是冲突(8),remedy 给出当前的
+  sha。带 `--expect-sha` 时先读,不在该 sha 即冲突;写入被拒绝后再读一次,文件已变化即冲突,不猜测 400 的含义。
+- 本地的 blob id 用 SHA-1(`"blob <size>\0"` 加字节)计算,与平台给出的 sha 比较。
+- 路径按段编码,`..`、`.`、开头的 `/`、反斜杠与控制字符在发送之前拒绝。
+- GitLab 的 `repository/files/:path` 是另一种形状,尚未在实例上测量,声明为 planned。
 
 ## 8. 安全设计
 
@@ -506,7 +557,8 @@ POST、PUT、DELETE 发出后连接断开时,远端可能已经做了:不盲重�
   端口必须全是数字。
 - **凭据只到达平台声明的 host,无论 URL 由哪一步给出。** `allowed_hosts` 是平台的 `hosts` 与 `upload_hosts`,或是
   平台文件的 `hosts`;`net::send_authed` 逐项比较后才发送。
-- 带凭据的请求不跟随重定向;不带凭据的下载允许跟随 CDN 的跳转。
+- 带凭据的请求不跟随重定向;不带凭据的下载允许跟随 CDN 的跳转。指向字节的 3xx(artifact 的归档、按 id 读的
+  asset、日志)由 core 取出 `Location`,不带凭据地读取;`api` 只在给出 `--output-file` 时这样做,否则报告 3xx。
 - 任何请求体命中解析出的 token 值即拒绝发送。`headers_from` 过滤掉 `Authorization` 等头,被丢的是 `Authorization`
   时整步拒绝。
 - TLS 默认校验;`GITANY_TLS_VERIFY=0` 是大声的降级,CI 中拒绝。
@@ -592,7 +644,7 @@ flag 由 cmdline 0.1.0 的可选 `agent_skills` 模块在解析后、动作前�
 
 依赖从 mcpp-index 取模块化的库,以 `import` 使用;头文件的库不进依赖树;索引没有的,以最小的 `.cppm` 留在本仓库,
 或向上游贡献后替换:`nlohmann.json`、`marzer.tomlplusplus`、mcpplibs 的 `cmdline` 0.1.0(含 `agent-skills` feature 与
-`mcpp/cmdline` 构建插件)、`os`、`tinyhttps`、
+`mcpp/cmdline` 构建插件)、`os`、`tinyhttps`(0.3.7 起:每次 `recv` 与 `send` 受空闲时限约束,请求体可流式)、
 `mwrap.xxhash`、`mwrap.mbedtls`,mtest 是测试的框架。语言的基线是 C++23;C++26 的特性在有具体的设计需要、且两个
 编译器都支持时才采用。OpenKal 的镜像中标准库的 `path` 是 POSIX 的文法:需要拆解的路径经 `os::fs::absolute` 与
 `os::fs::generic` 取通用的拼写。
@@ -620,7 +672,12 @@ Windows,Windows 的 openkal。只有文档的 pull request 不启动 CI,skill �
 一个 OpenKal 的包服务所有的系统:`mcpp pack --profile release --target openkal --mode vendored --pkg-format tar,okb`,
 树里有两种架构的 `gitany.oke` 与启动器 `bin/gitany`、`bin/gitany.exe`;运行时是依赖,描述符写 `deps = { "xim:okrun" }`。
 描述符 `gitany.lua` 由 `mcpp emit xpkg` 生成,下载的地址是正式仓库 `Sunrisepeak/gitany` 的 release。`release.yml`
-由手动触发:打包、生成描述符、建一个 draft 的 release,经人工过目后发布。
+由手动触发:打包、生成描述符、建一个 draft 的 release,经人工过目后发布。draft 由上一个 gitany 建立(xlings 安装
+xim-pkgindex 当前的版本,账号是只在该 step 上设置的 `GITANY_TOKEN_GITHUB`):不能发布自身的版本由它的前一个版本
+发现,作业中也没有第二个客户端。release 与 asset 都是确保式的,失败后重跑会补齐 draft,已有的字节不被替换。
+
+脚本可依赖的部分写在 `docs/profile.md`:其场景表由 `tests/e2e/replay.cpp` 在假平台上逐行运行;
+`tests/unit/data/gitany.v1.txt` 记录 `gitany.v1` 的全部字段、形状与封闭取值,删除其中一项的修改无法通过测试。
 
 ## 12. 设计取舍
 

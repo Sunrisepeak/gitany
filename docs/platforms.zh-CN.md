@@ -101,13 +101,19 @@ headers = ["Accept: application/json", "Content-Type: application/json"]
 | `body` | JSON 模板:`{name}` 把值放成 JSON 字符串,`{=name}` 在你自己写的字符串里做转义 |
 | `page` | `none`、`link_next`、`next_header` 或 `page_param` |
 | `items` | 指向答案里那个数组的 JSON 指针 |
-| `fields` | `[{ to, from, conv }]`:从 JSON 指针读出并转换 —— `text`、`id`、`number`、`boolean`、`first_line`、`state`、`rfc3339`、`epoch_ms`(平台的毫秒时间戳,0 读 null)、`size`、`present`、`base_name`、`dir_name`、`web_repo`、`names`(对象数组取其 `name`,字符串数组原样)、`result_word`(同时是阶段和结果的状态词 → `success | failure | cancelled | skipped | timed_out`) |
+| `fields` | `[{ to, from, conv }]`:从 JSON 指针读出并转换 —— `text`、`id`、`number`、`boolean`、`first_line`、`state`、`rfc3339`、`epoch_ms`(平台的毫秒时间戳,0 读 null)、`size`、`present`、`base_name`、`dir_name`、`web_repo`、`names`(对象数组取其 `name`,字符串数组原样)、`result_word`(同时是阶段和结果的状态词 → `success | failure | cancelled | skipped | timed_out`)、`digest`(`sha256:<hex>` 或 `<hex>` → 小写的 hex;其他算法的摘要读作 null) |
 | `headers` | 固定的头,`Name: value` |
 | `vars` | `[{ name, tmpl, map }]`:请求前算出的变量 |
 | `body_fields` | `[{ name, from, type, truth, required }]`:创建或编辑的请求体,由选项拼成(`type` 是 `string`、`bool` 或 `number`;`bool` 要写 `truth`) |
 | `body_arrays`、`body_pairs` | `[{ name, from, split }]`:成员是选项的值拆成的数组;`[{ name, from, item_sep, kv_sep }]`:成员是它的 `key=value` 项拼成的对象(手动启动的 inputs) |
 | `steps`、`uploaded_url_pointer`、`stamp` | 上传的两跳:先拿到目标,再送字节 —— 从内置平台抄 |
 | `skip_when_present`、`nested_to`、`nested_from`、`nested_fields`、`when`、`post` | 平台答案形状需要的细化;`when` 写 `"x"`、`"!x"`、`"x=v"` 或 `"!x=v"`;内置平台的 `platforms show` 是参考 |
+
+有四个操作是流程内部的请求,而不是独立的动词:`release.latest`(`release get --latest`)、`run.download`
+(`run download` 读取 artifact 的归档,回答是指向字节的重定向),以及 `file.get`、`file.put`(`file get | put`)。
+文件的行以 `{#path}` 写路径:流程逐段编码,并在渲染之前拒绝 `..`、`.`、开头的 `/`、反斜杠与控制字符。put 的请求体
+取 `message`、`content`(base64,由流程生成)、`branch`,替换时另有 `sha`;创建与替换使用不同方法的平台写两行,
+`when = "!sha"` 与 `when = "sha"`(GitCode 与 Gitee:先 `POST`,后 `PUT`)。
 
 ## validate 守住的
 

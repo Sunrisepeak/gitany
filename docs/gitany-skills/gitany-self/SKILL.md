@@ -20,11 +20,12 @@ share one implementation, so their output is byte for byte the same.
 | print a completion script | `gitany self completion bash` | `gitany completion --agent-skill-doc` |
 | see what a run did | `gitany self history --last 10` | `gitany history --agent-skill-doc` |
 | print the version | `gitany self version` | `gitany version --agent-skill-doc` |
+| see what this machine gives gitany | `gitany self doctor` | the version, home, config, accounts, proxy, roots, and each platform's time to answer |
 
 ## Rules
 
-- `self` changes only local state. It never opens a network connection; `auth test`
-  and `auth add --verify` are the two probes, and they say so.
+- `self` changes only local state. Three commands open a connection and say so: `auth test`
+  and `auth add --verify` probe a token, `doctor` reaches each platform's host without one.
 - The root's hidden aliases (`gitany auth`, `gitany config`, `gitany platforms`,
   `gitany schema`, `gitany alias`, `gitany completion`, `gitany history`,
   `gitany version`) are kept for compatibility. Prefer the `self` spelling in new
