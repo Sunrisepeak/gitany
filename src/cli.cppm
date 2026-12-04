@@ -2316,7 +2316,12 @@ void flow_api(Invocation& inv, Context& ctx, const cl::ParsedArgs& p) {
     if (!query.empty()) req.url += "?" + query;
     if (!raw_body_given && !have_json && !to_query) req.headers["Content-Type"] = "application/json";
     if (!raw_body_given && have_json) { req.body = json_body.dump(); req.headers["Content-Type"] = "application/json"; }
-    else if (raw_body_given && !p.option("header")) req.headers["Content-Type"] = "application/json";
+    else if (raw_body_given) {
+        // the body --input read is the request's body (it was read and dropped: a PATCH
+        // with --input reached the platform empty, "data cannot be null")
+        req.body = std::move(body);
+        if (!p.option("header")) req.headers["Content-Type"] = "application/json";
+    }
     if (auto v = p.option("header")) {
         for (const auto& spec : v->get().values) {
             const auto colon = spec.find(':');
