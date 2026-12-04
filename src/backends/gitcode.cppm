@@ -40,6 +40,7 @@ constexpr BodyField repo_update_fields[]{{"name", "name", "string"}, {"descripti
 // not passed; the create used to write `"private":false` whatever --visibility said.
 constexpr BodyField repo_create_fields[]{{"name", "name", "string", "", true}, {"description", "description", "string"},
                                          {"private", "visibility", "bool", "private"}};
+constexpr Var body_is_tag[]{Var{.name = "body", .tmpl = "{tag}"}};
 constexpr BodyField release_create_fields[]{{"tag_name", "tag", "", "", true}, {"name", "title"}, {"body", "body"},
                                             {"prerelease", "prerelease", "bool", "true"}, {"target_commitish", "target", "string"}};
 constexpr std::string_view merge_methods[]{"merge"};   // the v5 merge endpoint states one way
@@ -264,8 +265,15 @@ private:
              .query = "per_page={#limit}&page={#page}&direction=desc", .page = page_param, .fields = rows::release_fields,
              .headers = rows::accept},
             // 创建 Release: POST /api/v5/repos/{owner}/{repo}/releases; the members are what was given.
+            // A create with no body is refused with a bare 400 (measured 2026-12-04 on a
+            // scratch repository: the same request with a body is 201), so a release
+            // given no notes is created with its tag as its notes, as the mirror
+            // repositories' releases always were.
             {.op = Op::release_create, .method = "POST", .path = "repos/{owner}/{repo}/releases",
-             .fields = rows::release_fields, .headers = rows::accept_json, .body_fields = rows::release_create_fields},
+             .fields = rows::release_fields, .headers = rows::accept_json, .when = "body", .body_fields = rows::release_create_fields},
+            {.op = Op::release_create, .method = "POST", .path = "repos/{owner}/{repo}/releases",
+             .fields = rows::release_fields, .headers = rows::accept_json, .when = "!body", .vars = rows::body_is_tag,
+             .body_fields = rows::release_create_fields},
             // 获取仓库的单个 Release (by tag): GET /releases/tags/{tag}.
             {.op = Op::release_get, .method = "GET", .path = "repos/{owner}/{repo}/releases/tags/{tag}",
              .fields = rows::release_fields, .headers = rows::accept},

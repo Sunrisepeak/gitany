@@ -960,7 +960,14 @@ void run_verb(Invocation& inv, Context& ctx, const schema::Noun& noun, const sch
         // read first: the platforms that edit by id need the id
         auto got = core::fetch_release(ctx.transport, res.b(), res.token, tgt.owner, tgt.repo, positionals[0]);
         if (!got) { out = std::unexpected(got.error()); break; }
-        vars["id"] = got->second.value("id", "");
+        // jstr, not value(): a platform that names no id (gitcode) answers null, and value()
+        // throws on a null member (gitcode's `release edit` aborted on it until 2026.12.4.1)
+        vars["id"] = backend::jstr(got->second, "id");
+        // An edit names what it changes; the name and the notes it leaves alone are
+        // sent as they are, because GitCode refuses an edit with no name ("name must
+        // not be empty", measured 2026-12-04) and would blank what is not sent.
+        if (backend::var(vars, "title").empty()) vars["title"] = backend::jstr(got->second, "name");
+        if (backend::var(vars, "body").empty() && !backend::jstr(got->second, "body").empty()) vars["body"] = backend::jstr(got->second, "body");
         out = core::run_op(ctx.transport, res.b(), res.token, backend::Op::release_edit, vars, {}, dry_run);
         if (out) out->requests.insert(out->requests.begin(), got->first.requests.begin(), got->first.requests.end());
         break;

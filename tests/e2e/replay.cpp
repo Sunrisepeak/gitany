@@ -566,6 +566,19 @@ E2E replay{"replay", [] {
         expect(eq(document(gitlab)["error"]["kind"], "unsupported")) << show(gitlab);
     };
 
+    "a gitcode release created without notes carries its tag as its notes: the platform refuses a bare create"_test = [&] {
+        if (platform.base.empty()) skip(platform.why_not());
+        const auto dir = platform.dir("bodyless");
+        auto r = platform.gitcode({"release", "create", "v7", "-R", "o/r", "--json"}, dir);
+        expect(fatal(e2e::succeeded(r))) << show(r);
+        const auto reqs = platform.requests();
+        const auto create = std::ranges::find_if(reqs, [](const auto& q) {
+            return q["method"] == "POST" && q["path"].template get<std::string>().ends_with("/releases");
+        });
+        expect(fatal(create != reqs.end()));
+        expect(eq((*create)["json"]["body"], "v7")) << create->dump();
+    };
+
     "verify downloads the asset through the CDN hop, with no credential on the download"_test = [&] {
         if (platform.base.empty()) skip(platform.why_not());
         const auto dir = platform.dir("verify");

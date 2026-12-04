@@ -2044,7 +2044,7 @@ Result<OpResult> asset_delete(net::Transport& t, const backend::Backend& b, cons
                                      std::format("gitany asset list -R {}/{} --tag {}", org, repo, tag)});
     std::string release_id;
     if (auto got = fetch_release(t, b, token, org, repo, tag); got) release_id = backend::jstr(got->second, "id");
-    const std::string asset_id = found->value("id", std::string()).empty() ? std::string(name) : found->value("id", std::string());
+    const std::string asset_id = backend::jstr(*found, "id").empty() ? std::string(name) : backend::jstr(*found, "id"); // null-safe
     Vars v{{"owner", std::string(org)}, {"repo", std::string(repo)}, {"tag", std::string(tag)}, {"file", std::string(name)},
            {"asset_id", asset_id}, {"release_id", release_id}};
     auto del = plan(b, backend::Op::asset_delete, v);

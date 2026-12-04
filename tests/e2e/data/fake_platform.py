@@ -378,8 +378,11 @@ class Handler(BaseHTTPRequestHandler):
             tag = (self.json_body or {}).get("tag_name", "")
             if tag in ("v1", "v0"):
                 self.json_reply(409, {"message": "release exists"})
+            elif not (self.json_body or {}).get("body"):
+                # GitCode refuses a release with no notes (measured 2026-12-04: a bare 400)
+                self.json_reply(400, {"error_code": 1000, "error_message": "body must not be empty"})
             else:
-                self.json_reply(201, {"id": 78, "tag_name": tag, "name": tag, "body": ""}, h)
+                self.json_reply(201, {"id": 78, "tag_name": tag, "name": tag, "body": self.json_body["body"]}, h)
         elif re.search(r"/releases/\d+$", path) and method == "PATCH":
             j = self.json_body or {}
             self.json_reply(200, {"id": 77, "tag_name": j.get("tag_name", "v1"), "name": j.get("name", "v1"), "body": j.get("body", "")}, h)
