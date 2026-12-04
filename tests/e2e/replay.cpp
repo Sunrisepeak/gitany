@@ -252,6 +252,67 @@ void validates(const nlohmann::json& doc, const nlohmann::json& schema) {
     }
 }
 
+
+// The scripted profile (docs/profile.md): its scenario table, one row per
+// command a script runs — the exit code and the fields it reads.
+struct Scenario {
+    int                      exit = 0;
+    std::vector<std::string> args;
+    std::vector<std::string> fields;
+    bool operator==(const Scenario&) const = default;
+};
+
+std::vector<Scenario> scenarios(const fs::path& file) {
+    std::ifstream         in(file);
+    std::vector<Scenario> out;
+    std::string           line;
+    bool                  table = false;
+    // the words between backticks of a cell
+    const auto quoted = [](std::string_view cell) {
+        std::vector<std::string> words;
+        for (std::size_t at = cell.find('`'); at != std::string_view::npos; at = cell.find('`', at)) {
+            const auto end = cell.find('`', at + 1);
+            if (end == std::string_view::npos) break;
+            words.emplace_back(cell.substr(at + 1, end - at - 1));
+            at = end + 1;
+        }
+        return words;
+    };
+    while (std::getline(in, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.starts_with("## ")) table = line.find("scenarios") != std::string::npos || line.find("场景") != std::string::npos;
+        if (!table || !line.starts_with("| ") || line.size() < 3 || !std::isdigit(static_cast<unsigned char>(line[2]))) continue;
+        std::vector<std::string_view> cells;
+        for (auto part : std::views::split(std::string_view(line), '|')) cells.emplace_back(part.begin(), part.end());
+        if (cells.size() < 4) continue;
+        Scenario row;
+        row.exit = std::stoi(std::string(cells[1]));
+        const auto command = quoted(cells[2]);
+        if (command.size() != 1) continue;
+        for (auto word : std::views::split(std::string_view(command[0]), ' '))
+            if (!std::string_view(word.begin(), word.end()).empty()) row.args.emplace_back(word.begin(), word.end());
+        row.fields = quoted(cells[3]);
+        out.push_back(std::move(row));
+    }
+    return out;
+}
+
+// Whether the document carries the field: `data.tag`, `data[].name` (every
+// element, and at least one), `data.rows[].file`. A null value is present.
+bool carries(const nlohmann::json& j, std::string_view path) {
+    const auto dot  = path.find('.');
+    auto       head = path.substr(0, dot);
+    const auto rest = dot == std::string_view::npos ? std::string_view{} : path.substr(dot + 1);
+    const bool each = head.ends_with("[]");
+    if (each) head.remove_suffix(2);
+    if (!j.is_object() || !j.contains(head)) return false;
+    const auto& v = j[std::string(head)];
+    if (!each) return rest.empty() || carries(v, rest);
+    if (!v.is_array() || v.empty()) return false;
+    return std::ranges::all_of(v, [&](const auto& e) { return rest.empty() ? true : carries(e, rest); });
+}
+
+fs::path docs_dir() { return fs::absolute(fs::path(__FILE__)).parent_path().parent_path().parent_path() / "docs"; }
 } // namespace
 
 E2E replay{"replay", [] {
@@ -400,6 +461,212 @@ E2E replay{"replay", [] {
         expect(fatal(e2e::exited(wrote, 5))) << show(wrote);
         expect(eq(document(wrote)["error"]["uncertain"], true)) << "it may have been applied";
         expect(eq(by_token(platform.requests(), flaky_write).size(), std::size_t{1})) << "a POST is sent once";
+    };
+
+    "a platform that stalls ends at the command's deadline: kind timeout, exit 5, nothing retried past it"_test = [&] {
+        if (platform.base.empty()) skip(platform.why_not());
+        const auto dir = platform.dir("stall");
+        const std::string stall = "STALLAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        const auto began = std::chrono::steady_clock::now();
+        auto r = platform.gitcode({"tag", "list", "-R", "o/r", "--json", "--timeout", "2"}, dir, stall);
+        const auto took = std::chrono::steady_clock::now() - began;
+        expect(fatal(e2e::exited(r, 5))) << show(r);
+        expect(eq(document(r)["error"]["kind"], "timeout")) << show(r);
+        expect(mentions(r, "deadline of 2s")) << show(r);
+        expect(took < std::chrono::seconds{12}) << "the 30 s stall was cut at the deadline";
+        // GITANY_TIMEOUT is the same bound, from the environment
+        auto e = platform.gitcode({"tag", "list", "-R", "o/r", "--json"}, dir, stall, {{"GITANY_TIMEOUT", "2"}});
+        expect(fatal(e2e::exited(e, 5))) << show(e);
+        expect(eq(document(e)["error"]["kind"], "timeout")) << show(e);
+    };
+
+    "a listed asset whose download answers 404 is not_found (7), never a digest mismatch"_test = [&] {
+        if (platform.base.empty()) skip(platform.why_not());
+        const auto dir = platform.dir("gone");
+        {
+            std::ofstream m(dir / "manifest.json");
+            m << std::format(R"({{"file":"gone.tar.gz","sha256":"{}"}})", gitany::sha256::hash(payload).hex());
+        }
+        auto r = platform.gitcode({"asset", "verify", "-R", "o/r", "--tag", "v9", "--manifest", "manifest.json", "--json"}, dir);
+        expect(fatal(e2e::exited(r, 7))) << show(r);
+        const auto row = document(r)["data"]["rows"][0];
+        expect(eq(row["match"], false));
+        expect(eq(row["actual"], "")) << "nothing was hashed";
+        expect(eq(row["error"]["http"], 404)) << show(r);
+    };
+
+    "run download streams each artifact's archive from its signed hop, without the credential; an expired one is reported"_test = [&] {
+        if (platform.base.empty()) skip(platform.why_not());
+        const auto dir = platform.dir("run-download");
+        auto r = platform.github({"run", "download", "4242", "-R", "o/r", "-D", "arts", "--json"}, dir);
+        expect(fatal(e2e::succeeded(r))) << show(r);
+        const auto data = document(r)["data"];
+        expect(fatal(eq(data.size(), std::size_t{2}))) << show(r);
+        expect(eq(data[0]["name"], "dist"));
+        expect(eq(data[0]["bytes"], static_cast<long long>(payload.size())));
+        expect(eq(data[0]["sha256"], gitany::sha256::hash(payload).hex()));
+        expect(eq(data[1]["expired"], true));
+        expect(eq(data[1]["file"].is_null(), true));
+        std::ifstream in(dir / "arts" / "dist.zip", std::ios::binary);
+        const std::string got((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        expect(eq(got, payload));
+        const auto reqs = platform.requests();
+        expect(eq(std::ranges::all_of(reqs, [](const auto& q) {
+                      return !q["path"].template get<std::string>().starts_with("/cdn/") || q["authorization"].is_null();
+                  }),
+                  true)) << "the archive's bytes came without the credential";
+        auto missing = platform.github({"run", "download", "4242", "-R", "o/r", "-n", "nope", "--json"}, dir);
+        expect(fatal(e2e::exited(missing, 7))) << show(missing);
+        auto gitlab = platform.gitlab({"run", "download", "9", "-R", "o/r", "--json"}, dir);
+        expect(eq(document(gitlab)["error"]["kind"], "unsupported")) << show(gitlab);
+    };
+
+    "release get --latest reads the platform's latest; run list carries the trigger, the head's repository, the attempt and a duration; --event narrows"_test = [&] {
+        if (platform.base.empty()) skip(platform.why_not());
+        const auto dir = platform.dir("latest");
+        auto latest = platform.github({"release", "get", "--latest", "-R", "o/r", "--json"}, dir);
+        expect(fatal(e2e::succeeded(latest))) << show(latest);
+        expect(eq(document(latest)["data"]["tag"], "v1"));
+        expect(eq(went(platform.requests(), "/api/v3/repos/o/r/releases/latest"), true));
+        auto both = platform.github({"release", "get", "v1", "--latest", "-R", "o/r", "--json"}, dir);
+        expect(fatal(e2e::exited(both, 2))) << show(both);
+        auto runs = platform.github({"run", "list", "-R", "o/r", "--json"}, dir);
+        expect(fatal(e2e::succeeded(runs))) << show(runs);
+        const auto first = document(runs)["data"][0];
+        expect(eq(first["event"], "push"));
+        expect(eq(first["head_repo"], "o/r"));
+        expect(eq(first["workflow_path"], ".github/workflows/ci.yml"));
+        expect(eq(first["attempt"], 2));
+        expect(eq(first["duration_s"], 160)) << "from run_started_at to updated_at";
+        expect(eq(document(runs)["data"][1]["duration_s"].is_null(), true)) << "a run still going has none";
+        auto pushes = platform.github({"run", "list", "-R", "o/r", "--event", "pull_request", "--json"}, dir);
+        expect(fatal(e2e::succeeded(pushes))) << show(pushes);
+        expect(eq(document(pushes)["data"].size(), std::size_t{1}));
+        expect(eq(document(pushes)["data"][0]["head_repo"], "fork/r"));
+    };
+
+    "api follows a redirect to bytes only into --output-file, and without the credential"_test = [&] {
+        if (platform.base.empty()) skip(platform.why_not());
+        const auto dir = platform.dir("api-redirect");
+        auto to_stdout = platform.github({"api", "repos/o/r/actions/artifacts/7/zip", "--json"}, dir);
+        expect(fatal(e2e::exited(to_stdout, 5))) << show(to_stdout);
+        expect(mentions(to_stdout, "--output-file")) << show(to_stdout);
+        auto to_file = platform.github({"api", "repos/o/r/actions/artifacts/7/zip", "--output-file", "dist.zip", "--json"}, dir);
+        expect(fatal(e2e::succeeded(to_file))) << show(to_file);
+        std::ifstream in(dir / "dist.zip", std::ios::binary);
+        const std::string got((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        expect(eq(got, payload));
+        expect(eq(mentions(to_file, token), false));
+    };
+
+    "mirror --verify only reads: the release must exist, each asset match; a listed asset that answers 404 is not_found, never a mismatch"_test = [&] {
+        if (platform.base.empty()) skip(platform.why_not());
+        const auto dir = platform.dir("mirror-verify");
+        {
+            std::ofstream plan(dir / "plan.json");
+            plan << std::format(R"([{{"platform":"gitcode","org":"o","repo":"r","tag":"v1","assets":[]}},)"
+                                R"({{"platform":"gitcode","org":"o","repo":"r","tag":"v1","assets":[{{"file":"a.tar.gz","sha256":"{0}","path":"a.tar.gz"}}]}},)"
+                                R"({{"platform":"gitcode","org":"o","repo":"r","tag":"v9","assets":[{{"file":"gone.tar.gz","sha256":"{0}"}}]}}])",
+                                gitany::sha256::hash(payload).hex());
+        }
+        const auto before = platform.requests().size();
+        auto r = platform.gitcode({"mirror", "--plan", "plan.json", "--verify", "--json"}, dir);
+        expect(fatal(e2e::exited(r, 7))) << show(r);
+        const auto steps = document(r)["data"]["steps"];
+        expect(fatal(eq(steps.size(), std::size_t{3}))) << show(r);
+        expect(eq(steps[0]["op"], "release.get"));
+        expect(eq(steps[0]["result"], "exists"));
+        expect(eq(steps[1]["op"], "asset.verify")) << "a path in the plan is not uploaded under --verify";
+        expect(eq(steps[1]["result"], "verified"));
+        expect(eq(steps[2]["result"], "failed"));
+        expect(eq(steps[2]["error"]["kind"], "not_found"));
+        const auto reqs = platform.requests();
+        for (std::size_t i = before; i < reqs.size(); ++i)
+            expect(eq(reqs[i]["method"], "GET")) << reqs[i].dump() << " — --verify wrote something";
+        auto both = platform.gitcode({"mirror", "--plan", "plan.json", "--verify", "--replace", "--json"}, dir);
+        expect(fatal(e2e::exited(both, 2))) << show(both);
+    };
+
+    "file put creates, leaves the same bytes unchanged, replaces only at --expect-sha, and names a conflict; file get reads the blob sha and the text (github and gitcode shapes)"_test = [&] {
+        if (platform.base.empty()) skip(platform.why_not());
+        const auto dir = platform.dir("file");
+        write_text(dir / "one.json", "{\"v\":1}\n");
+        write_text(dir / "two.json", "{\"v\":2}\n");
+        for (const std::string_view shape : {"github", "gitcode"}) {
+            const auto as = [&](std::initializer_list<std::string> args) {
+                return shape == "github" ? platform.github(args, dir) : platform.gitcode(args, dir);
+            };
+            const std::string path = std::format("deep/{}/pointer.json", shape);
+            auto created = as({"file", "put", path, "-R", "o/r", "--from", "one.json", "-m", "create", "--json"});
+            expect(fatal(e2e::succeeded(created))) << show(created);
+            expect(eq(document(created)["data"]["action"], "created")) << shape;
+            const auto first = document(created)["data"]["sha"].get<std::string>();
+            auto same = as({"file", "put", path, "-R", "o/r", "--from", "one.json", "-m", "again", "--json"});
+            expect(eq(document(same)["data"]["action"], "unchanged")) << shape << ": nothing is written for the same bytes";
+            auto bare = as({"file", "put", path, "-R", "o/r", "--from", "two.json", "-m", "replace", "--json"});
+            expect(fatal(e2e::exited(bare, 8))) << show(bare);
+            expect(mentions(bare, "--expect-sha " + first)) << "the remedy names the sha to replace";
+            auto stale = as({"file", "put", path, "-R", "o/r", "--from", "two.json", "-m", "replace", "--expect-sha", std::string(40, '0'), "--json"});
+            expect(fatal(e2e::exited(stale, 8))) << show(stale);
+            auto updated = as({"file", "put", path, "-R", "o/r", "--from", "two.json", "-m", "replace", "--expect-sha", first, "--json"});
+            expect(fatal(e2e::succeeded(updated))) << show(updated);
+            expect(eq(document(updated)["data"]["action"], "updated")) << shape;
+            auto got = as({"file", "get", path, "-R", "o/r", "--json"});
+            expect(fatal(e2e::succeeded(got))) << show(got);
+            expect(eq(document(got)["data"]["text"], "{\"v\":2}\n")) << shape;
+            expect(eq(document(got)["data"]["sha"], document(updated)["data"]["sha"])) << shape;
+            auto missing = as({"file", "get", "nope.json", "-R", "o/r", "--json"});
+            expect(fatal(e2e::exited(missing, 7))) << show(missing);
+            auto escape = as({"file", "get", "../x", "-R", "o/r", "--json"});
+            expect(fatal(e2e::exited(escape, 2))) << show(escape);
+            auto plan = as({"file", "put", path, "-R", "o/r", "--from", "two.json", "-m", "x", "--expect-sha", first, "--dry-run", "--json"});
+            expect(fatal(e2e::succeeded(plan))) << show(plan);
+            expect(eq(document(plan)["data"].size(), std::size_t{2})) << "the read, then the write";
+        }
+        auto gitlab = platform.gitlab({"file", "get", "x.json", "-R", "o/r", "--json"}, dir);
+        expect(eq(document(gitlab)["error"]["kind"], "unsupported")) << show(gitlab);
+    };
+
+    "a gitcode release created without notes carries its tag as its notes: the platform refuses a bare create"_test = [&] {
+        if (platform.base.empty()) skip(platform.why_not());
+        const auto dir = platform.dir("bodyless");
+        auto r = platform.gitcode({"release", "create", "v7", "-R", "o/r", "--json"}, dir);
+        expect(fatal(e2e::succeeded(r))) << show(r);
+        const auto reqs = platform.requests();
+        const auto create = std::ranges::find_if(reqs, [](const auto& q) {
+            return q["method"] == "POST" && q["path"].template get<std::string>().ends_with("/releases");
+        });
+        expect(fatal(create != reqs.end()));
+        expect(eq((*create)["json"]["body"], "v7")) << create->dump();
+    };
+
+    "run watch answers the finished run with its jobs; --anonymous sends no credential and says so"_test = [&] {
+        if (platform.base.empty()) skip(platform.why_not());
+        const auto dir = platform.dir("watch");
+        auto w = platform.github({"run", "watch", "4242", "-R", "o/r", "--interval", "1", "--exit-status", "--json"}, dir);
+        expect(fatal(e2e::succeeded(w))) << show(w);
+        expect(eq(document(w)["data"]["status"], "done"));
+        expect(eq(document(w)["data"]["jobs"].size(), std::size_t{3}));
+        const auto before = platform.requests().size();
+        // the fake's own host names the instance: with no account, nothing else would
+        const auto host = platform.base.substr(std::string_view("https://").size());
+        auto anon = platform.run({"release", "get", "--latest", "-R", host + "/o/r", "--platform", "github", "--anonymous", "--json"}, dir);
+        expect(fatal(e2e::succeeded(anon))) << show(anon);
+        expect(eq(document(anon)["meta"]["account"], "anonymous"));
+        const auto notes = document(anon)["meta"]["degradations"];
+        expect(std::ranges::any_of(notes, [](const auto& n) { return n.template get<std::string>().starts_with("anonymous: "); })) << notes.dump();
+        const auto reqs = platform.requests();
+        expect(fatal(reqs.size() > before));
+        for (std::size_t i = before; i < reqs.size(); ++i) expect(eq(reqs[i]["authorization"].is_null(), true)) << reqs[i].dump();
+    };
+
+    "an asset past the first 30 of a release is found: verify reads every asset the release lists"_test = [&] {
+        if (platform.base.empty()) skip(platform.why_not());
+        const auto dir = platform.dir("thirty-five");
+        write_text(dir / "m.json", std::format(R"({{"file":"f35.bin","sha256":"{}"}})", gitany::sha256::hash(payload).hex()));
+        auto r = platform.github({"asset", "verify", "-R", "o/r", "--tag", "v35", "--manifest", "m.json", "--json"}, dir);
+        expect(fatal(e2e::succeeded(r))) << show(r);
+        expect(eq(document(r)["data"]["ok"], true));
     };
 
     "verify downloads the asset through the CDN hop, with no credential on the download"_test = [&] {
@@ -1364,7 +1631,7 @@ fields = [{{ to = "id", from = "/id", conv = "id" }}, {{ to = "tag", from = "/ta
         expect(eq(lj["data"][0]["conclusion"], "success"));
         expect(eq(lj["data"][0]["branch"], "main"));
         expect(eq(lj["data"][0]["created_at"], "2026-02-03T04:05:06Z"));
-        expect(eq(lj["data"][0]["duration_s"].is_null(), true)) << "github states no duration";
+        expect(eq(lj["data"][0]["duration_s"], 160)) << "github states no duration: it is read from the start and the last update";
 
         auto view = platform.github({"run", "view", "4242", "-R", "o/r", "--json"}, dir);
         expect(fatal(e2e::succeeded(view))) << show(view);
@@ -1385,7 +1652,10 @@ fields = [{{ to = "id", from = "/id", conv = "id" }}, {{ to = "tag", from = "/ta
         auto artifacts = platform.github({"run", "artifacts", "4242", "-R", "o/r", "--json"}, dir);
         expect(fatal(e2e::succeeded(artifacts))) << show(artifacts);
         expect(eq(document(artifacts)["data"][0]["name"], "dist"));
-        expect(eq(document(artifacts)["data"][0]["size"], 12));
+        expect(eq(document(artifacts)["data"][0]["size"], static_cast<long long>(payload.size())));
+        expect(eq(document(artifacts)["data"][0]["id"], "7"));
+        expect(eq(document(artifacts)["data"][0]["digest"], gitany::sha256::hash(payload).hex())) << "sha256: stripped, lowercase";
+        expect(eq(document(artifacts)["data"][1]["expired"], true));
 
         auto cancel = platform.github({"run", "cancel", "4242", "-R", "o/r", "--yes", "--json"}, dir);
         expect(fatal(e2e::succeeded(cancel))) << show(cancel);
@@ -1688,5 +1958,29 @@ fields = [{{ to = "id", from = "/id", conv = "id" }}, {{ to = "tag", from = "/ta
         }
         expect(rehearsed.size() >= 40) << rehearsed.size() << " verb and platform pairs rehearsed";
         expect(checked.size() >= 40) << checked.size() << " options checked";
+    };
+    "the scripted profile holds: every scenario of docs/profile.md answers its exit code and carries the fields a script reads"_test = [&] {
+        if (platform.base.empty()) skip(platform.why_not());
+        const auto rows = scenarios(docs_dir() / "profile.md");
+        expect(fatal(rows.size() >= 20)) << rows.size() << " scenarios read from docs/profile.md";
+        expect(eq(scenarios(docs_dir() / "profile.zh-CN.md") == rows, true)) << "the two languages state one table";
+        const auto dir = platform.dir("profile");
+        const auto digest = gitany::sha256::hash(payload).hex();
+        write_text(dir / "a.tar.gz", payload);
+        write_text(dir / "b.tar.gz", "other bytes\n");
+        write_text(dir / "pointer.json", "{\"index\":\"v1\"}\n");
+        write_text(dir / "manifest.json", std::format(R"({{"file":"a.tar.gz","sha256":"{}"}})", digest));
+        write_text(dir / "plan.json", std::format(R"([{{"platform":"github","org":"o","repo":"r","tag":"v1","assets":[{{"file":"a.tar.gz","sha256":"{}"}}]}}])", digest));
+        for (const auto& row : rows) {
+            auto args = row.args;
+            args.push_back("--json");
+            auto r = platform.run(args, dir, {{"GITANY_HOST_GITHUB", platform.base}, {"GITANY_TOKEN_GITHUB", token}});
+            std::string line;
+            for (const auto& a : row.args) line += (line.empty() ? "" : " ") + a;
+            expect(e2e::exited(r, row.exit)) << line << " exits " << row.exit << "\n" << show(r);
+            const auto doc = document(r);
+            expect(fatal(is_envelope(doc))) << line << "\n" << show(r);
+            for (const auto& f : row.fields) expect(carries(doc, f)) << line << ": no " << f << " in " << doc.dump();
+        }
     };
 }};

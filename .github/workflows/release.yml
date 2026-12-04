@@ -239,26 +239,50 @@ jobs:
           path: dist
           merge-multiple: true
 
+      # gitany releases itself with the previous gitany (the version xim-pkgindex
+      # installs): a release that cannot draft itself is caught by the one before
+      # it, and the job holds no second client.
+      - name: Install Xlings and the previous gitany
+        run: |
+          set -o pipefail
+          for attempt in 1 2 3 4 5 6; do
+            if curl -fsSL https://raw.githubusercontent.com/openxlings/xlings/refs/heads/main/tools/other/quick_install.sh | bash; then break; fi
+            [ "$attempt" = 6 ] && exit 1
+            sleep 45
+          done
+          export PATH="$HOME/.xlings/subos/current/bin:$PATH"
+          echo "$HOME/.xlings/subos/current/bin" >> "$GITHUB_PATH"
+          for attempt in 1 2 3 4 5 6; do
+            xlings update > /dev/null 2>&1 || true
+            if xlings install gitany -y; then break; fi
+            [ "$attempt" = 6 ] && exit 1
+            sleep 45
+          done
+          gitany --version
+
       - name: Draft release v${{ needs.descriptor.outputs.version }}
         env:
-          GH_TOKEN: ${{ github.token }}
+          # the job's token, as gitany's account for github.com, in this step alone
+          GITANY_TOKEN_GITHUB: ${{ github.token }}
           VERSION: ${{ needs.descriptor.outputs.version }}
         run: |
           shopt -s nullglob
           assets=(dist/gitany-*.tar.gz dist/gitany-*.okb dist/SHA256SUMS dist/gitany.lua)
           # A literal name stays in the array even when the file is not there; name the miss here
-          # instead of letting `gh` print something else about it.
+          # instead of letting the upload print something else about it.
           for a in "${assets[@]}"; do
             [ -f "$a" ] || { echo "::error::missing asset: $a"; exit 1; }
             echo "asset: $a"
           done
-          if gh release view "v$VERSION" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            echo "release v$VERSION exists; refusing to change its assets"; exit 1
-          fi
           # The package's paragraph as the two published releases state it ("with the .okso they
           # link" was hand-edited out of both), then what changed: docs/release-notes/<version>.md,
           # when the tree has it. What changed is not written here, where it would go stale.
-          notes="One package for every system: the x86_64 and aarch64 OpenKal images of gitany, and launchers for POSIX and Windows. The images link nothing — the libraries are vendored into them. The runner is a dependency: xlings installs xim:okrun once (the descriptor's deps) and every such package reuses it. The .okb holds the images alone. gitany.lua is the xim-pkgindex descriptor. Verify with SHA256SUMS."
-          if [ -f "docs/release-notes/$VERSION.md" ]; then notes="$notes"$'\n\n'"$(cat "docs/release-notes/$VERSION.md")"; fi
-          gh release create "v$VERSION" "${assets[@]}" --repo "$GITHUB_REPOSITORY" --draft \
-            --title "gitany $VERSION" --notes "$notes"
+          printf '%s' "One package for every system: the x86_64 and aarch64 OpenKal images of gitany, and launchers for POSIX and Windows. The images link nothing — the libraries are vendored into them. The runner is a dependency: xlings installs xim:okrun once (the descriptor's deps) and every such package reuses it. The .okb holds the images alone. gitany.lua is the xim-pkgindex descriptor. Verify with SHA256SUMS." > notes.md
+          if [ -f "docs/release-notes/$VERSION.md" ]; then printf '\n\n' >> notes.md; cat "docs/release-notes/$VERSION.md" >> notes.md; fi
+          repo="github.com/$GITHUB_REPOSITORY"
+          # Ensured, so a rerun after a failed upload completes the draft: an existing release is
+          # reported and never edited, an asset with the same bytes is left as it is, and other
+          # bytes under a published name are refused (8). Nothing reviewed is ever replaced.
+          gitany release create "v$VERSION" -R "$repo" --draft true --name "gitany $VERSION" --body-file notes.md \
+            --target "$GITHUB_SHA"
+          gitany asset upload "${assets[@]}" -T "v$VERSION" -R "$repo"

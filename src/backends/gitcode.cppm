@@ -22,6 +22,11 @@ import gitany.backend.model;
 // The rows' tables. Not exported: the partition reaches them through ops().
 namespace gitany::backend::gitcode::rows {
 
+// A contents write: the message, the bytes as base64, the sha it replaces when
+// it replaces one, the branch when one is named.
+constexpr BodyField file_put_fields[]{{"message", "message", "string", "", true}, {"content", "content", "string", "", true},
+                                      {"sha", "sha", "string"}, {"branch", "branch", "string"}};
+
 using enum Conv;
 
 constexpr Header accept[]     = {{"Accept", "application/json"}};
@@ -35,6 +40,7 @@ constexpr BodyField repo_update_fields[]{{"name", "name", "string"}, {"descripti
 // not passed; the create used to write `"private":false` whatever --visibility said.
 constexpr BodyField repo_create_fields[]{{"name", "name", "string", "", true}, {"description", "description", "string"},
                                          {"private", "visibility", "bool", "private"}};
+constexpr Var body_is_tag[]{Var{.name = "body", .tmpl = "{tag}"}};
 constexpr BodyField release_create_fields[]{{"tag_name", "tag", "", "", true}, {"name", "title"}, {"body", "body"},
                                             {"prerelease", "prerelease", "bool", "true"}, {"target_commitish", "target", "string"}};
 constexpr std::string_view merge_methods[]{"merge"};   // the v5 merge endpoint states one way
@@ -259,10 +265,30 @@ private:
              .query = "per_page={#limit}&page={#page}&direction=desc", .page = page_param, .fields = rows::release_fields,
              .headers = rows::accept},
             // 创建 Release: POST /api/v5/repos/{owner}/{repo}/releases; the members are what was given.
+            // A create with no body is refused with a bare 400 (measured 2026-12-04 on a
+            // scratch repository: the same request with a body is 201), so a release
+            // given no notes is created with its tag as its notes, as the mirror
+            // repositories' releases always were.
             {.op = Op::release_create, .method = "POST", .path = "repos/{owner}/{repo}/releases",
-             .fields = rows::release_fields, .headers = rows::accept_json, .body_fields = rows::release_create_fields},
+             .fields = rows::release_fields, .headers = rows::accept_json, .when = "body", .body_fields = rows::release_create_fields},
+            {.op = Op::release_create, .method = "POST", .path = "repos/{owner}/{repo}/releases",
+             .fields = rows::release_fields, .headers = rows::accept_json, .when = "!body", .vars = rows::body_is_tag,
+             .body_fields = rows::release_create_fields},
             // 获取仓库的单个 Release (by tag): GET /releases/tags/{tag}.
             {.op = Op::release_get, .method = "GET", .path = "repos/{owner}/{repo}/releases/tags/{tag}",
+             .fields = rows::release_fields, .headers = rows::accept},
+            // The contents route (measured 2026-12-04 on a scratch repository): a file's
+            // blob sha and base64 content; POST creates, PUT replaces the sha it names
+            // (a stale one answers 400).
+            {.op = Op::file_get, .method = "GET", .path = "repos/{owner}/{repo}/contents/{#path}", .query = "{?ref=ref}",
+             .headers = rows::accept},
+            {.op = Op::file_put, .method = "POST", .path = "repos/{owner}/{repo}/contents/{#path}", .headers = rows::accept_json,
+             .when = "!sha", .body_fields = rows::file_put_fields},
+            {.op = Op::file_put, .method = "PUT", .path = "repos/{owner}/{repo}/contents/{#path}", .headers = rows::accept_json,
+             .when = "sha", .body_fields = rows::file_put_fields},
+            // The latest release (measured 2026-12-04 on xlings-res-1/gitany: 200, the
+            // newest release that is not a prerelease, in the release's own shape).
+            {.op = Op::release_latest, .method = "GET", .path = "repos/{owner}/{repo}/releases/latest",
              .fields = rows::release_fields, .headers = rows::accept},
             // The same release: its `assets` is the list.
             {.op = Op::assets_list, .method = "GET", .path = "repos/{owner}/{repo}/releases/tags/{tag}",
@@ -445,6 +471,8 @@ private:
         // (actions/workflows/{id}/dispatches: `ref` and an `inputs` object); its body was not spent.
         {backend::Op::run_logs, backend::Support::unsupported, "a job's step log is a POST query answering JSON (actions/runs/{id}/jobs/{job}/logs), not a byte stream: gitany api -X POST /api/v8/repos/<owner>/<repo>/actions/runs/<id>/jobs/<job>/logs"},
         {backend::Op::run_artifacts, backend::Support::planned, "the run's artifacts route answered an empty list to a credentialed probe; the item shape is unverified"},
+        {backend::Op::artifact_download, backend::Support::planned, "no artifact has been read from a run here yet, so its archive route is unverified"},
+
         {backend::Op::workflow_list, backend::Support::planned, "the workflows route answered an empty list for a repository that has run a workflow; the item shape is unverified"},
         {backend::Op::workflow_start, backend::Support::planned, "the dispatch route is published (actions/workflows/{id}/dispatches, /api/v8: `ref` and an `inputs` object); its body's exact shape is unverified — no pipeline was started on the probe account's behalf"},
         // A job is not retried alone: the failed jobs of a run are, by their ids.

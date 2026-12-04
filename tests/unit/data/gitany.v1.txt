@@ -1,0 +1,105 @@
+# gitany.v1: the names a scripted caller may read. A word leaves only with a new schema version;
+# a new word is added here in the change that adds it (tests/unit/schema.cpp).
+command asset.delete action
+command asset.download action
+command asset.list asset[]
+command asset.upload upload
+command asset.verify verify
+command branch.create action
+command branch.delete action
+command branch.list ref[]
+command commit.checks check[]
+command commit.compare compare
+command commit.get commit
+command commit.list commit[]
+command file.get content
+command file.put action
+command issue.close action
+command issue.comment action
+command issue.comments comment[]
+command issue.create action
+command issue.edit action
+command issue.get issue
+command issue.labels action
+command issue.list issue[]
+command issue.reopen action
+command label.create action
+command label.delete action
+command label.list label[]
+command milestone.list milestone[]
+command pr.close action
+command pr.comment action
+command pr.comments comment[]
+command pr.create action
+command pr.edit action
+command pr.files file[]
+command pr.get pr
+command pr.labels action
+command pr.list pr[]
+command pr.merge action
+command pr.reopen action
+command pr.reviews review[]
+command release.create action
+command release.delete action
+command release.edit action
+command release.get release
+command release.list release[]
+command repo.archive action
+command repo.create action
+command repo.delete action
+command repo.get repo
+command repo.list repo[]
+command repo.set-default none
+command repo.update action
+command run.artifacts artifact[]
+command run.cancel action
+command run.download download
+command run.jobs job[]
+command run.list run[]
+command run.logs raw
+command run.retry action
+command run.view run
+command run.watch run
+command search.code search_result[]
+command search.issue search_result[]
+command search.pr search_result[]
+command search.repo search_result[]
+command tag.create action
+command tag.delete action
+command tag.list ref[]
+command workflow.list workflow[]
+command workflow.start action
+envelope data error meta ok run schema
+error exit http kind message permissions planned platform remedy retry_after uncertain
+error.exit 1 2 3 4 5 6 7 8
+error.kind auth config conflict internal not_found rate_limit remote timeout unsupported usage verify
+meta account command degradations dry_run duration_ms host pagination platform rate_limit redactions target
+shape action action branch bytes commit file kind name number out owner path platform repo sha tag
+shape action.action archived closed created deleted downloaded found merged reopened unarchived unchanged updated
+shape artifact digest expired id name size url
+shape asset digest id name size url
+shape check completed_at conclusion name started_at status url
+shape comment body created_at id url user
+shape commit author date sha summary url
+shape compare ahead behind commits commits[].author commits[].date commits[].sha commits[].summary commits[].url status
+shape content path ref sha size text
+shape download bytes expired file id name sha256
+shape file additions changes deletions path previous_path status
+shape issue base body created_at head head_sha id labels merged number state title updated_at url
+shape job completed_at conclusion id name started_at status url
+shape label color description id name
+shape milestone due_on id number state title
+shape none
+shape pr base body commits commits[].author commits[].date commits[].sha commits[].summary commits[].url created_at draft files_changed head head_sha id labels merge_state mergeable merged number state title updated_at url user
+shape raw
+shape ref name protected sha
+shape release body created_at draft id name prerelease published_at tag url
+shape repo archived default_branch description full_name id name owner private url visibility
+shape requests body_bytes header_names method url
+shape review body state submitted_at user
+shape run attempt branch conclusion created_at duration_s event head_repo id jobs sha status url workflow workflow_path
+shape search_result id kind path repo title updated_at url
+shape steps steps steps[].account steps[].detail steps[].error steps[].error.http steps[].error.kind steps[].error.message steps[].file steps[].index steps[].ok steps[].op steps[].platform steps[].result steps[].status steps[].target
+shape upload bytes file url
+shape verify ok rows rows[].actual rows[].error rows[].error.http rows[].error.kind rows[].error.message rows[].expected rows[].file rows[].match rows[].xxh64_actual rows[].xxh64_expected
+shape workflow id name path state url

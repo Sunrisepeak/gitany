@@ -43,7 +43,7 @@ export namespace gitany::cli {
 
 // The one copy of the version beside mcpp.toml's: tests/e2e/cli.cpp holds the
 // two together (the program states what the manifest declares).
-inline constexpr std::string_view version = "2026.12.3.5";
+inline constexpr std::string_view version = "2026.12.4.1";
 
 // --- the invocation ----------------------------------------------------------------------
 
@@ -61,6 +61,8 @@ struct Invocation {
     bool           silent   = false; // api --silent: nothing printed, the exit code is the answer
     bool           include  = false; // api --include: the status line and the headers before the body
     bool           raw_answer = false; // a byte stream was the answer (run logs, auth token): no envelope follows it
+    long           deadline_s = 0;     // the whole command's bound, seconds; 0 = none (design §7.4)
+    bool           deadline_stated = false; // --timeout, GITANY_TIMEOUT or the config named one, 0 included
     std::filesystem::path home; // the tool's directory (GITANY_HOME / ~/.gitany), for what is kept
     std::vector<std::string> secrets;
 
@@ -363,8 +365,11 @@ backend::Result<target::Target> resolve_target(Invocation& inv, const Context& c
 // The account for a scope (design §6.1) and its header. The scope's host is
 // the target's spelling of it: "" for a platform's own host, an override for
 // a self-managed instance; an account matches when its host matches that.
+backend::Result<Resolved> resolve_anonymous(Invocation& inv, const Scope& scope, const target::Target* tgt);
+
 backend::Result<Resolved> resolve_account(Invocation& inv, Context& ctx, const Scope& scope, std::string_view name,
                                           const cl::ParsedArgs& p, const target::Target* tgt) {
+    if (p.is_flag_set("anonymous")) return resolve_anonymous(inv, scope, tgt);
     auto acc = auth::pick(ctx.accounts, name, scope.backend, scope.host);
     if (!acc) return std::unexpected(acc.error());
     const auto* desc = backend::find((*acc)->backend);
@@ -403,6 +408,30 @@ backend::Result<Resolved> resolve_account(Invocation& inv, Context& ctx, const S
     inv.meta.backend = desc->id;
     inv.meta.account = (*acc)->name;
     inv.meta.host    = r.tgt.host.empty() ? std::string(desc->web_host) : r.tgt.host;
+    return r;
+}
+
+// --anonymous (gitany#21, U2): the platform's own API with no credential, said
+// as a degradation with the unauthenticated limit the platform states.
+backend::Result<Resolved> resolve_anonymous(Invocation& inv, const Scope& scope, const target::Target* tgt) {
+    const auto* desc = backend::find(scope.backend.empty() ? std::string_view{"github"} : std::string_view{scope.backend});
+    if (!desc) return std::unexpected(unknown_platform(scope.backend, ""));
+    Resolved r;
+    r.desc            = desc;
+    r.token.anonymous = true;
+    r.token.backend   = desc->id;
+    r.token.account   = "anonymous";
+    if (tgt) r.tgt = *tgt;
+    r.tgt.backend  = desc->id;
+    r.tgt.api_base = auth::api_base(*desc, scope.host);
+    r.backend_     = backend::make(desc->id, scope.host);
+    const auto note = std::format("anonymous: no credential is sent; {}'s limit for an unauthenticated client applies{}", desc->id,
+                                  desc->id == std::string_view{"github"} ? " (60 requests an hour per address)" : "");
+    inv.meta.degradations.push_back(note);
+    warn(inv, note);
+    inv.meta.backend = desc->id;
+    inv.meta.account = "anonymous";
+    inv.meta.host    = std::string(desc->web_host);
     return r;
 }
 
@@ -490,6 +519,7 @@ backend::Vars vars_for(const schema::Noun& noun, const schema::Verb& verb, const
         put("head", p.value("head").value_or(""));
         put("base", p.value("base").value_or(""));
         put("labels", p.value("labels").value_or(""));
+        put("label", p.value("label").value_or("")); // issue list's filter, where the platform takes it
     } else if (n == "repo") {
         put("name", p.value("name").value_or(first)); // update's --name; create's positional
         // the rows read --org as `owner`: an organization's repositories, or the create in it;
@@ -507,6 +537,7 @@ backend::Vars vars_for(const schema::Noun& noun, const schema::Verb& verb, const
         put("workflow", p.value("workflow").value_or("")); // run list's filters, where the platform takes them
         put("branch", p.value("branch").value_or(""));
         put("sha", p.value("sha").value_or(""));
+        put("event", p.value("event").value_or(""));
         v["failed"] = p.is_flag_set("failed") ? "true" : ""; // run retry --failed: the jobs that did not pass
     }
     if (n != "commit") put("ref", p.value("ref").value_or(""));
@@ -558,6 +589,9 @@ void learn(Invocation& inv, const Resolved& r, const core::OpResult& res, long l
 // flow, the data.
 void run_verb(Invocation& inv, Context& ctx, const schema::Noun& noun, const schema::Verb& verb, const cl::ParsedArgs& p) {
     inv.meta.command = schema::command_name(noun.name, verb.name);
+    // A CI run that states no bound gets one, unless the verb moves a file or
+    // waits by design: a stalled platform then costs two minutes, not the job.
+    if (inv.ci && !inv.deadline_stated && !verb.long_running) net::arm_deadline(std::chrono::seconds{120});
     Scoped           h(ctx.log, inv, inv.meta.command);
     const auto       positionals = p.positionals;
     // a required option, refused before the account and before any request
@@ -790,7 +824,8 @@ void run_verb(Invocation& inv, Context& ctx, const schema::Noun& noun, const sch
                 }
             }
         }
-        out = core::run_op(ctx.transport, res.b(), res.token, verb.op, vars, page, dry_run);
+        out = verb.op == backend::Op::assets_list ? core::asset_list(ctx.transport, res.b(), res.token, vars, page, dry_run)
+                                                  : core::run_op(ctx.transport, res.b(), res.token, verb.op, vars, page, dry_run);
         break;
     }
     case schema::Flow::repo_create: {
@@ -882,7 +917,14 @@ void run_verb(Invocation& inv, Context& ctx, const schema::Noun& noun, const sch
         if (!v) return report(inv, v.error());
         set_data(inv, "verify", v->json());
         inv.meta.target = {{"owner", tgt.owner}, {"repo", tgt.repo}, {"tag", p.value("tag").value_or("")}};
-        if (!v->all_match()) inv.exit_code = 6;
+        // A mismatch is 6; a row that could not be read was not compared, and
+        // its class decides (7 for a missing asset, 5 for a failed download),
+        // unless a real mismatch is in the same report (design §5.2's order).
+        if (!v->all_match()) {
+            const bool mismatch = std::ranges::any_of(v->rows, [](const auto& r) { return !r.match && !r.error; });
+            const auto failed   = std::ranges::find_if(v->rows, [](const auto& r) { return r.error.has_value(); });
+            inv.exit_code = mismatch || failed == v->rows.end() ? 6 : core::exit_code(*failed->error);
+        }
         return;
     }
     case schema::Flow::asset_download: {
@@ -916,7 +958,16 @@ void run_verb(Invocation& inv, Context& ctx, const schema::Noun& noun, const sch
         break;
     }
     case schema::Flow::release_get:
-        if (positionals.empty()) return report(inv, backend::Error{backend::ErrCode::Usage, "required argument 'tag' missing", "pass the release's tag"});
+        // --latest is the platform's own latest release; a tag named `latest` is
+        // `release get latest` (a repository can have both)
+        if (p.is_flag_set("latest")) {
+            if (!positionals.empty())
+                return report(inv, backend::Error{backend::ErrCode::Usage, "--latest names the release itself: drop the tag, or drop --latest",
+                                                  "gitany release get --latest, or gitany release get <tag>"});
+            out = core::release_latest(ctx.transport, res.b(), res.token, vars, dry_run);
+            break;
+        }
+        if (positionals.empty()) return report(inv, backend::Error{backend::ErrCode::Usage, "required argument 'tag' missing", "pass the release's tag, or --latest"});
         out = core::release_get(ctx.transport, res.b(), res.token, tgt.owner, tgt.repo, positionals[0], dry_run);
         break;
     case schema::Flow::release_edit: {
@@ -937,7 +988,14 @@ void run_verb(Invocation& inv, Context& ctx, const schema::Noun& noun, const sch
         // read first: the platforms that edit by id need the id
         auto got = core::fetch_release(ctx.transport, res.b(), res.token, tgt.owner, tgt.repo, positionals[0]);
         if (!got) { out = std::unexpected(got.error()); break; }
-        vars["id"] = got->second.value("id", "");
+        // jstr, not value(): a platform that names no id (gitcode) answers null, and value()
+        // throws on a null member (gitcode's `release edit` aborted on it until 2026.12.4.1)
+        vars["id"] = backend::jstr(got->second, "id");
+        // An edit names what it changes; the name and the notes it leaves alone are
+        // sent as they are, because GitCode refuses an edit with no name ("name must
+        // not be empty", measured 2026-12-04) and would blank what is not sent.
+        if (backend::var(vars, "title").empty()) vars["title"] = backend::jstr(got->second, "name");
+        if (backend::var(vars, "body").empty() && !backend::jstr(got->second, "body").empty()) vars["body"] = backend::jstr(got->second, "body");
         out = core::run_op(ctx.transport, res.b(), res.token, backend::Op::release_edit, vars, {}, dry_run);
         if (out) out->requests.insert(out->requests.begin(), got->first.requests.begin(), got->first.requests.end());
         break;
@@ -956,6 +1014,44 @@ void run_verb(Invocation& inv, Context& ctx, const schema::Noun& noun, const sch
     case schema::Flow::commit_checks: {
         core::Page page{limit, p.value_as<long>("page").value_or(1), p.value_as<long>("max-pages").value_or(ctx.settings.max_pages)};
         out = core::commit_checks(ctx.transport, res.b(), res.token, vars, page, dry_run);
+        break;
+    }
+    case schema::Flow::file_get:
+        if (positionals.empty()) return report(inv, backend::Error{backend::ErrCode::Usage, "required argument 'path' missing", "pass the file's path"});
+        vars["path"] = positionals[0];
+        if (auto r = p.value("ref"); r && !r->empty()) vars["ref"] = *r;
+        out = core::file_get(ctx.transport, res.b(), res.token, vars, std::filesystem::path(p.value("out").value_or("")), dry_run);
+        break;
+    case schema::Flow::file_put:
+        if (positionals.empty()) return report(inv, backend::Error{backend::ErrCode::Usage, "required argument 'path' missing", "pass the file's path"});
+        vars["path"]    = positionals[0];
+        vars["message"] = p.value("message").value_or("");
+        if (auto br = p.value("branch"); br && !br->empty()) vars["branch"] = *br;
+        out = core::file_put(ctx.transport, res.b(), res.token, vars, std::filesystem::path(p.value("from").value_or("")),
+                             p.value("expect-sha").value_or(""), dry_run);
+        if (out && !dry_run && out->data.value("action", "") == "unchanged") inv.human_override = std::format("unchanged: {} is already those bytes", positionals[0]);
+        break;
+    case schema::Flow::run_watch: {
+        long every = p.value_as<long>("interval").value_or(10);
+        if (every < 1) every = 1;
+        out = core::run_watch(ctx.transport, res.b(), res.token, vars, std::chrono::seconds{every},
+                              p.value_as<long>("max-pages").value_or(ctx.settings.max_pages), dry_run, [&inv](const nlohmann::json& run) {
+                                  event(inv, "run.poll", {{"id", backend::jstr(run, "id")}, {"status", backend::jstr(run, "status")}});
+                              });
+        if (out && !dry_run && p.is_flag_set("exit-status")) {
+            const auto word = backend::jstr(out->data, "conclusion");
+            if (word != "success" && word != "skipped") {
+                err(inv, std::format("run {} concluded {}", positionals.empty() ? "" : positionals[0], word.empty() ? "none" : word));
+                inv.exit_code = 5;
+            }
+        }
+        break;
+    }
+    case schema::Flow::run_download: {
+        std::vector<std::string> names;
+        for (const auto part : std::views::split(p.value("name").value_or(""), ','))
+            if (std::string one(part.begin(), part.end()); !one.empty()) names.push_back(std::move(one));
+        out = core::run_download(ctx.transport, res.b(), res.token, vars, names, std::filesystem::path(p.value("dir").value_or(".")), dry_run);
         break;
     }
     }
@@ -1125,6 +1221,14 @@ std::vector<std::string> human_lines(Invocation& inv) {
         }
         return out;
     }
+    if (shape == "download") {
+        for (const auto& d : inv.data) {
+            if (d.value("expired", false)) out.push_back(std::format("{}: expired, nothing to download", d["name"].get<std::string>()));
+            else out.push_back(std::format("downloaded {} ({} bytes) -> {}", d["name"].get<std::string>(), output::human_value(d["bytes"]),
+                                           d["file"].is_string() ? d["file"].get<std::string>() : std::string("-")));
+        }
+        return out;
+    }
     if (shape == "upload") {
         for (const auto& u : inv.data) {
             if (u.value("ok", true)) out.push_back(std::format("uploaded {} ({} bytes){}", u["file"].get<std::string>(), output::human_value(u["bytes"]),
@@ -1266,6 +1370,20 @@ struct EventTransport final : net::Transport {
     net::Transport& inner;
     Invocation&     inv;
     explicit EventTransport(net::Transport& i, Invocation& in) : inner(i), inv(in) {}
+    bool streams_body_file() const override { return inner.streams_body_file(); }
+    backend::Result<net::Downloaded> download(const backend::Request& r, const std::filesystem::path& to) override {
+        // timed here, like send: a download that fails has spent its time too
+        const auto     began = std::chrono::steady_clock::now();
+        auto           out   = inner.download(r, to);
+        nlohmann::json f;
+        f["method"] = "GET";
+        f["url"]    = sanitize::redact_url(r.url);
+        f["status"] = out ? out->status : out.error().http;
+        f["ms"]     = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - began).count();
+        if (out) f["bytes"] = static_cast<long long>(out->bytes);
+        event(inv, "request", f);
+        return out;
+    }
     backend::Result<backend::HttpResponseLike> send(const backend::Request& r) override {
         const auto began = std::chrono::steady_clock::now();
         auto       out   = inner.send(r);
@@ -1305,6 +1423,18 @@ bool begin(Invocation& inv, const Context& ctx, const cl::ParsedArgs& p, bool ra
     inv.silent       = p.is_flag_set("silent");
     inv.include      = p.is_flag_set("include") && inv.format != output::Format::json && inv.format != output::Format::ndjson;
     inv.ci           = inv.ci || p.is_flag_set("ci");
+    // The whole command's bound (design §7.4): --timeout > GITANY_TIMEOUT >
+    // [defaults] timeout; a CI run's default is armed by the verb (run_verb),
+    // which knows whether it moves a file.
+    if (auto t = p.value("timeout")) {
+        if (t->empty() || t->find_first_not_of("0123456789") != std::string::npos) {
+            report(inv, {backend::ErrCode::Usage, std::format("--timeout takes a number of seconds, not '{}'", *t), "pass --timeout N (0: no bound)"});
+            return false;
+        }
+        inv.deadline_s = std::stol(*t);
+        inv.deadline_stated = true;
+    }
+    if (inv.deadline_s > 0) net::arm_deadline(std::chrono::seconds{inv.deadline_s});
     inv.log_ndjson   = p.value("log-format").value_or("human") == "ndjson";
     inv.time_format  = p.value("time-format").value_or(ctx.settings.time_format);
     inv.color        = ctx.settings.color == "always" || (ctx.settings.color == "auto" && output::stdout_is_tty() && !ctx.env.contains("NO_COLOR") && !p.is_flag_set("no-color"));
@@ -1809,14 +1939,15 @@ void flow_auth_token(Invocation& inv, Context& ctx, const cl::ParsedArgs& p) {
 
 void flow_config_list(Invocation& inv, const Context& ctx) {
     nlohmann::json rows = nlohmann::json::array();
-    const auto     source_of = [&](std::string_view env) -> std::string {
-        return env.empty() || !ctx.env.contains(std::string(env)) ? "config" : "environment";
-    };
+    // environment > config > default: what decided the value, as `config get` reads it
     const auto add = [&](std::string_view table, std::string_view key, std::string value, std::string_view env) {
         nlohmann::json x;
-        x["key"]    = std::format("{}.{}", table, key);
+        const auto     name = std::format("{}.{}", table, key);
+        x["key"]    = name;
         x["value"]  = std::move(value);
-        x["source"] = source_of(env);
+        x["source"] = !env.empty() && ctx.env.contains(std::string(env)) ? "environment"
+                      : ctx.settings.stated.contains(name)              ? "config"
+                                                                         : "default";
         rows.push_back(std::move(x));
     };
     const auto& s = ctx.settings;
@@ -1826,8 +1957,9 @@ void flow_config_list(Invocation& inv, const Context& ctx) {
     add("defaults", "limit", std::to_string(s.limit), "");
     add("defaults", "max_pages", std::to_string(s.max_pages), "");
     add("defaults", "parallel", std::to_string(s.parallel), "GITANY_PARALLEL");
-    add("http", "timeout", std::to_string(s.timeout_s), "");
-    add("http", "retries", std::to_string(s.retries), "");
+    add("defaults", "timeout", std::to_string(s.deadline_s), "GITANY_TIMEOUT");
+    add("http", "timeout", std::to_string(s.timeout_s), "GITANY_HTTP_TIMEOUT");
+    add("http", "retries", std::to_string(s.retries), "GITANY_HTTP_RETRIES");
     add("http", "tls_verify", s.tls_verify ? "true" : "false", "GITANY_TLS_VERIFY");
     set_data(inv, "raw", std::move(rows));
     if (inv.format == output::Format::human) {
@@ -1851,6 +1983,7 @@ void flow_config_get(Invocation& inv, const Context& ctx, const std::string& key
     else if (table == "defaults" && name == "limit") value = std::to_string(s.limit);
     else if (table == "defaults" && name == "max_pages") value = std::to_string(s.max_pages);
     else if (table == "defaults" && name == "parallel") value = std::to_string(s.parallel);
+    else if (table == "defaults" && name == "timeout") value = std::to_string(s.deadline_s);
     else if (table == "http" && name == "timeout") value = std::to_string(s.timeout_s);
     else if (table == "http" && name == "retries") value = std::to_string(s.retries);
     else if (table == "http" && name == "tls_verify") value = s.tls_verify ? "true" : "false";
@@ -2208,9 +2341,38 @@ void flow_api(Invocation& inv, Context& ctx, const cl::ParsedArgs& p) {
     nlohmann::json single;
     bool           array_answer = false;
     long           count = 0;
+    // A GET the platform answers with a redirect to its bytes (an artifact's
+    // archive, a release asset by id, a log) is followed without the
+    // credential (gitany#20, G2; design §4.2): the 3xx is the answer of the
+    // authed hop, and the bytes come from the Location to --output-file.
+    if (method == "GET") req.expect_redirect = true;
     for (long page = 0; ; ++page) {
         auto resp = net::send_authed(ctx.transport, res.token, req);
         if (!resp) return report(inv, resp.error());
+        if (resp->status >= 300 && resp->status < 400) {
+            const auto loc = resp->header("Location");
+            if (loc.empty() || out_file.empty()) {
+                // not followed with the credential; with --output-file the bytes are fetched without it
+                auto e = net::classify(req, *resp);
+                if (!loc.empty()) e.remedy = "a redirect is not followed with a credential: pass --output-file PATH to fetch what it names without it";
+                return report(inv, e);
+            }
+            backend::Request dl;
+            dl.method           = "GET";
+            dl.url              = loc;
+            dl.follow_redirects = true;
+            const auto part = std::filesystem::path(out_file + ".part");
+            auto       got  = net::download_plain(ctx.transport, res.token, dl, part);
+            std::error_code ec;
+            if (!got) {
+                std::filesystem::remove(part, ec);
+                return report(inv, got.error());
+            }
+            std::filesystem::rename(part, out_file, ec);
+            if (ec) return report(inv, backend::Error{backend::ErrCode::Usage, std::format("cannot write {}: {}", out_file, ec.message()), "pass a writable path"});
+            set_data(inv, "action", {{"action", "downloaded"}, {"file", out_file}, {"out", out_file}, {"bytes", static_cast<long long>(got->bytes)}, {"platform", res.b().id()}});
+            return;
+        }
         // --include: the status line and the headers as the platform sent
         // them, before the body — through the boundary like every other byte
         if (inv.include) {
@@ -2290,7 +2452,8 @@ void flow_api(Invocation& inv, Context& ctx, const cl::ParsedArgs& p) {
 nlohmann::json step_json(const core::MirrorStep& step, std::size_t index) {
     nlohmann::json s;
     s["index"]   = static_cast<long>(index);
-    s["op"]      = step.file.empty() ? "release.create" : step.local_path.empty() ? "asset.verify" : "asset.upload";
+    s["op"]      = step.verify_only ? (step.file.empty() ? "release.get" : "asset.verify")
+                   : step.file.empty() ? "release.create" : step.local_path.empty() ? "asset.verify" : "asset.upload";
     s["platform"] = step.backend;
     s["target"]  = {{"owner", step.org}, {"repo", step.repo}, {"tag", step.tag}};
     if (!step.file.empty()) s["file"] = step.file;
@@ -2338,8 +2501,13 @@ void flow_mirror(Invocation& inv, Context& ctx, const cl::ParsedArgs& p) {
     auto steps = core::parse_plan(*text);
     if (!steps) return report(inv, steps.error());
     const bool replace_all = p.is_flag_set("replace");
-    for (auto& step : *steps)
+    const bool verify_only = p.is_flag_set("verify");
+    if (verify_only && replace_all)
+        return report(inv, backend::Error{backend::ErrCode::Usage, "--verify only reads: it replaces nothing", "drop --replace, or drop --verify"});
+    for (auto& step : *steps) {
         if (!step.replace_set) step.replace = replace_all;
+        step.verify_only = verify_only;
+    }
     const bool dry_run = p.is_flag_set("dry-run");
     inv.meta.dry_run   = dry_run;
     if (steps->empty()) return report(inv, backend::Error{backend::ErrCode::Usage, "the plan names no step", "a plan entry names platform, org, repo and tag"});
@@ -2400,10 +2568,11 @@ void flow_mirror(Invocation& inv, Context& ctx, const cl::ParsedArgs& p) {
             s["ok"]       = false;
             s["status"]   = "failed";
             s["detail"]   = *refused[i];
+            s["result"]   = "failed";
             s["account"]  = "";
             s["error"]    = {{"kind", "config"}, {"message", *refused[i]}};
         } else if (dry_run) {
-            s["ok"] = true; s["status"] = "ok"; s["detail"] = "planned";
+            s["ok"] = true; s["status"] = "ok"; s["detail"] = "planned"; s["result"] = "planned";
             s["account"] = eligible[i].empty() ? "" : eligible[i].front();
         } else {
             s["status"] = "pending";
@@ -2521,6 +2690,13 @@ void flow_mirror(Invocation& inv, Context& ctx, const cl::ParsedArgs& p) {
             out[i]["ok"]      = st.outcome.has_value();
             out[i]["status"]  = st.outcome ? "ok" : "failed";
             out[i]["detail"]  = st.outcome ? detail[i] : detail[i].empty() ? st.outcome.error().message : detail[i];
+            // what happened to the asset, one word (gitany#21): uploaded | unchanged | replaced |
+            // verified | ensured | exists on success; conflict | failed otherwise
+            out[i]["result"]  = !st.outcome                                     ? (st.outcome.error().code == backend::ErrCode::Conflict ? "conflict" : "failed")
+                                : detail[i].starts_with("verified")            ? "verified"
+                                : detail[i] == "release ensured"               ? "ensured"
+                                : detail[i] == "release exists"                ? "exists"
+                                                                               : detail[i];
             if (!st.outcome) {
                 out[i]["error"] = {{"kind", output::kind_name(st.outcome.error().code)}, {"message", st.outcome.error().message}, {"http", st.outcome.error().http}};
                 any_failed = true;
@@ -2533,6 +2709,7 @@ void flow_mirror(Invocation& inv, Context& ctx, const cl::ParsedArgs& p) {
     for (std::size_t i = 0; i < steps->size(); ++i) {
         if (out[i]["status"] == "pending") {
             out[i]["ok"] = false; out[i]["status"] = "skipped"; out[i]["detail"] = "not run: --fail-fast, or the step it follows failed"; out[i]["account"] = "";
+            out[i]["result"] = "skipped";
             continue;
         }
         if (out[i]["status"] == "failed") {
@@ -2542,6 +2719,75 @@ void flow_mirror(Invocation& inv, Context& ctx, const cl::ParsedArgs& p) {
     }
     set_data(inv, "steps", {{"steps", std::move(out)}});
     inv.exit_code = worst;
+}
+
+// --- doctor (gitany#21, U4) ------------------------------------------------------------------------
+
+// What a first diagnosis needs, on any system: the version, the home and its
+// config (and whether a reader other than the owner can open it), the accounts
+// by name and source (never a token), the proxy as it is displayed, the roots,
+// and a timed credential-free GET of each built-in platform's API.
+void flow_doctor(Invocation& inv, Context& ctx) {
+    nlohmann::json d;
+    d["version"] = std::string(version);
+    d["home"]    = config::home_dir(ctx.env).value_or(std::filesystem::path{}).string();
+    if (const auto path = config::config_path(ctx.env)) {
+        std::error_code ec;
+        const bool exists = std::filesystem::exists(*path, ec);
+        nlohmann::json c{{"path", path->string()}, {"exists", exists}};
+        if (exists) {
+            const auto perms = std::filesystem::status(*path, ec).permissions();
+            using std::filesystem::perms;
+            c["private"] = (perms & (perms::group_all | perms::others_all)) == perms::none;
+        }
+        d["config"] = std::move(c);
+    }
+    nlohmann::json accounts = nlohmann::json::array();
+    for (const auto& a : ctx.accounts)
+        accounts.push_back({{"name", a.name}, {"platform", a.backend}, {"source", a.source == config::Source::env ? "env" : "config"}, {"default", a.is_default}});
+    d["accounts"] = std::move(accounts);
+    std::string proxy;
+    for (const std::string_view name : {"HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"})
+        if (const auto it = ctx.env.find(std::string(name)); it != ctx.env.end() && !it->second.empty()) {
+            proxy = std::format("{} (from {})", sanitize::redact_url(it->second), name);
+            break;
+        }
+    if (proxy.empty() && !ctx.settings.proxy.empty()) proxy = sanitize::redact_url(ctx.settings.proxy) + " (from [http] proxy)";
+    d["proxy"] = proxy.empty() ? nlohmann::json(nullptr) : nlohmann::json(proxy);
+    const auto roots = os::env::get("SSL_CERT_FILE");
+    d["roots"] = roots && !roots->empty() ? nlohmann::json(std::format("SSL_CERT_FILE={}", *roots)) : nlohmann::json("the system's");
+    d["timeout"] = {{"idle_s", ctx.settings.timeout_s}, {"command_s", inv.deadline_s}};
+    nlohmann::json reach = nlohmann::json::array();
+    for (const auto& desc : backend::builtins()) {
+        backend::Request r;
+        r.method = "GET";
+        r.url    = std::string(desc.api_base) + (std::string_view(desc.api_base).ends_with('/') ? "" : "/");
+        auth::ResolvedToken none;
+        none.anonymous = true;
+        const auto began = std::chrono::steady_clock::now();
+        auto       got   = net::send_authed(ctx.transport, none, r);
+        const auto ms    = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - began).count();
+        // any answer is reach: the platform's API root may answer 404 or 401 to a bare GET
+        const int status = got ? got->status : got.error().http;
+        reach.push_back({{"platform", desc.id}, {"url", r.url}, {"reached", status != 0}, {"status", status}, {"ms", static_cast<long>(ms)},
+                         {"error", got || status != 0 ? nlohmann::json(nullptr) : nlohmann::json(got.error().message)}});
+    }
+    d["reach"] = std::move(reach);
+    set_data(inv, "raw", d);
+    if (inv.format == output::Format::human) {
+        inv.human_rendered = true;
+        inv.out_lines.push_back(sink_line(inv, std::format("gitany {}  home {}", version, d["home"].get<std::string>())));
+        if (d.contains("config"))
+            inv.out_lines.push_back(sink_line(inv, std::format("config {} {}{}", d["config"]["path"].get<std::string>(),
+                                                               d["config"]["exists"].get<bool>() ? "exists" : "absent",
+                                                               d["config"].value("private", true) ? "" : " — readable by others: chmod 600 it")));
+        inv.out_lines.push_back(sink_line(inv, std::format("accounts {}  proxy {}  roots {}", d["accounts"].size(),
+                                                           proxy.empty() ? "none" : proxy, d["roots"].get<std::string>())));
+        for (const auto& x : d["reach"])
+            inv.out_lines.push_back(sink_line(inv, std::format("{:<8} {}  {} ms{}", x["platform"].get<std::string>(),
+                                                               x["reached"].get<bool>() ? "reached" : "UNREACHED", x["ms"].get<long>(),
+                                                               x["error"].is_string() ? "  " + x["error"].get<std::string>() : std::string())));
+    }
 }
 
 // --- history --------------------------------------------------------------------------------------
@@ -2652,6 +2898,8 @@ cl::App build_app(Invocation& inv, Context& ctx) {
         .option(cl::Option("quiet").short_name('q').global(true).help("warnings off (errors stay)"))
         .option(cl::Option("no-color").global(true).help("no colour in human output"))
         .option(cl::Option("debug-tokens").global(true).help("release quarantined output instead of refusing it (refused in CI)"))
+        .option(cl::Option("anonymous").global(true).help("send no credential: a public read on a machine with no account (the platform's unauthenticated limit applies)"))
+        .option(cl::Option("timeout").global(true).takes_value().value_name("SECONDS").help("the whole command's bound (GITANY_TIMEOUT; 0: none; under CI 120 for a command that moves no file)"))
         .option(cl::Option("ci").global(true).help("state that this run is in CI: what a runner's logged output forbids is refused here too (--token, --debug-tokens, --allow-query-auth, GITANY_TLS_VERIFY=0)"));
 
     cl::App self_cmd("self");
@@ -2879,6 +3127,7 @@ cl::App build_app(Invocation& inv, Context& ctx) {
     mirror_cmd.description("run a plan: ensure releases, upload and verify assets, across platforms and accounts")
         .option(takes("plan", "FILE", "the plan: a JSON array of entries"))
         .option(cl::Option("replace").help("replace a same-named asset with different bytes (a plan entry's \"replace\": false still wins)"))
+        .option(cl::Option("verify").help("only read: every release must exist and every asset match its digest (a stale CDN read is retried); nothing is written"))
         .action([&](const cl::ParsedArgs& p) {
                         if (!begin(inv, ctx, p, false, true)) return; // --dry-run plans the steps
             flow_mirror(inv, ctx, p);
@@ -2977,6 +3226,15 @@ cl::App build_app(Invocation& inv, Context& ctx) {
     });
     self_cmd.subcommand(completion_cmd);
     root.subcommand(completion_cmd.hidden());
+
+    cl::App doctor_cmd("doctor");
+    doctor_cmd.description("what this gitany sees: its version, home, config, accounts, proxy and roots, and how fast each platform answers").action(
+        [&](const cl::ParsedArgs& p) {
+            if (!begin(inv, ctx, p)) return;
+            Scoped h(ctx.log, inv, "doctor");
+            flow_doctor(inv, ctx);
+        });
+    self_cmd.subcommand(doctor_cmd);
 
     cl::App version_cmd("version");
     version_cmd.group(schema::group_of("version"));
@@ -3109,6 +3367,7 @@ int run(int argc, char* argv[]) {
     // platform and by number, a bounded set (design §6.6)
     std::vector<std::string> keys{"GITANY_TOKEN", "GITANY_PLATFORM", "GITANY_HOST", "GITANY_CONFIG", "GITANY_HOME", "HOME", "USERPROFILE", "CI",
                                   "GITANY_TLS_VERIFY", "GITANY_CA_FILE", "GITANY_NO_HISTORY", "GITANY_REPO", "GITANY_OUTPUT_FORMAT", "GITANY_PARALLEL", "NO_COLOR",
+                                  "GITANY_TIMEOUT", "GITANY_HTTP_TIMEOUT", "GITANY_HTTP_RETRIES",
                                   "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy", "NO_PROXY", "no_proxy"};
     for (const auto& key : keys)
         if (auto v = os::env::get(key); v && (!v->empty() || key == "CI")) env[key] = *v; // CI= (empty) is a CI too: the variable is what a runner sets
@@ -3214,7 +3473,22 @@ int run(int argc, char* argv[]) {
         }
         config_text = text.value_or("");
     }
-    const auto parsed = config::parse(config_text);
+    auto parsed = config::parse(config_text);
+    // Every [http] and [defaults] number has an environment name, read here
+    // (flag > env > config > default): a CI job sets them without a file.
+    for (const auto& [name, slot] : {std::pair<std::string_view, long*>{"GITANY_HTTP_TIMEOUT", &parsed.settings.timeout_s},
+                                     {"GITANY_HTTP_RETRIES", &parsed.settings.retries},
+                                     {"GITANY_TIMEOUT", &parsed.settings.deadline_s}}) {
+        const auto it = env.find(std::string(name));
+        if (it == env.end()) continue;
+        if (it->second.empty() || it->second.find_first_not_of("0123456789") != std::string::npos) {
+            err(inv, std::format("{}: '{}' is not a number of seconds; the config's value stays", name, it->second));
+            continue;
+        }
+        *slot = std::stol(it->second);
+    }
+    inv.deadline_s      = parsed.settings.deadline_s;
+    inv.deadline_stated = env.contains("GITANY_TIMEOUT") || parsed.settings.stated.contains("defaults.timeout");
     // an alias expands to gitany arguments only (design §3.5)
     auto expanded = expand_aliases(kept, parsed.aliases);
     if (!expanded) {
@@ -3315,6 +3589,7 @@ int run(int argc, char* argv[]) {
     auto app = build_app(inv, ctx);
     schema_root = &app;
     const int code = app.run(static_cast<int>(cargv.size()) - 1, cargv.data());
+    net::disarm_deadline();
     finish(inv);
     print(inv);
     return inv.exit_code != 0 ? inv.exit_code : code;

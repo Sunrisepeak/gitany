@@ -36,6 +36,13 @@ $ gitany asset list --tag v1.2.0 -R github.com/acme/my-tool
   lines or an array of `{file, sha256}` / `{file, xxh64}` — and `asset verify` downloads each
   asset and compares. Exit 6 is a mismatch: never publish past one.
 - The download hop carries no credential where the platform allows it.
+- Bytes stream between the disk and the network: an upload is read from its file as it is sent,
+  a download is written to `<out>.part` and renamed when complete. There is no size cap but the
+  platform's.
+- A download that fails (404, a cut connection) is 7 or 5: only bytes that were read are
+  compared, so 6 always means the bytes are wrong.
+- Every asset of the release is read when one is looked up, however many pages that takes: an
+  ensured upload never mistakes an asset past the first page for an absent one.
 - `asset delete` is destructive: `--yes` off a terminal, and it lists first.
 
 ## Scenarios

@@ -2,7 +2,7 @@
 name        = "gitany"
 # The date of the release and its number that day, the way mcpp numbers its
 # releases (2026.12.2.1; a component is never zero-padded).
-version     = "2026.12.3.5"
+version     = "2026.12.4.1"
 description = "A static, multi-platform release/asset CLI (GitHub, GitLab, Gitee, GitCode, and your own) in modular C++23"
 license     = "Apache-2.0"
 
@@ -11,7 +11,7 @@ mcpplibs.mwrap.xxhash = "0.8.3.1"
 marzer.tomlplusplus = "3.4.0"
 nlohmann.json = "3.12.0"
 cmdline   = { version = "0.1.0", features = ["agent-skills"] }
-tinyhttps = "0.3.6"
+tinyhttps = "0.3.7"
 # the digest gitany verifies assets with (src/sha256.cppm wraps it); the wrap was
 # opened from this work: Mbed TLS's hashes as modules over compat.mbedtls
 mcpplibs.mwrap.mbedtls = "3.6.8.1"

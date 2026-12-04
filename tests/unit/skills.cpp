@@ -90,14 +90,14 @@ UTest skills_suite{"agent skills", [] {
                 << std::format("{}: the index row", command);
             ++rows;
         }
-        expect(eq(rows, std::size_t{20})) << rows;
+        expect(eq(rows, std::size_t{21})) << rows;
         expect(eq(index.contains("| gitany |"), false)) << "the root is the skill the index follows";
         expect(eq(index.contains("| `gitany alias --agent-skill-doc`"), false)) << "a hidden alias is not in the root index";
     };
 
     "the help's order is one list: every command has a group and a sheet, every sheet a command, and the index reads in that order"_test = [] {
         const auto order = gitany::schema::command_order();
-        expect(eq(order.size(), std::size_t{20})) << order.size() << "root commands";
+        expect(eq(order.size(), std::size_t{21})) << order.size() << "root commands";
         expect(fatal(!order.empty()));
         expect(order.front() == "api") << "the SUBCOMMANDS section, by name";
         std::vector<std::string_view> groups;

@@ -31,7 +31,9 @@ import gitany.sanitize;
 
 export namespace gitany::backend {
 
-enum class ErrCode { Auth, RateLimit, Remote, Verify, Config, Usage, NotFound, Conflict, Internal, Unsupported };
+// Timeout: a bound of gitany's own ran out (the command's deadline, a wait's
+// limit), exit 5 as a remote failure is, told apart so a caller can rerun.
+enum class ErrCode { Auth, RateLimit, Remote, Verify, Config, Usage, NotFound, Conflict, Internal, Unsupported, Timeout };
 
 // A failure: its class, what happened, what to do next, and the facts an agent
 // branches on. `http` is the status the platform answered (0: no response),
@@ -58,117 +60,111 @@ struct Error {
 template <typename T>
 using Result = std::expected<T, Error>;
 
-// What a platform can do. A false flag is a fact about the platform's API, and the
-// command that needs it is refused with the fact, never approximated.
-struct Capabilities {
-    bool create_repo;
-    bool delete_repo;
-    bool release_delete;     // false: the platform publishes no API to delete a release (gitcode)
-    bool immutable_release;
-    bool asset_sha256_remote; // whether the platform states hashes itself
-    bool header_auth;         // false = the header form is UNVERIFIED (design §8.1)
-    std::string_view auth_header;
-    // The general surface (design §3.1): the resource × verb bits the platform serves.
-    // verbs still reached through a plan_*/parse_* pair carry their bit
-    // here; verbs stated as OpSpec rows add theirs through Backend::verbs().
-    std::uint64_t verbs = 0;
-};
 
 // The resources gitany speaks of, and what can be done to each (design §3.1).
-// One bit per verb; a platform's partition states its bits, and a verb the platform
-// lacks is refused with the fact before any request.
-enum class Op : std::uint64_t {
-    none           = 0,
-    tags_list      = 1u << 0,
-    tag_create     = 1u << 1,
-    tag_delete     = 1u << 2,
-    branches_list  = 1u << 3,
-    branch_create  = 1u << 4,
-    branch_delete  = 1u << 5,
-    commit_get     = 1u << 6,
-    commits_list   = 1u << 7,
-    compare        = 1u << 8,
-    releases_list  = 1u << 9,
-    assets_list    = 1u << 10,
-    asset_delete   = 1u << 11,
-    pr_list        = 1u << 12,
-    pr_get         = 1u << 13,
-    pr_create      = 1u << 14,
-    pr_merge       = 1u << 15,
-    pr_close       = 1u << 16,
-    issue_list     = 1u << 17,
-    issue_get      = 1u << 18,
-    issue_create   = 1u << 19,
-    issue_close    = 1u << 20,
+// One op per verb (and per step a flow takes); a platform's partition states its
+// rows, and a verb the platform lacks is refused with the fact before any request.
+// An op is an index, not a bit: the 64 bits of 2026.12.3 were all taken, and a
+// platform's set of ops is an OpSet of any size.
+enum class Op : std::uint8_t {
+    none = 0,
+    tags_list,
+    tag_create,
+    tag_delete,
+    branches_list,
+    branch_create,
+    branch_delete,
+    commit_get,
+    commits_list,
+    compare,
+    releases_list,
+    assets_list,
+    asset_delete,
+    pr_list,
+    pr_get,
+    pr_create,
+    pr_merge,
+    pr_close,
+    issue_list,
+    issue_get,
+    issue_create,
+    issue_close,
     // the second tier (design §3.1)
-    repo_list       = 1u << 21,
-    repo_update     = 1u << 22,
-    repo_archive    = 1u << 23,
-    release_edit    = 1u << 24,
-    pr_edit         = 1u << 25,
-    pr_reopen       = 1ull << 26,
-    pr_comment      = 1ull << 27,
-    pr_comments     = 1ull << 28,
-    pr_labels       = 1ull << 29,
-    issue_edit      = 1ull << 30,
-    issue_reopen    = 1ull << 31,
-    issue_comment   = 1ull << 32,
-    issue_comments  = 1ull << 33,
-    labels_list     = 1ull << 34,
-    label_create    = 1ull << 35,
-    label_delete    = 1ull << 36,
-    milestones_list = 1ull << 37,
+    repo_list,
+    repo_update,
+    repo_archive,
+    release_edit,
+    pr_edit,
+    pr_reopen,
+    pr_comment,
+    pr_comments,
+    pr_labels,
+    issue_edit,
+    issue_reopen,
+    issue_comment,
+    issue_comments,
+    labels_list,
+    label_create,
+    label_delete,
+    milestones_list,
     // a release's own get and create were reached through the pure
     // plan_release_* functions only; as rows they join the table, the functions
     // stay for the upload and verify flows that read a release's assets.
-    release_create  = 1ull << 38,
-    release_get     = 1ull << 39,
+    release_create,
+    release_get,
     // the flow verbs as rows (design §4.4) — a repository's create, get
     // and delete; a release's delete (by the id the get read, or by the tag);
     // an asset's upload, in steps.
-    repo_create     = 1ull << 40,
-    repo_get        = 1ull << 41,
-    repo_delete     = 1ull << 42,
-    release_delete  = 1ull << 43,
-    asset_upload    = 1ull << 44,
+    repo_create,
+    repo_get,
+    repo_delete,
+    release_delete,
+    asset_upload,
     // search (design §3.1) — the platform's own search API as typed verbs,
     // one shape across kinds; the kind is stamped into every item.
-    search_repos    = 1ull << 45,
-    search_issues   = 1ull << 46,
-    search_prs      = 1ull << 47,
-    search_code     = 1ull << 48,
+    search_repos,
+    search_issues,
+    search_prs,
+    search_code,
     // CI executions (design §3.1) — `run` is one execution, `workflow` the
     // definition and its trigger. `run` stays at the execution's own grain:
     // jobs/stages are `api` (design §3.1 的粒度裁剪).
-    run_list        = 1ull << 49,
-    run_get         = 1ull << 50,
-    run_cancel      = 1ull << 51,
-    run_retry       = 1ull << 52,
-    run_logs        = 1ull << 53,
-    run_artifacts   = 1ull << 54,
-    workflow_list   = 1ull << 55,
-    workflow_start  = 1ull << 56,
+    run_list,
+    run_get,
+    run_cancel,
+    run_retry,
+    run_logs,
+    run_artifacts,
+    workflow_list,
+    workflow_start,
     // an issue's labels (a pull request's were pr_labels): the same write on
     // the other noun, as its own op so a platform can state it apart.
-    issue_labels    = 1ull << 57,
+    issue_labels,
     // A run's jobs, read by `run view` and by a retry of the jobs that did not
     // pass (design §3.1); the retry of one job, where a platform retries job
     // by job.
-    run_jobs        = 1ull << 58,
-    job_retry       = 1ull << 59,
+    run_jobs,
+    job_retry,
     // A commit's checks: check runs where a platform has them, commit
     // statuses where it states only those.
-    commit_checks   = 1ull << 60,
-    commit_statuses = 1ull << 61,
+    commit_checks,
+    commit_statuses,
     // the review surface (design §6): a pull request's files and its reviews.
-    pr_files        = 1ull << 62,
-    pr_reviews      = 1ull << 63,
+    pr_files,
+    pr_reviews,
+    // 2026.12.4.1, the scripted profile: one artifact's archive (run download),
+    // the platform's own latest release, and one file of a repository read and
+    // written through the contents API (file get | put).
+    artifact_download,
+    release_latest,
+    file_get,
+    file_put,
 };
 
-// Every op of the table, bit 0 to bit 39: what a platform's rows and its
+// Every op of the table, in order: what a platform's rows and its
 // declarations together must cover (design §4.3) — the built-ins are
 // asserted against it, a platform file is validated against it.
-inline constexpr std::array<Op, 64> ops_all{{
+inline constexpr std::array<Op, 68> ops_all{{
     Op::tags_list,
     Op::tag_create,
     Op::tag_delete,
@@ -233,10 +229,43 @@ inline constexpr std::array<Op, 64> ops_all{{
     Op::commit_statuses,
     Op::pr_files,
     Op::pr_reviews,
+    Op::artifact_download,
+    Op::release_latest,
+    Op::file_get,
+    Op::file_put,
 }};
 
-constexpr Op  operator|(Op a, Op b) { return static_cast<Op>(static_cast<std::uint64_t>(a) | static_cast<std::uint64_t>(b)); }
-constexpr bool has(std::uint64_t verbs, Op op) { return (verbs & static_cast<std::uint64_t>(op)) != 0; }
+// A set of ops: what a platform serves. `a | b` is the set of both; `has(set,
+// op)` whether the set holds it, `has(set, other)` whether it holds any of other.
+using OpSet = std::bitset<ops_all.size() + 1>;
+inline OpSet operator|(Op a, Op b) {
+    OpSet s;
+    s.set(static_cast<std::size_t>(a));
+    s.set(static_cast<std::size_t>(b));
+    return s;
+}
+inline OpSet operator|(OpSet s, Op b) {
+    s.set(static_cast<std::size_t>(b));
+    return s;
+}
+inline bool has(const OpSet& verbs, Op op) { return op != Op::none && verbs.test(static_cast<std::size_t>(op)); }
+inline bool has(const OpSet& verbs, const OpSet& any) { return (verbs & any).any(); }
+
+// What a platform can do. A false flag is a fact about the platform's API, and the
+// command that needs it is refused with the fact, never approximated.
+struct Capabilities {
+    bool create_repo;
+    bool delete_repo;
+    bool release_delete;     // false: the platform publishes no API to delete a release (gitcode)
+    bool immutable_release;
+    bool asset_sha256_remote; // whether the platform states hashes itself
+    bool header_auth;         // false = the header form is UNVERIFIED (design §8.1)
+    std::string_view auth_header;
+    // The general surface (design §3.1): the resource × verb bits the platform serves.
+    // verbs still reached through a plan_*/parse_* pair carry their bit
+    // here; verbs stated as OpSpec rows add theirs through Backend::verbs().
+    OpSet verbs{};
+};
 
 // The name the CLI and the history use: "tag.list", "pr.merge", ...
 inline std::string to_string(Op op) {
@@ -255,6 +284,10 @@ inline std::string to_string(Op op) {
     case Op::commit_statuses: return "commit.statuses";
     case Op::pr_files:        return "pr.files";
     case Op::pr_reviews:      return "pr.reviews";
+    case Op::artifact_download: return "run.download";
+    case Op::release_latest:  return "release.latest";
+    case Op::file_get:        return "file.get";
+    case Op::file_put:        return "file.put";
     case Op::search_repos:  return "search.repo";
     case Op::search_issues: return "search.issue";
     case Op::search_prs:    return "search.pr";
@@ -340,6 +373,7 @@ enum class Conv : std::uint8_t {
     merge_state, // a platform's mergeability word -> clean | conflict | blocked | behind | draft | unstable | unknown | other
     review_state,// a review state -> approved | changes_requested | commented | pending | dismissed | other
     change_status, // a change object's new_file/deleted_file/renamed_file -> added | removed | renamed | modified | changed
+    digest,      // "sha256:<hex>" or "<hex>" -> the lowercase hex; another algorithm's digest -> null
 };
 
 struct FieldMap {
@@ -733,6 +767,17 @@ inline std::string first_line(std::string_view text) {
 inline nlohmann::json convert(const nlohmann::json& v, Conv c) {
     if (v.is_null()) return nullptr;
     switch (c) {
+    case Conv::digest: {
+        if (!v.is_string()) return nullptr;
+        std::string text = v.get<std::string>();
+        if (const auto colon = text.find(':'); colon != std::string::npos) {
+            if (text.substr(0, colon) != "sha256") return nullptr;
+            text = text.substr(colon + 1);
+        }
+        std::ranges::transform(text, text.begin(), [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+        if (text.size() != 64 || text.find_first_not_of("0123456789abcdef") != std::string::npos) return nullptr;
+        return text;
+    }
     case Conv::text:
         if (v.is_string()) return v.get<std::string>();
         if (v.is_number() || v.is_boolean()) return v.dump();
@@ -929,6 +974,23 @@ inline nlohmann::json map_fields(const nlohmann::json& item, std::span<const Fie
             w->get_ref<std::string&>() = found(waiting, word) ? "queued" : found(working, word) ? "running" : "done";
         }
         if (out["conclusion"].is_null()) out["conclusion"] = "none";
+        // A platform that states no duration (github) states when the run
+        // started and when it last changed: a finished run's duration is the
+        // difference (gitany#20 comment, N4). The two helper members go.
+        const auto seconds = [](const nlohmann::json& t) -> std::optional<long long> {
+            if (!t.is_string()) return std::nullopt;
+            int y = 0, mo = 0, d = 0, h = 0, mi = 0, s = 0;
+            if (std::sscanf(t.get_ref<const std::string&>().c_str(), "%d-%d-%dT%d:%d:%dZ", &y, &mo, &d, &h, &mi, &s) != 6) return std::nullopt;
+            const auto days = std::chrono::sys_days{std::chrono::year{y} / mo / d}.time_since_epoch().count();
+            return static_cast<long long>(days) * 86400 + h * 3600 + mi * 60 + s;
+        };
+        if (out.contains("_started")) {
+            const auto from = seconds(out["_started"]), to = seconds(out["_updated"]);
+            if ((!out.contains("duration_s") || out["duration_s"].is_null()) && out["status"] == "done" && from && to && *to >= *from)
+                out["duration_s"] = *to - *from;
+            out.erase("_started");
+            out.erase("_updated");
+        }
     }
     return out;
 }
@@ -993,12 +1055,12 @@ struct BackendDesc {
 // OpSpec row in its partition and reaches `Backend::verbs()` through `ops()`;
 // a verb still reached through a function would carry its bit here (none of
 // the general ones after the conversion), so all three masks are none.
-inline constexpr std::uint64_t ops_github = static_cast<std::uint64_t>(Op::none);
-inline constexpr std::uint64_t ops_gitlab = ops_github;
+inline const OpSet ops_github{};
+inline const OpSet ops_gitlab = ops_github;
 // gitee and gitcode publish no compare endpoint, and nothing verified says a
 // pull request can be closed through the API: both have no row, and a verb
 // with no row is refused.
-inline constexpr std::uint64_t ops_gitee_like = static_cast<std::uint64_t>(Op::none);
+inline const OpSet ops_gitee_like{};
 inline const std::span<const BackendDesc> builtins() {
     static const std::array<BackendDesc, 4> rows = {{
         // header form measured (gtc, api.github.com); release delete by id.
@@ -1051,6 +1113,11 @@ struct Request {
     std::string                        url;
     std::map<std::string, std::string> headers;
     std::string                        body;
+    // An asset's bytes streamed from a file (design §7.8), never held whole:
+    // the request's body is `body`, then the file's bytes, then `body_tail`
+    // (a multipart's part head and closing boundary). Empty = no file.
+    std::string                        body_file;
+    std::string                        body_tail;
     // A redirect re-sends every header, a credential included, to whatever
     // host the Location names (tinyhttps copies the request). So it is off
     // unless the request carries no credential and a CDN hop is normal
@@ -1279,9 +1346,10 @@ public:
     }
     // Every verb the platform serves: the registry's bits (function-backed
     // verbs) plus the rows' ops. One place, no second list to drift.
-    virtual std::uint64_t verbs() const {
-        std::uint64_t bits = caps().verbs;
-        for (const auto& r : ops()) bits |= static_cast<std::uint64_t>(r.op);
+    virtual OpSet verbs() const {
+        OpSet bits = caps().verbs;
+        for (const auto& r : ops())
+            if (r.op != Op::none) bits.set(static_cast<std::size_t>(r.op));
         return bits;
     }
 

@@ -8,6 +8,7 @@ gitany 是一个静态 CLI,管 GitHub、GitLab、Gitee、GitCode 上的 release�
 | 想知道 | 看 |
 |---|---|
 | 一个命令回答什么:`gitany.v1` 信封、退出码、安全边界、agent 能依赖什么 | [输出契约](contract.zh-CN.md) |
+| 脚本能依赖什么:调用方式、CI 中的账号、时限、退出码,以及测试运行的场景 | [脚本化使用的约定](profile.zh-CN.md) |
 | 一个命令接受什么 | 程序本身:`gitany --help`、`gitany <command> --help` |
 | 一个答案的形状 | `gitany schema`、`gitany schema release.list` |
 | 一个命令怎么用、要做哪些决策 | 内置的 skill:`gitany --agent-skill-doc`、`gitany <command> --agent-skill-doc`;文件在 [agent skills](gitany-skills/README.md)(英文) |

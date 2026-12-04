@@ -48,6 +48,11 @@ constexpr BodyField release_edit_fields[]{{"name", "title"}, {"body", "body"}, {
                                           {"prerelease", "prerelease", "bool", "true"}, {"make_latest", "latest", "string"}};
 // An edit carries what was given and nothing else: a --body alone must not blank the title
 constexpr BodyField discussion_edit_fields[]{{"title", "title"}, {"body", "body"}};
+// A contents write: the message, the bytes as base64, the sha it replaces when
+// it replaces one, the branch when one is named.
+constexpr BodyField file_put_fields[]{{"message", "message", "string", "", true}, {"content", "content", "string", "", true},
+                                      {"sha", "sha", "string"}, {"branch", "branch", "string"}};
+
 constexpr BodyArray labels_array[]{{"labels", "labels", ","}};
 // An issue starts with its labels in the same request (Issues › Create an issue
 // takes `labels`); a pull request's create endpoint takes none, so its labels
@@ -246,6 +251,16 @@ constexpr FieldMap run_fields[] = {
     {"sha", "/head_sha", text},
     {"url", "/html_url", text},
     {"created_at", "/created_at", rfc3339},
+    // Actions › Get a workflow run (measured 2026-12-04): the trigger, the head's
+    // repository, the definition's path and the attempt are stated; the
+    // duration is not, and Post::run_state reads it from the start and the
+    // last update of a finished run.
+    {"event", "/event", text},
+    {"head_repo", "/head_repository/full_name", text},
+    {"workflow_path", "/path", text},
+    {"attempt", "/run_attempt", number},
+    {"_started", "/run_started_at", rfc3339},
+    {"_updated", "/updated_at", rfc3339},
 };
 // A job of a run and a commit's check run (measured 2026-12-03: Actions › List
 // jobs for a workflow run, Checks › List check runs for a commit reference):
@@ -279,7 +294,10 @@ constexpr FieldMap status_fields[] = {
     {"completed_at", "/updated_at", rfc3339},
 };
 constexpr FieldMap artifact_fields[] = {
+    {"id", "/id", id},
     {"name", "/name", text},
+    {"digest", "/digest", digest},
+    {"expired", "/expired", boolean},
     {"size", "/size_in_bytes", number},
     {"url", "/archive_download_url", text},
 };
@@ -385,6 +403,17 @@ private:
             // Releases › Get a release by tag name.
             {.op = Op::release_get, .method = "GET", .path = "repos/{owner}/{repo}/releases/tags/{tag}",
              .fields = rows::release_fields, .headers = rows::accept},
+            // Repositories › Contents (measured 2026-12-04 on a scratch repository): a
+            // file's blob sha and base64 content; a write PUTs both create and update,
+            // the update naming the sha it replaces (409 when stale, 422 when missing).
+            {.op = Op::file_get, .method = "GET", .path = "repos/{owner}/{repo}/contents/{#path}", .query = "{?ref=ref}",
+             .headers = rows::accept},
+            {.op = Op::file_put, .method = "PUT", .path = "repos/{owner}/{repo}/contents/{#path}", .headers = rows::accept_json,
+             .body_fields = rows::file_put_fields},
+            // Releases › Get the latest release: the most recent that is neither a
+            // draft nor a prerelease (measured 2026-12-04 on openxlings/xlings).
+            {.op = Op::release_latest, .method = "GET", .path = "repos/{owner}/{repo}/releases/latest",
+             .fields = rows::release_fields, .headers = rows::accept},
             // Releases › Get a release by tag name: the assets are the release's `assets`.
             {.op = Op::assets_list, .method = "GET", .path = "repos/{owner}/{repo}/releases/tags/{tag}",
              .items = "/assets", .fields = rows::asset_fields, .headers = rows::accept, .when = "!release_id"},
@@ -438,7 +467,7 @@ private:
             // Issues › List repository issues. The feed carries pull requests too:
             // each is marked with a `pull_request` object and skipped.
             {.op = Op::issue_list, .method = "GET", .path = "repos/{owner}/{repo}/issues",
-             .query = "per_page={#limit}&page={#page}&state={state}", .page = link_next,
+             .query = "per_page={#limit}&page={#page}&state={state}{?labels=label}", .page = link_next,
              .fields = rows::discussion_fields, .post = Post::pr_state, .skip_when_present = "/pull_request",
              .headers = rows::accept},
             // Issues › Get an issue.
@@ -544,10 +573,10 @@ private:
             // workflow on the workflow's own (measured 2026-12-03: `branch` and
             // `head_sha` narrow the list; the workflow is its id, name or file name).
             {.op = Op::run_list, .method = "GET", .path = "repos/{owner}/{repo}/actions/runs",
-             .query = "per_page={#limit}&page={#page}{?branch=branch}{?head_sha=sha}", .page = link_next, .items = "/workflow_runs",
+             .query = "per_page={#limit}&page={#page}{?branch=branch}{?head_sha=sha}{?event=event}", .page = link_next, .items = "/workflow_runs",
              .fields = rows::run_fields, .post = Post::run_state, .headers = rows::accept, .when = "!workflow"},
             {.op = Op::run_list, .method = "GET", .path = "repos/{owner}/{repo}/actions/workflows/{workflow}/runs",
-             .query = "per_page={#limit}&page={#page}{?branch=branch}{?head_sha=sha}", .page = link_next, .items = "/workflow_runs",
+             .query = "per_page={#limit}&page={#page}{?branch=branch}{?head_sha=sha}{?event=event}", .page = link_next, .items = "/workflow_runs",
              .fields = rows::run_fields, .post = Post::run_state, .headers = rows::accept, .when = "workflow"},
             {.op = Op::run_get, .method = "GET", .path = "repos/{owner}/{repo}/actions/runs/{id}",
              .fields = rows::run_fields, .post = Post::run_state, .headers = rows::accept},
@@ -567,6 +596,10 @@ private:
             {.op = Op::run_artifacts, .method = "GET", .path = "repos/{owner}/{repo}/actions/runs/{id}/artifacts",
              .query = "per_page={#limit}&page={#page}", .page = link_next, .items = "/artifacts",
              .fields = rows::artifact_fields, .headers = rows::accept},
+            // Actions › Download an artifact (measured 2026-12-04, gitany#20 G2): a 302
+            // to a signed blob URL; the flow fetches it without the credential.
+            {.op = Op::artifact_download, .method = "GET", .path = "repos/{owner}/{repo}/actions/artifacts/{artifact_id}/zip",
+             .headers = rows::accept},
             // A commit's checks (measured 2026-12-03): the latest check run of
             // each suite on the commit reference, and the combined status's
             // statuses — empty until a context reports one.

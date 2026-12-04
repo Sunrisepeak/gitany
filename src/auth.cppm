@@ -53,6 +53,10 @@ struct ResolvedToken {
     // the CLI prints it, and the envelope carries it.
     bool        degraded = false;
     std::string degradation;
+    // --anonymous (gitany#21, U2): no credential at all. The request carries no
+    // header of the account's, and nothing is masked because nothing is held.
+    // Last, so a token written member by member ({header, value}) stays as it was.
+    bool        anonymous = false;
 };
 
 // The API base of an account: the platform's own, or `https://<host><api_path>`
@@ -208,7 +212,7 @@ inline backend::Result<const config::Account*> pick(std::span<const config::Acco
                                                     std::string_view backend_id, std::string_view host) {
     if (accounts.empty())
         return std::unexpected(backend::Error{backend::ErrCode::Config, "no accounts configured",
-                                             "set GITANY_TOKEN_<PLATFORM>, or run `gitany auth add <name>`"});
+                                             "set GITANY_TOKEN_<PLATFORM>, run `gitany auth add <name>`, or pass --anonymous for a public read"});
     if (!name.empty()) {
         const config::Account* found = nullptr;
         for (const auto& a : accounts)
@@ -276,7 +280,10 @@ inline backend::Result<std::vector<const config::Account*>> pool(std::span<const
         if (scoped.empty())
             return std::unexpected(backend::Error{backend::ErrCode::Config,
                                                  std::format("no account for {}{}", backend_id, host.empty() ? "" : "/" + std::string(host)),
-                                                 "run `gitany auth add <name> --platform " + std::string(backend_id) + "`"});
+                                                 std::format("set GITANY_TOKEN_{}, or run `gitany auth add <name> --platform {}`",
+                                                             std::string(backend_id) | std::views::transform([](char c) { return static_cast<char>(std::toupper(c)); })
+                                                                 | std::ranges::to<std::string>(),
+                                                             backend_id)});
         return scoped;
     }
     const config::Pool* p = nullptr;

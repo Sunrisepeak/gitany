@@ -151,7 +151,7 @@ UTest platform_suite{"platform", [] {
             expect(fatal(eq(f.support().size(), b->support().size()))) << d.id;
             auto read = std::vector<SupportDecl>{f.support().begin(), f.support().end()};
             auto written = std::vector<SupportDecl>{b->support().begin(), b->support().end()};
-            const auto by_op = [](const auto& l, const auto& r) { return static_cast<std::uint64_t>(l.op) < static_cast<std::uint64_t>(r.op); };
+            const auto by_op = [](const auto& l, const auto& r) { return static_cast<std::size_t>(l.op) < static_cast<std::size_t>(r.op); };
             std::ranges::sort(read, by_op);
             std::ranges::sort(written, by_op);
             for (std::size_t i = 0; i < read.size(); ++i) {

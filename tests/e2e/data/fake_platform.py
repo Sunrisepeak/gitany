@@ -16,7 +16,10 @@ POISON) names its upload target and its next page with a userinfo URL, the
 spelling two URL readers take as two hosts — and what a tired one does: a
 token that starts with RATELIMIT is answered 429 with Retry-After every time,
 one that starts with INVALID is answered 401, one that starts with FLAKY gets
-a 503 on its first request and succeeds after.
+a 503 on its first request and succeeds after, and one that starts with STALL
+is answered nothing for 30 s with the connection open (a platform that stalls).
+Release v9 lists an asset whose download answers 404, as GitCode did on
+2026-12-04 for an asset it had just listed.
 It does what GitHub does too (measured 2026-12-03): its shape under /api/v3
 answers 403 to a request that carries no User-Agent, whatever the token.
 
@@ -30,7 +33,9 @@ Standard library only; one thread per connection (gitany may open several).
 Serves TLS with the self-signed certificate beside it (platform-cert.pem, CN and
 SAN 127.0.0.1, valid to 2036): the HTTP client gitany uses speaks HTTPS only.
 """
+import base64
 import faulthandler
+import hashlib
 import json
 import os
 import re
@@ -49,6 +54,55 @@ LOG = sys.argv[2] if len(sys.argv) > 2 else "requests.jsonl"
 PAYLOAD = b"the asset's bytes, as the release publishes them\n"
 LOCK = threading.Lock()
 SEEN = {}  # token -> requests so far (the tired behaviours count)
+# The contents route's files, per platform prefix and path: their bytes. Shapes
+# measured 2026-12-04 on scratch repositories: GitHub PUTs both create and update
+# (409 on a stale sha, 422 when an existing file's sha is missing); GitCode POSTs a
+# create and PUTs an update (400 for both refusals); a missing file is 404.
+FILES = {}
+
+
+def blob_id(data):
+    return hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
+
+
+def contents(handler, prefix, path, method, base):
+    """The contents route of one platform shape; False when the path is not one."""
+    m = re.match(r"/repos/o/r/contents/(.+)$", path)
+    if not m:
+        return False
+    name = m.group(1)
+    key = (prefix, name)
+    with LOCK:
+        current = FILES.get(key)
+    if method == "GET":
+        if current is None:
+            handler.json_reply(404, {"message": "Not Found"})
+        else:
+            b64 = base64.b64encode(current).decode()
+            if prefix == "github":  # github wraps the base64 at 60 columns
+                b64 = "\n".join(b64[i:i + 60] for i in range(0, len(b64), 60)) + "\n"
+            handler.json_reply(200, {"type": "file", "path": name, "name": name.rsplit("/", 1)[-1], "size": len(current),
+                                     "sha": blob_id(current), "encoding": "base64", "content": b64})
+        return True
+    body = handler.json_body or {}
+    data = base64.b64decode(body.get("content", ""))
+    sha = body.get("sha")
+    refuse = 409 if prefix == "github" else 400
+    if current is None and sha:
+        handler.json_reply(404 if prefix == "github" else 400, {"message": "sha given for a file that does not exist"})
+    elif current is not None and not sha:
+        handler.json_reply(422 if prefix == "github" else 400, {"message": "\"sha\" wasn't supplied."})
+    elif current is not None and sha != blob_id(current):
+        handler.json_reply(refuse, {"message": "%s does not match %s" % (name, sha)})
+    elif prefix != "github" and method == "POST" and current is not None:
+        handler.json_reply(400, {"message": "file exists"})
+    else:
+        with LOCK:
+            FILES[key] = data
+        handler.json_reply(201 if current is None else 200,
+                           {"content": {"path": name, "sha": None if prefix == "gitcode" else blob_id(data)},
+                            "commit": {"sha": "c0ffee%034d" % len(FILES)}})
+    return True
 RATE_LIMITED = set()  # tokens that got a 429, for a case to count them
 LINKS = []  # gitlab: the release links made in this run — the list starts empty
 GITCODE_UPLOADED = []  # gitcode: assets this run put on a release
@@ -150,6 +204,10 @@ class Handler(BaseHTTPRequestHandler):
         if token.startswith("INVALID"):
             self.json_reply(401, {"message": "Unauthorized"})
             return True
+        if token.startswith("STALL"):
+            time.sleep(30)
+            self.json_reply(504, {"message": "too late"})
+            return True
         if token.startswith("FLAKY") and n == 1:
             self.json_reply(503, {"message": "upstream unavailable"})
             return True
@@ -234,6 +292,8 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(302, b"", headers={"Location": base + "/cdn/" + path[4:]})
         elif path.startswith("/log/"):  # the signed hop a run's log redirect names
             self.reply(200, ("log line one\nlog line two\ntoken: %s\n" % LAST_CRED).encode(), "text/plain")
+        elif path == "/cdn/gone.tar.gz":  # listed, and not there (GitCode, 2026-12-04)
+            self.json_reply(404, {"error_code": "NOT_PATH", "error_message": "path does not exist"})
         elif path.startswith("/cdn/"):
             self.reply(200, PAYLOAD, "application/octet-stream")
         # --- who the token is (every platform spells /user its own way)
@@ -260,6 +320,8 @@ class Handler(BaseHTTPRequestHandler):
     # gitcode (gitee-like) v5 under /api/v5
     def gitcode(self, path, method, base):
         h = self.budget()
+        if contents(self, "gitcode", path[len("/api/v5"):], method, base):
+            return
         if path == "/api/v5/user/repos" and method == "POST":
             self.json_reply(201, {"name": self.json_body["name"], "full_name": "mirror-bot/" + self.json_body["name"],
                                   "html_url": base + "/mirror-bot/" + self.json_body["name"]}, h)
@@ -316,8 +378,11 @@ class Handler(BaseHTTPRequestHandler):
             tag = (self.json_body or {}).get("tag_name", "")
             if tag in ("v1", "v0"):
                 self.json_reply(409, {"message": "release exists"})
+            elif not (self.json_body or {}).get("body"):
+                # GitCode refuses a release with no notes (measured 2026-12-04: a bare 400)
+                self.json_reply(400, {"error_code": 1000, "error_message": "body must not be empty"})
             else:
-                self.json_reply(201, {"id": 78, "tag_name": tag, "name": tag, "body": ""}, h)
+                self.json_reply(201, {"id": 78, "tag_name": tag, "name": tag, "body": self.json_body["body"]}, h)
         elif re.search(r"/releases/\d+$", path) and method == "PATCH":
             j = self.json_body or {}
             self.json_reply(200, {"id": 77, "tag_name": j.get("tag_name", "v1"), "name": j.get("name", "v1"), "body": j.get("body", "")}, h)
@@ -371,12 +436,14 @@ class Handler(BaseHTTPRequestHandler):
             self.json_reply(200, [{"id": 3, "number": 1, "title": "v1.0", "state": "open", "due_on": "2026-12-31T00:00:00+08:00"}], h)
         elif "/releases/tags/" in path and method == "GET":
             tag = path.rsplit("/", 1)[1]
-            known = {"v1": (77, "Release one"), "v0": (76, "Release zero")}
+            known = {"v1": (77, "Release one"), "v0": (76, "Release zero"), "v9": (79, "Release nine")}
             if tag not in known:
                 self.json_reply(404, {"message": "Not Found Release"})
             else:
                 rid, name = known[tag]
                 assets = [{"id": 9, "name": "a.tar.gz", "size": len(PAYLOAD), "browser_download_url": base + "/dl/a.tar.gz"}]
+                if tag == "v9":
+                    assets = [{"id": 99, "name": "gone.tar.gz", "size": len(PAYLOAD), "browser_download_url": base + "/dl/gone.tar.gz"}]
                 with LOCK:
                     assets += list(GITCODE_UPLOADED)
                 self.json_reply(200, {"tag_name": tag, "id": rid, "name": name, "created_at": "2026-11-30T18:49:28+08:00",
@@ -432,6 +499,8 @@ class Handler(BaseHTTPRequestHandler):
     # github REST v3 under /api/v3
     def github(self, path, method, base, query=""):
         api = path[len("/api/v3"):]
+        if contents(self, "github", api, method, base):
+            return
         h = {"X-RateLimit-Remaining": "4321", "X-RateLimit-Limit": "5000", "X-RateLimit-Reset": str(int(time.time()) + 1800)}
         # POISON: a platform answer naming another host in a spelling two readers take
         # differently — `https://127.0.0.1:8443@<host>/elsewhere` is host <host> after the '@',
@@ -474,6 +543,11 @@ class Handler(BaseHTTPRequestHandler):
             tag = api.rsplit("/", 1)[1]
             if tag == "v1":
                 self.json_reply(200, release, h)
+            elif tag == "v35":
+                # a release with more assets than a page of a list holds (xim-index's holds 310)
+                many = [{"id": 1000 + i, "name": "f%02d.bin" % i, "size": len(PAYLOAD), "browser_download_url": base + "/dl/f%02d.bin" % i}
+                        for i in range(1, 36)]
+                self.json_reply(200, dict(release, id=935, tag_name="v35", assets=many), h)
             else:
                 self.json_reply(404, {"message": "Not Found", "documentation_url": base + "/docs"}, h)
         elif re.search(r"/releases/assets/\d+$", api) and method == "DELETE":
@@ -508,13 +582,21 @@ class Handler(BaseHTTPRequestHandler):
             # (measured 2026-12-03) `branch` and `head_sha` narrow the list; the
             # workflow's own route lists its runs alone
             q = parse_qs(query)
+            # (measured 2026-12-04) a run states its trigger, its head's repository,
+            # its definition's path, its attempt, and when it started and last changed
             runs = [
                 {"id": 4242, "name": "CI", "status": "completed", "conclusion": "success", "head_branch": "main",
                  "head_sha": self.SHA_MAIN, "html_url": base + "/o/r/actions/runs/4242",
-                 "created_at": "2026-02-03T04:05:06Z"},
+                 "created_at": "2026-02-03T04:05:06Z", "event": "push", "head_repository": {"full_name": "o/r"},
+                 "path": ".github/workflows/ci.yml", "run_attempt": 2, "run_started_at": "2026-02-03T04:05:06Z",
+                 "updated_at": "2026-02-03T04:07:46Z"},
                 {"id": 4241, "name": "CI", "status": "in_progress", "conclusion": None, "head_branch": "dev",
                  "head_sha": self.SHA_DEV, "html_url": base + "/o/r/actions/runs/4241",
-                 "created_at": "2026-02-04T05:06:07Z"}]
+                 "created_at": "2026-02-04T05:06:07Z", "event": "pull_request", "head_repository": {"full_name": "fork/r"},
+                 "path": ".github/workflows/ci.yml", "run_attempt": 1, "run_started_at": "2026-02-04T05:06:07Z",
+                 "updated_at": "2026-02-04T05:06:30Z"}]
+            if q.get("event"):
+                runs = [r for r in runs if r["event"] == q["event"][0]]
             if q.get("branch"):
                 runs = [r for r in runs if r["head_branch"] == q["branch"][0]]
             if q.get("head_sha"):
@@ -542,8 +624,17 @@ class Handler(BaseHTTPRequestHandler):
         elif re.search(r"/actions/runs/4242/rerun$", path) and method == "POST":
             self.json_reply(201, {})
         elif re.search(r"/actions/runs/4242/artifacts", path) and method == "GET":
-            self.json_reply(200, {"total_count": 1, "artifacts": [
-                {"name": "dist", "size_in_bytes": 12, "archive_download_url": base + "/api/v3/repos/o/r/artifacts/7/zip"}]}, h)
+            self.json_reply(200, {"total_count": 2, "artifacts": [
+                {"id": 7, "name": "dist", "size_in_bytes": len(PAYLOAD), "expired": False,
+                 "digest": "sha256:" + hashlib.sha256(PAYLOAD).hexdigest(),
+                 "archive_download_url": base + "/api/v3/repos/o/r/actions/artifacts/7/zip"},
+                {"id": 6, "name": "old", "size_in_bytes": 3, "expired": True, "digest": None,
+                 "archive_download_url": base + "/api/v3/repos/o/r/actions/artifacts/6/zip"}]}, h)
+        elif re.search(r"/actions/artifacts/7/zip$", path) and method == "GET":
+            # Actions › Download an artifact: a 302 to a signed blob URL (measured 2026-12-04)
+            self.reply(302, b"", headers={"Location": base + "/cdn/dist.zip"})
+        elif api == "/repos/o/r/releases/latest" and method == "GET":
+            self.json_reply(200, release, h)
         elif re.search(r"/actions/workflows$", path) and method == "GET":
             self.json_reply(200, {"total_count": 1, "workflows": [
                 {"id": 3001, "name": "release", "path": ".github/workflows/release.yml", "state": "active",

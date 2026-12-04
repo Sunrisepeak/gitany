@@ -245,7 +245,11 @@ inline constexpr Field run_fields[] = {
     {"sha", "string|null", Class::base, "the commit the run was on"},
     {"url", "string|null", Class::base, "the run's web url"},
     {"created_at", "string|null", Class::base, "UTC RFC 3339"},
-    {"duration_s", "number|null", Class::base, "the seconds the platform states"},
+    {"duration_s", "number|null", Class::base, "the seconds the platform states, or from its start and last update once done"},
+    {"event", "string|null", Class::base, "what started it, as the platform names the trigger (push, pull_request, schedule, …)"},
+    {"head_repo", "string|null", Class::base, "owner/repo the run's commit came from (a fork's, for a pull request from one)"},
+    {"workflow_path", "string|null", Class::base, "the definition file's path in the repository"},
+    {"attempt", "number|null", Class::base, "which attempt of the run this is (1 = the first)"},
     {"jobs", "array", Class::base, "the run's jobs, each a job object (run view; absent where the platform lists none)"},
 };
 inline constexpr std::string_view run_columns[] = {"id", "workflow", "status", "conclusion", "branch", "sha", "created_at"};
@@ -272,11 +276,23 @@ inline constexpr Field check_fields[] = {
 };
 inline constexpr std::string_view check_columns[] = {"name", "status", "conclusion", "url"};
 inline constexpr Field artifact_fields[] = {
+    {"id", "string|null", Class::base, "the artifact's id, as the platform's string spells it"},
     {"name", "string", Class::base, "the artifact's name"},
+    {"digest", "string|null", Class::base, "the archive's sha256 as the platform states it (lowercase hex), else null"},
+    {"expired", "boolean|null", Class::base, "true when the platform no longer keeps the archive"},
     {"size", "number|null", Class::base, "bytes"},
     {"url", "string|null", Class::base, "the archive download url the platform names"},
 };
 inline constexpr std::string_view artifact_columns[] = {"name", "size"};
+// One file of a repository (file get): what the contents route states.
+inline constexpr Field content_fields[] = {
+    {"path", "string", Class::base, "the file's path from the repository's root"},
+    {"ref", "string|null", Class::base, "the ref it was read at (null: the default branch)"},
+    {"sha", "string", Class::base, "its git blob id: what file put --expect-sha names"},
+    {"size", "number", Class::base, "bytes"},
+    {"text", "string|null", Class::base, "the bytes as text when they are UTF-8 without a NUL, else null (file get -o writes them)"},
+};
+inline constexpr std::string_view content_columns[] = {"path", "sha", "size"};
 inline constexpr Field workflow_fields[] = {
     {"id", "string", Class::base, "the workflow's id, as the platform's string spells it"},
     {"name", "string|null", Class::base, "its name"},
@@ -305,6 +321,7 @@ inline constexpr Resource resources[] = {
     {"search_result", "one hit of a search", tables::search_result_fields, tables::search_result_columns},
     {"run", "one CI execution", tables::run_fields, tables::run_columns},
     {"artifact", "an artifact of a run", tables::artifact_fields, tables::artifact_columns},
+    {"content", "one file of a repository at a ref", tables::content_fields, tables::content_columns},
     {"workflow", "a CI definition", tables::workflow_fields, tables::workflow_columns},
     {"job", "one job of a run", tables::job_fields, tables::job_columns},
     {"check", "one check of a commit", tables::check_fields, tables::check_columns},
@@ -439,10 +456,14 @@ inline nlohmann::json data_schema(std::string_view shape) {
         // a write verb's answer: what acted, and what happened
         nlohmann::json action;
         action["type"]  = "string";
-        action["enum"]  = {"created", "found", "deleted", "updated", "merged", "closed", "reopened", "archived", "unarchived"};
+        action["enum"]  = {"created", "found", "deleted", "updated", "merged", "closed", "reopened", "archived", "unarchived", "unchanged", "downloaded"};
+        // what a verb names besides: a ref's or a file's sha, the commit a file put made, a download's bytes and where they went
         return detail::obj_schema({{"action", action}, {"kind", detail::t("string")}, {"name", detail::t("string")},
                                    {"number", detail::t("string")}, {"tag", detail::t("string")}, {"file", detail::t("string")},
-                                   {"owner", detail::t("string")}, {"repo", detail::t("string")}, {"platform", detail::t("string")}},
+                                   {"owner", detail::t("string")}, {"repo", detail::t("string")}, {"platform", detail::t("string")},
+                                   {"path", detail::t("string")}, {"sha", detail::t("string")},
+                                   {"commit", detail::nullable(detail::t("string"))}, {"branch", detail::nullable(detail::t("string"))},
+                                   {"bytes", detail::t("integer")}, {"out", detail::t("string")}},
                                   {"action"});
     }
     if (shape == "requests") { // --dry-run: the plan, no credentials
@@ -456,9 +477,19 @@ inline nlohmann::json data_schema(std::string_view shape) {
                                                     {"url", detail::nullable(detail::t("string"))}},
                                                    {"file", "bytes", "url"}, true));
     }
+    if (shape == "download") { // run download: one archive per artifact
+        return detail::array_of(detail::obj_schema({{"name", detail::t("string")}, {"id", detail::t("string")},
+                                                    {"file", detail::nullable(detail::t("string"))}, {"bytes", detail::t("integer")},
+                                                    {"sha256", detail::nullable(detail::t("string"))}, {"expired", detail::t("boolean")}},
+                                                   {"name", "id", "file", "bytes", "sha256", "expired"}, true));
+    }
     if (shape == "verify") {
+        nlohmann::json read_error = detail::obj_schema({{"kind", detail::t("string")}, {"http", detail::t("integer")}, {"message", detail::t("string")}},
+                                                       {"kind", "http", "message"}, true);
         nlohmann::json row = detail::obj_schema({{"file", detail::t("string")}, {"expected", detail::nullable(detail::t("string"))},
-                                                 {"actual", detail::nullable(detail::t("string"))}, {"match", detail::t("boolean")}},
+                                                 {"actual", detail::nullable(detail::t("string"))}, {"match", detail::t("boolean")},
+                                                 {"xxh64_expected", detail::t("string")}, {"xxh64_actual", detail::t("string")},
+                                                 {"error", read_error}},
                                                 {"file", "expected", "actual", "match"}, true);
         return detail::obj_schema({{"ok", detail::t("boolean")}, {"rows", detail::array_of(std::move(row))}}, {"ok", "rows"}, true);
     }
@@ -469,8 +500,9 @@ inline nlohmann::json data_schema(std::string_view shape) {
         nlohmann::json step = detail::obj_schema(
             {{"index", detail::t("integer")}, {"op", detail::t("string")}, {"platform", detail::t("string")},
              {"account", detail::t("string")}, {"target", detail::t("object")}, {"file", detail::t("string")},
-             {"ok", detail::t("boolean")}, {"status", detail::t("string")}, {"detail", detail::t("string")}, {"error", error}},
-            {"index", "op", "platform", "ok", "status", "detail"}, true);
+             {"ok", detail::t("boolean")}, {"status", detail::t("string")}, {"detail", detail::t("string")}, {"error", error},
+             {"result", detail::t("string")}},
+            {"index", "op", "platform", "ok", "status", "detail", "result"}, true);
         return detail::obj_schema({{"steps", detail::array_of(std::move(step))}}, {"steps"}, true);
     }
     // the platform's own JSON (api), or an auth/config/history row
@@ -481,7 +513,7 @@ inline nlohmann::json data_schema(std::string_view shape) {
 inline nlohmann::json envelope_schema(std::string_view shape) {
     nlohmann::json kind;
     kind["type"] = "string";
-    kind["enum"] = {"usage", "config", "auth", "rate_limit", "remote", "not_found", "conflict", "verify", "internal", "unsupported"};
+    kind["enum"] = {"usage", "config", "auth", "rate_limit", "remote", "not_found", "conflict", "verify", "internal", "unsupported", "timeout"};
     nlohmann::json exit_codes;
     exit_codes["type"] = "integer";
     exit_codes["enum"] = {1, 2, 3, 4, 5, 6, 7, 8};
@@ -618,6 +650,7 @@ inline std::string kind_name(backend::ErrCode code) {
     case backend::ErrCode::Conflict: return "conflict";
     case backend::ErrCode::Internal: return "internal";
     case backend::ErrCode::Unsupported: return "unsupported";
+    case backend::ErrCode::Timeout:  return "timeout";
     }
     return "internal";
 }
