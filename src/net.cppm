@@ -544,11 +544,13 @@ inline backend::Error truncated_answer(const backend::HttpResponseLike& r) {
                           "retry", r.status};
 }
 
-// Whether a cut-short answer is read again: a request that may be repeated, with
-// attempts left. Everything else keeps today's outcome — the answer is returned
-// with `body_complete` false, and the caller that needs the body says so.
+// Whether a cut-short answer is read again: a GET, with attempts left. Not "idempotent" in
+// `Request::idempotent()`'s wider sense (PUT and DELETE are, for a failed send): a write
+// whose answer was cut short was most likely applied, and sending it again would trade a
+// truncated success for a 404 or a 405 that hides it. Everything else keeps today's outcome —
+// the answer is returned with `body_complete` false, and the caller that needs the body says so.
 inline bool read_again(const RetryPolicy& p, const backend::Request& r, const backend::Result<backend::HttpResponseLike>& out, int attempt) {
-    return out && !out->body_complete && r.idempotent() && attempt < p.retries;
+    return out && !out->body_complete && r.method == "GET" && attempt < p.retries;
 }
 
 } // namespace detail

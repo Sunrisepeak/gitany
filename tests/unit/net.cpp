@@ -94,6 +94,18 @@ UTest net_suite{"net", [] {
         expect(fatal(static_cast<bool>(once)));
         expect(eq(once->body_complete, false));
         expect(eq(w.sent.size(), std::size_t{1})) << "a POST is never repeated: the first one may have been applied";
+        // PUT and DELETE are repeated after a failed send, but not after an answer: this one arrived, and was applied
+        for (const std::string method : {"PUT", "DELETE"}) {
+            SeqTransport m;
+            m.answers = {gitany::backend::HttpResponseLike{200, "{\"half\":", false}};
+            gitany::backend::Request write;
+            write.method = method;
+            write.url    = "https://api.example.com/x";
+            auto cut = gitany::net::send_authed(m, tok, write);
+            expect(fatal(static_cast<bool>(cut))) << method;
+            expect(eq(cut->body_complete, false)) << method;
+            expect(eq(m.sent.size(), std::size_t{1})) << method << ": an answer that arrived cut short is not a reason to send a write twice";
+        }
 
         SeqTransport g;
         g.answers = {gitany::backend::HttpResponseLike{200, "{\"half\":", false}};
