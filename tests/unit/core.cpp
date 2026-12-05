@@ -880,4 +880,25 @@ UTest core_suite{"core", [] {
         expect(fatal(static_cast<bool>(done))) << why(done);
         expect(eq(plain, 2));
     };
+
+    // gitany#25 #8: the text limit is the raw route's, not every platform's
+    "file get: a file a platform carries inline keeps its text at any size; only what the raw route read whole is held back"_test = [] {
+        auto b = gitany::backend::make("gitcode");
+        expect(fatal(static_cast<bool>(b)));
+        std::string bytes;
+        for (std::size_t i = 0; i < 400'000; ++i) bytes += "AAA"; // 1.2 MB of text, past the 1 MiB a document carries from a raw read
+        std::string b64;
+        for (std::size_t i = 0; i < 400'000; ++i) b64 += "QUFB";
+        Fake t;
+        t.script = {ok(std::format(R"({{"type":"file","path":"big.txt","size":{},"sha":"{}","encoding":"base64","content":"{}"}})",
+                                   bytes.size(), gitany::sha256::git_blob_id(bytes), b64))};
+        Vars v{{"owner", "o"}, {"repo", "r"}, {"path", "big.txt"}};
+        auto got = gitany::core::file_get(t, *b, tok(), v, {}, false);
+        expect(fatal(static_cast<bool>(got))) << why(got);
+        expect(eq(got->data["size"], static_cast<long long>(bytes.size())));
+        expect(fatal(got->data["text"].is_string())) << "carried inline: delivered, as before";
+        expect(eq(got->data["text"].get<std::string>().size(), bytes.size()));
+        expect(got->degradations.empty());
+        expect(eq(t.sent.size(), std::size_t{1})) << "one read: nothing was missing";
+    };
 }};

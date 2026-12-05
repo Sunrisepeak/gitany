@@ -565,7 +565,7 @@ E2E replay{"replay", [] {
         if (platform.base.empty()) skip(platform.why_not());
         const auto dir = platform.dir("file-big");
         std::string big;
-        while (big.size() < 1'200'000) big += "0123456789abcdef\n";
+        while (big.size() < 1'100'000) big += "0123456789abcdef\n"; // past the fake's 1 MB and the 1 MiB of a document
         write_text(dir / "big.txt", big);
         auto put = platform.github({"file", "put", "big/file.txt", "-R", "o/r", "--from", "big.txt", "-m", "big", "--json"}, dir);
         expect(fatal(e2e::succeeded(put))) << show(put);
@@ -588,12 +588,6 @@ E2E replay{"replay", [] {
         expect(eq(got == big, true)) << "the file holds every byte";
         expect(eq(document(to_file)["data"]["size"], static_cast<long long>(big.size())));
         expect(eq(document(to_file)["data"]["text"].is_null(), true)) << "past the inline limit the document carries no text";
-        // a platform that carries a large file inline keeps delivering its text: the limit is the raw route's
-        auto gc_put = platform.gitcode({"file", "put", "big/file.txt", "-R", "o/r", "--from", "big.txt", "-m", "big", "--json"}, dir);
-        expect(fatal(e2e::succeeded(gc_put))) << show(gc_put);
-        auto gc_get = platform.gitcode({"file", "get", "big/file.txt", "-R", "o/r", "--json"}, dir);
-        expect(fatal(e2e::succeeded(gc_get))) << show(gc_get);
-        expect(eq(document(gc_get)["data"]["text"].is_string() && document(gc_get)["data"]["text"].get<std::string>().size() == big.size(), true)) << "the whole text, as before";
     };
 
     "file get refuses bytes that are not the blob the platform names: verify, exit 6 — never a file that is short or other than stated (gitany#25 #8)"_test = [&] {
