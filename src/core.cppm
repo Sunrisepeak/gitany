@@ -1938,13 +1938,27 @@ Result<Settled> settle_mergeable(nlohmann::json first, const std::function<Resul
 // command's deadline (--timeout), never by a limit of its own.
 Result<OpResult> run_watch(net::Transport& t, const backend::Backend& b, const auth::ResolvedToken& token, Vars vars,
                            std::chrono::seconds interval, long max_pages, bool dry_run = false,
-                           const std::function<void(const nlohmann::json&)>& on_poll = {}) {
+                           const std::function<void(const nlohmann::json&)>& on_poll = {},
+                           std::chrono::milliseconds settle = std::chrono::seconds{2}) {
     if (dry_run) return run_view(t, b, token, std::move(vars), max_pages, true);
     for (;;) {
         auto plain = run_op(t, b, token, backend::Op::run_get, vars);
         if (!plain) return std::unexpected(plain.error());
         if (on_poll) on_poll(plain->data);
-        if (backend::jstr(plain->data, "status") == "done") return run_view(t, b, token, vars, max_pages, false);
+        if (backend::jstr(plain->data, "status") == "done") {
+            auto view = run_view(t, b, token, vars, max_pages, false);
+            // A run the platform calls done and states no conclusion for is read again, a few
+            // times: the one cause the code admits is a status that turned before its
+            // conclusion was written (gitany#25, #10; not reproduced). What is still none after
+            // that is answered as it is and said not to be final — never a quiet `none`.
+            for (int again = 0; view && backend::jstr(view->data, "conclusion") == "none" && again < 3; ++again) {
+                if (!net::pause(settle)) return std::unexpected(net::deadline_error(std::format("run {} is done, and its conclusion is not stated yet", backend::var(vars, "id"))));
+                view = run_view(t, b, token, vars, max_pages, false);
+            }
+            if (view && backend::jstr(view->data, "conclusion") == "none")
+                view->degradations.push_back(std::format("run {} is done and the platform states no conclusion for it (read it again with gitany run view)", backend::var(vars, "id")));
+            return view;
+        }
         if (!net::pause(interval)) return std::unexpected(net::deadline_error(std::format("run {} is still {}", backend::var(vars, "id"),
                                                                                          backend::jstr(plain->data, "status"))));
     }

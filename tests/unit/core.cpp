@@ -831,4 +831,41 @@ UTest core_suite{"core", [] {
                                         std::chrono::milliseconds{1});
         expect(!failing) << "a failed read ends the wait with its error";
     };
+
+    // `run watch` (gitany#25, #10): a run the platform calls done before it writes the conclusion
+    "run watch reads a done run again while its conclusion is not stated yet, and answers the one that is; one that never is comes back with a degradation, not a quiet none"_test = [] {
+        auto gh = make("github");
+        const auto run = [](std::string conclusion) {
+            return std::string(R"({"id":4242,"name":"CI","status":"completed","conclusion":)") + conclusion + R"(,"head_branch":"main","head_sha":"s"})";
+        };
+        const auto watch = [&](std::function<std::string()> run_body, int& reads) {
+            Fake t;
+            t.on_send = [&](const Request& r) -> Result<HttpResponseLike> {
+                if (r.url.find("/jobs") != std::string::npos) return ok(R"({"total_count":0,"jobs":[]})");
+                ++reads;
+                return ok(run_body());
+            };
+            Vars v{{"owner", "o"}, {"repo", "r"}, {"id", "4242"}};
+            return gitany::core::run_watch(t, *gh, tok(), v, std::chrono::seconds{1}, 5, false, {}, std::chrono::milliseconds{1});
+        };
+        // the conclusion arrives on the second read of the finished run: watch (1) + view (2, none) + view (3, success)
+        int reads = 0;
+        auto settled = watch([&] { return run(reads >= 3 ? "\"success\"" : "null"); }, reads);
+        expect(fatal(static_cast<bool>(settled))) << why(settled);
+        expect(eq(settled->data["conclusion"], std::string("success")));
+        expect(settled->degradations.empty()) << "nothing to say: the answer is final";
+        // one that never comes: watch (1) + the view and its three re-reads (4), then it says so
+        int never = 0;
+        auto spent = watch([&] { return run("null"); }, never);
+        expect(fatal(static_cast<bool>(spent))) << why(spent);
+        expect(eq(spent->data["conclusion"], std::string("none")));
+        expect(eq(never, 5));
+        expect(fatal(eq(spent->degradations.size(), std::size_t{1})));
+        expect(spent->degradations[0].find("states no conclusion") != std::string::npos) << spent->degradations[0];
+        // a run that has a conclusion is read once, as before: the poll and the view
+        int plain = 0;
+        auto done = watch([&] { return run("\"failure\""); }, plain);
+        expect(fatal(static_cast<bool>(done))) << why(done);
+        expect(eq(plain, 2));
+    };
 }};
