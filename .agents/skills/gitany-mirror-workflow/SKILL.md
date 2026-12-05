@@ -6,12 +6,19 @@ description: Use when mirroring a release across platforms and accounts with a g
 # Mirror a release across platforms
 
 A plan is a JSON array of entries; each entry names a target (`platform`,
-`host`, `owner/repo`, `tag`) and the files with their digests:
+`org`, `repo`, `tag`, and `host` on a self-managed instance). An entry without
+`assets` ensures the release; an entry with them uploads each `path` as `file`
+and reads it back against its digest. The asset entry does not ensure its
+release, so a release-only entry comes first and `after` names its step:
 
 ```json
-[{"platform": "gitee", "owner/repo": "acme/my-tool", "tag": "v1.2.3",
-  "assets": [{"file": "dist/my-tool.tar.gz", "sha256": "..."}]}]
+[{"platform": "gitee", "org": "acme", "repo": "my-tool", "tag": "v1.2.3"},
+ {"platform": "gitee", "org": "acme", "repo": "my-tool", "tag": "v1.2.3", "after": 0,
+  "assets": [{"file": "my-tool.tar.gz", "path": "dist/my-tool.tar.gz", "sha256": "..."}]}]
 ```
+
+`file` and `path`'s file name are one name. The whole shape (`pool`, `account`,
+`replace`, `xxh64`) is in `gitany mirror --agent-skill-doc`.
 
 1. Accounts: one per platform at least, in `~/.gitany/config.toml`; a pool
    (`--pool`) spreads the budget when one platform holds several accounts.
