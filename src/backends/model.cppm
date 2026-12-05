@@ -159,12 +159,15 @@ enum class Op : std::uint8_t {
     release_latest,
     file_get,
     file_put,
+    // gitany#25: a pull request's branch brought up to date with its base, and one job's log
+    pr_update_branch,
+    job_logs,
 };
 
 // Every op of the table, in order: what a platform's rows and its
 // declarations together must cover (design §4.3) — the built-ins are
 // asserted against it, a platform file is validated against it.
-inline constexpr std::array<Op, 68> ops_all{{
+inline constexpr std::array<Op, 70> ops_all{{
     Op::tags_list,
     Op::tag_create,
     Op::tag_delete,
@@ -233,6 +236,8 @@ inline constexpr std::array<Op, 68> ops_all{{
     Op::release_latest,
     Op::file_get,
     Op::file_put,
+    Op::pr_update_branch,
+    Op::job_logs,
 }};
 
 // A set of ops: what a platform serves. `a | b` is the set of both; `has(set,
@@ -288,6 +293,8 @@ inline std::string to_string(Op op) {
     case Op::release_latest:  return "release.latest";
     case Op::file_get:        return "file.get";
     case Op::file_put:        return "file.put";
+    case Op::pr_update_branch: return "pr.update-branch";
+    case Op::job_logs:        return "run.job-logs";
     case Op::search_repos:  return "search.repo";
     case Op::search_issues: return "search.issue";
     case Op::search_prs:    return "search.pr";

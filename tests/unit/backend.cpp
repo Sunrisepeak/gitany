@@ -126,9 +126,9 @@ UTest backend_suite{"platform", [] {
             // the workflow entity and check runs. (The assertion found gitcode's pr.reopen
             // undeclared: the code of the time refused it with no fact.)
             const std::size_t expected = std::string_view(r.id) == "github"   ? 2
-                                         : std::string_view(r.id) == "gitlab" ? 8 // and an artifact's archive (2026.12.4.1)
+                                         : std::string_view(r.id) == "gitlab" ? 9 // and an artifact's archive (2026.12.4.1), and a branch update that is a rebase there (gitany#25)
                                          : std::string_view(r.id) == "gitee"  ? 7
-                                                                              : 10; // gitcode
+                                                                              : 11; // gitcode, and a job's log that is a JSON query (gitany#25)
             expect(eq(unsupported, expected)) << std::string(r.id);
         }
     };
@@ -788,6 +788,33 @@ UTest backend_suite{"platform", [] {
         expect(eq(mr.at("base_sha"), std::string("bbb")));
         expect(eq(mr.at("maintainer_can_modify"), true));
         expect(!mr.contains("head_repo") || mr.at("head_repo").is_null()) << "a project id names no repository";
+    };
+
+    "update-branch and job-logs plan the documented routes: the head guard is the body's only member, a job is read by its own id (gitany#25 #3 #4)"_test = [] {
+        auto gh = make("github");
+        Vars n{{"owner", "o"}, {"repo", "r"}, {"number", "9"}};
+        auto bare = plan(*gh, Op::pr_update_branch, n);
+        expect(fatal(static_cast<bool>(bare)));
+        expect(eq(bare->method, std::string("PUT")));
+        expect(bare->url.ends_with("/repos/o/r/pulls/9/update-branch")) << bare->url;
+        expect(eq(bare->body, std::string{})) << "no head named: no body";
+        n["expect_head"] = "abc123";
+        auto guarded = plan(*gh, Op::pr_update_branch, n);
+        expect(fatal(static_cast<bool>(guarded)));
+        expect(eq(guarded->body, std::string(R"({"expected_head_sha":"abc123"})")));
+        auto logs = plan(*gh, Op::job_logs, Vars{{"owner", "o"}, {"repo", "r"}, {"id", "5151"}});
+        expect(fatal(static_cast<bool>(logs)));
+        expect(eq(logs->method, std::string("GET")));
+        expect(logs->url.ends_with("/repos/o/r/actions/jobs/5151/logs")) << logs->url;
+        // the others say why, in the platform's own words
+        for (const std::string id : {"gitlab", "gitee", "gitcode"}) {
+            auto b = make(id);
+            expect(!b->row(Op::pr_update_branch)) << id;
+            const auto [state, reason] = b->support_of(Op::pr_update_branch);
+            expect(state != gitany::backend::Support::supported && !reason.empty()) << id;
+        }
+        expect(eq(make("gitlab")->support_of(Op::job_logs).first, gitany::backend::Support::planned)) << "its trace answered 401 to an anonymous probe";
+        expect(eq(make("gitcode")->support_of(Op::job_logs).first, gitany::backend::Support::unsupported)) << "a POST query answering JSON";
     };
 
     "a github search hit names its repository from its web url: an issue or pull request hit has no `repository` object (gitany#25 #9)"_test = [] {

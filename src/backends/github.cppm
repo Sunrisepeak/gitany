@@ -65,6 +65,8 @@ constexpr BodyField issue_create_fields[]{{"title", "title", "string", "", true}
 // the merge lands is named by `--subject` and `--body` when they are given.
 // `sha` makes the platform the guard of --expect-head: it answers 409 to a head that moved after
 // the read (the Merge a pull request reference), where the read-then-write alone leaves a window.
+// Pull requests › Update a pull request branch: the only member is the head the caller read.
+constexpr BodyField update_branch_fields[]{{"expected_head_sha", "expect_head", "string"}};
 constexpr BodyField merge_fields[]{{"merge_method", "method", "string"}, {"commit_title", "subject", "string"}, {"commit_message", "body", "string"},
                                    {"sha", "expect_head", "string"}};
 // Actions › Create a workflow dispatch event: `ref`, and `inputs` as the
@@ -482,6 +484,11 @@ private:
             // merge lands is named by --subject and --body when they are given.
             {.op = Op::pr_merge, .method = "PUT", .path = "repos/{owner}/{repo}/pulls/{number}/merge",
              .headers = rows::accept_json, .body_fields = rows::merge_fields, .body_optional = true},
+            // Pull requests › Update a pull request branch (documented 2026-12-05): the base is merged
+            // into the head; the answer is 202 and the push happens after it. 422 when the branch
+            // cannot be updated, 403 when the token may not push to the head.
+            {.op = Op::pr_update_branch, .method = "PUT", .path = "repos/{owner}/{repo}/pulls/{number}/update-branch",
+             .headers = rows::accept_json, .body_fields = rows::update_branch_fields, .body_optional = true},
             // Pull requests › Update a pull request, with state closed.
             {.op = Op::pr_close, .method = "PATCH", .path = "repos/{owner}/{repo}/pulls/{number}",
              .body = R"({{"state":"closed"}})", .fields = rows::discussion_fields, .post = Post::pr_state,
@@ -614,6 +621,10 @@ private:
             {.op = Op::run_retry, .method = "POST", .path = "repos/{owner}/{repo}/actions/runs/{id}/rerun-failed-jobs",
              .headers = rows::accept_json, .when = "failed"},
             {.op = Op::run_logs, .method = "GET", .path = "repos/{owner}/{repo}/actions/runs/{id}/logs",
+             .headers = rows::accept},
+            // Actions › Download job logs for a workflow run: a 302 to a signed url, as the run's
+            // archive; the bytes are one job's text. The flow fetches the url without the credential.
+            {.op = Op::job_logs, .method = "GET", .path = "repos/{owner}/{repo}/actions/jobs/{id}/logs",
              .headers = rows::accept},
             {.op = Op::run_artifacts, .method = "GET", .path = "repos/{owner}/{repo}/actions/runs/{id}/artifacts",
              .query = "per_page={#limit}&page={#page}", .page = link_next, .items = "/artifacts",

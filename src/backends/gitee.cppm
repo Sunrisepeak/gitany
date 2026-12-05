@@ -444,6 +444,8 @@ private:
         {backend::Op::run_cancel, backend::Support::planned, "no cancel route was found with a credential; the account's repositories run no pipeline"},
         {backend::Op::run_retry, backend::Support::planned, "no rerun route was found with a credential; the account's repositories run no pipeline"},
         {backend::Op::run_logs, backend::Support::planned, "no log route was found with a credential; the account's repositories run no pipeline"},
+        {backend::Op::pr_update_branch, backend::Support::planned, "no route that brings a pull request's branch up to date was measured on this platform"},
+        {backend::Op::job_logs, backend::Support::planned, "no log route was found with a credential; the account's repositories run no pipeline"},
         {backend::Op::run_artifacts, backend::Support::planned, "no artifacts route was found with a credential; the account's repositories run no pipeline"},
         {backend::Op::artifact_download, backend::Support::planned, "no artifacts route was found with a credential; the account's repositories run no pipeline"},
         {backend::Op::release_latest, backend::Support::planned, "releases/latest answered 404 on the repositories probed (2026-12-04), none of which had a release; unmeasured on one that has"},

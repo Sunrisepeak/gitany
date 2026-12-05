@@ -275,6 +275,9 @@ private:
         // (design §3.1): the pipeline is the grain — its log lives on its jobs,
         // its artifacts on its jobs, and gitlab names no workflow entity.
         {backend::Op::run_logs, backend::Support::unsupported, "a pipeline has no log of its own; a job's log does (gitany api projects/{owner}%2F{repo}/jobs/{id}/trace)"},
+        // (gitany#25): GitLab's rebase rebases the source onto the target; it does not merge the target in
+        {backend::Op::pr_update_branch, backend::Support::unsupported, "GitLab's rebase endpoint (PUT merge_requests/:iid/rebase) rebases the source branch onto the target, which is another operation than merging the base into the head"},
+        {backend::Op::job_logs, backend::Support::planned, "the trace route (GET projects/:id/jobs/:id/trace) answered 401 to an anonymous probe on a public project (measured 2026-12-05); its shape waits for a credential"},
         {backend::Op::run_artifacts, backend::Support::unsupported, "a pipeline's artifacts hang off its jobs, not the pipeline (gitany api .../jobs lists them)"},
         {backend::Op::artifact_download, backend::Support::unsupported, "a pipeline's artifacts hang off its jobs, not the pipeline (gitany api .../jobs/<id>/artifacts reads one)"},
         {backend::Op::release_latest, backend::Support::planned, "GitLab names it releases/permalink/latest; not yet measured on an instance"},

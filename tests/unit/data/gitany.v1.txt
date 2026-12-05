@@ -39,6 +39,7 @@ command pr.list pr[]
 command pr.merge action
 command pr.reopen action
 command pr.reviews review[]
+command pr.update-branch action
 command release.create action
 command release.delete action
 command release.edit action
@@ -54,6 +55,7 @@ command repo.update action
 command run.artifacts artifact[]
 command run.cancel action
 command run.download download
+command run.job-logs raw
 command run.jobs job[]
 command run.list run[]
 command run.logs raw

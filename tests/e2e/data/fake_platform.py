@@ -698,6 +698,9 @@ class Handler(BaseHTTPRequestHandler):
                                   "html_url": base + "/o/r/actions/runs/4242", "created_at": "2026-02-03T04:05:06Z"}, h)
         elif re.search(r"/actions/runs/4242/logs$", path) and method == "GET":
             self.reply(302, b"", headers={"Location": base + "/log/4242"})
+        elif re.search(r"/actions/jobs/5151/logs$", path) and method == "GET":
+            # one job's log: a 302 to a signed url, as the run's archive is (documented 2026-12-05)
+            self.reply(302, b"", headers={"Location": base + "/log/4242"})
         elif re.search(r"/actions/runs/4242/cancel$", path) and method == "POST":
             self.json_reply(202, {})
         elif re.search(r"/actions/runs/4242/rerun$", path) and method == "POST":
@@ -742,6 +745,13 @@ class Handler(BaseHTTPRequestHandler):
             self.json_reply(200, self.github_pull(int(api.rsplit("/", 1)[1])), h)
         elif re.search(r"/repos/o/r/pulls/\d+/merge$", api) and method == "PUT":
             self.github_merge(int(api.split("/")[-2]), h)
+        elif re.search(r"/repos/o/r/pulls/\d+/update-branch$", api) and method == "PUT":
+            # Pull requests › Update a pull request branch (documented 2026-12-05): 202, the push after the answer
+            asked = (self.json_body or {}).get("expected_head_sha")
+            if asked and asked != self.SHA_DEV:
+                self.json_reply(422, {"message": "Validation Failed: expected head sha didn't match current head ref."}, h)
+            else:
+                self.json_reply(202, {"message": "Updating pull request branch.", "url": base + "/api/v3/repos/o/r/pulls/12"}, h)
         elif api.endswith("/pulls") and method == "GET":
             self.json_reply(200, [{"number": 12, "id": 912, "title": "Add x", "state": "open", "merged_at": None,
                                    "user": {"login": "ada"},

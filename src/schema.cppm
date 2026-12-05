@@ -178,6 +178,8 @@ inline constexpr std::array comment_opts{body_opt, body_file_opt};
 inline constexpr std::array labels_opt_only{labels_opt};
 inline constexpr std::array pr_merge_opts{method_opt, expect_head_opt, subject_opt, body_opt, wait_mergeable_opt, admin_flag};
 inline constexpr std::array pr_get_opts{wait_mergeable_opt};
+inline constexpr Opt update_expect_head_opt{"expect-head", '\0', "sha", "update only while the head is this commit: a head that moved is refused by the platform, nothing is pushed"};
+inline constexpr std::array pr_update_branch_opts{update_expect_head_opt};
 inline constexpr std::array label_create_opts{color_opt, description_opt};
 inline constexpr std::array max_pages_opt_only{max_pages_opt};
 inline constexpr std::array run_list_opts{workflow_opt, branch_opt, sha_opt, event_opt, limit_opt, page_opt};
@@ -248,6 +250,8 @@ inline constexpr std::array pr_verbs{
     Verb{"comments", backend::Op::pr_comments, "the comments", "comment[]", Flow::op, false, false, true, number_arg_only, list_opts},
     Verb{"labels", backend::Op::pr_labels, "add the labels (--labels a,b)", "action", Flow::op, false, true, true, number_arg_only, labels_opt_only},
     Verb{"merge", backend::Op::pr_merge, "merge the pull request (--method picks the way; a draft, a conflict or a moved head is refused before the merge)", "action", Flow::op, true, true, true, number_arg_only, pr_merge_opts, true},
+    Verb{"update-branch", backend::Op::pr_update_branch, "bring the pull request's branch up to date with its base (the platform pushes a commit to the head; it is asynchronous: read the new head with pr get)", "action", Flow::op, false, true, true,
+         number_arg_only, pr_update_branch_opts},
     Verb{"close", backend::Op::pr_close, "close the pull request", "action", Flow::op, true, true, true, number_arg_only, none_opt},
     Verb{"reopen", backend::Op::pr_reopen, "reopen the pull request", "action", Flow::op, false, true, true, number_arg_only, none_opt},
     Verb{"files", backend::Op::pr_files, "the files the pull request changes", "file[]", Flow::op, false, false, true, number_arg_only, list_opts},
@@ -318,6 +322,7 @@ inline constexpr std::array run_verbs{
     Verb{"retry", backend::Op::run_retry, "run it again (--failed: only the jobs that did not pass)", "action", Flow::run_retry, false, true, true, id_arg_only,
          run_retry_opts},
     Verb{"logs", backend::Op::run_logs, "the run's log, raw bytes (no envelope)", "raw", Flow::op, false, false, true, id_arg_only, none_opt, true},
+    Verb{"job-logs", backend::Op::job_logs, "one job's log, raw bytes (no envelope); the job's id is in `run jobs`", "raw", Flow::op, false, false, true, id_arg_only, none_opt, true},
     Verb{"artifacts", backend::Op::run_artifacts, "the run's artifacts", "artifact[]", Flow::op, false, false, true, id_arg_only, none_opt},
     Verb{"download", backend::Op::none, "download the run's artifacts, each as <name>.zip under -D (no credential on the bytes)", "download", Flow::run_download, false, false, true,
          id_arg_only, run_download_opts, true},

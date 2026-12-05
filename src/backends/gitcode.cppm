@@ -493,6 +493,8 @@ private:
         // their item shapes are unverified. The dispatch route is published
         // (actions/workflows/{id}/dispatches: `ref` and an `inputs` object); its body was not spent.
         {backend::Op::run_logs, backend::Support::unsupported, "a job's step log is a POST query answering JSON (actions/runs/{id}/jobs/{job}/logs), not a byte stream: gitany api -X POST /api/v8/repos/<owner>/<repo>/actions/runs/<id>/jobs/<job>/logs"},
+        {backend::Op::pr_update_branch, backend::Support::planned, "no route that brings a pull request's branch up to date was measured on this platform"},
+        {backend::Op::job_logs, backend::Support::unsupported, "a job's step log is a POST query answering JSON (actions/runs/{id}/jobs/{job}/logs), not a byte stream: gitany api -X POST /api/v8/repos/<owner>/<repo>/actions/runs/<id>/jobs/<job>/logs"},
         {backend::Op::run_artifacts, backend::Support::planned, "the run's artifacts route answered an empty list to a credentialed probe; the item shape is unverified"},
         {backend::Op::artifact_download, backend::Support::planned, "no artifact has been read from a run here yet, so its archive route is unverified"},
 

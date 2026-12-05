@@ -647,6 +647,53 @@ E2E replay{"replay", [] {
         expect(eq(mentions(to_file, token), false));
     };
 
+    "pr update-branch asks the platform to bring the head up to date and answers requested (202, the push comes after); --expect-head is the platform's guard; platforms that cannot say why (gitany#25 #3)"_test = [&] {
+        if (platform.base.empty()) skip(platform.why_not());
+        const auto dir = platform.dir("pr-update");
+        auto plan = platform.github({"pr", "update-branch", "12", "-R", "o/r", "--expect-head", std::string(40, 'c'), "--dry-run", "--json"}, dir);
+        expect(fatal(e2e::succeeded(plan))) << show(plan);
+        auto done = platform.github({"pr", "update-branch", "12", "-R", "o/r", "--expect-head", std::string(40, 'c'), "--json"}, dir);
+        expect(fatal(e2e::succeeded(done))) << show(done);
+        expect(eq(document(done)["data"]["action"], "requested")) << show(done);
+        expect(eq(document(done)["data"]["number"], "12"));
+        nlohmann::json put;
+        for (const auto& r : platform.requests())
+            if (r["method"] == "PUT" && r["path"].get<std::string>().ends_with("/pulls/12/update-branch")) put = r;
+        expect(fatal(put.contains("json") && put["json"].is_object())) << "the request was sent";
+        expect(eq(put["json"].value("expected_head_sha", std::string{}), std::string(40, 'c'))) << put.dump();
+        auto bare = platform.github({"pr", "update-branch", "12", "-R", "o/r", "--json"}, dir);
+        expect(fatal(e2e::succeeded(bare))) << show(bare);
+        auto moved = platform.github({"pr", "update-branch", "12", "-R", "o/r", "--expect-head", std::string(40, 'f'), "--json"}, dir);
+        expect(fatal(!e2e::succeeded(moved))) << "the platform refuses a head that is not the one named: " << show(moved);
+        auto gl = platform.gitlab({"pr", "update-branch", "3", "-R", "o/r", "--json"}, dir);
+        expect(fatal(e2e::exited(gl, 2))) << show(gl);
+        expect(mentions(gl, "rebases the source branch onto the target")) << "the reason is the platform's own fact";
+        auto gc = platform.gitcode({"pr", "update-branch", "3", "-R", "o/r", "--json"}, dir);
+        expect(fatal(e2e::exited(gc, 2))) << show(gc);
+        expect(eq(document(gc)["error"]["kind"], "unsupported"));
+    };
+
+    "run job-logs reads one job's log as raw bytes through the signed hop, without the credential; a platform with no byte stream says why (gitany#25 #4)"_test = [&] {
+        if (platform.base.empty()) skip(platform.why_not());
+        const auto dir = platform.dir("job-logs");
+        const auto before = platform.requests().size();
+        auto logs = platform.github({"run", "job-logs", "5151", "-R", "o/r"}, dir);
+        expect(fatal(e2e::succeeded(logs))) << show(logs);
+        expect(logs.out.starts_with("log line one\nlog line two\n")) << logs.out << " — the bytes of the job, no envelope";
+        expect(eq(mentions(logs, token), false)) << "a log is where a credential is echoed back: it crosses the sanitizer";
+        const auto log = platform.requests();
+        bool asked = false;
+        for (std::size_t i = before; i < log.size(); ++i) {
+            const auto path = log[i]["path"].get<std::string>();
+            if (path.ends_with("/actions/jobs/5151/logs")) asked = true;
+            if (path.starts_with("/log/")) expect(eq(log[i]["authorization"].is_null(), true)) << "the signed hop carried no credential: " << log[i].dump();
+        }
+        expect(eq(asked, true)) << "the job's own route was read, not the run's";
+        auto gc = platform.gitcode({"run", "job-logs", "5151", "-R", "o/r", "--json"}, dir);
+        expect(fatal(e2e::exited(gc, 2))) << show(gc);
+        expect(mentions(gc, "POST query answering JSON")) << show(gc);
+    };
+
     "pr get says where a push goes — the base's commit, the head's repository, whether maintainers may push — and a list says what it knows and nothing more (gitany#25 #5)"_test = [&] {
         if (platform.base.empty()) skip(platform.why_not());
         const auto dir = platform.dir("pr-shape");

@@ -1031,7 +1031,7 @@ void run_verb(Invocation& inv, Context& ctx, const schema::Noun& noun, const sch
     // row) says what it did: the action, the kind, the name, the platform
     if (verb.shape == "action" && out->data.is_object() && !out->data.contains("action")) {
         const std::string v(verb.name);
-        out->data["action"] = v == "create" ? "created" : v == "delete" ? "deleted" : v == "merge" ? "merged" : v == "close" ? "closed"
+        out->data["action"] = v == "create" ? "created" : v == "delete" ? "deleted" : v == "merge" ? "merged" : v == "update-branch" ? "requested" : v == "close" ? "closed"
                            : v == "edit" || v == "update" ? "updated" : v == "reopen" ? "reopened" : v == "comment" ? "commented" : v;
         out->data["kind"]   = noun.name;
         if (!positionals.empty()) {
