@@ -211,6 +211,18 @@ class Handler(BaseHTTPRequestHandler):
         if token.startswith("FLAKY") and n == 1:
             self.json_reply(503, {"message": "upstream unavailable"})
             return True
+        # a platform that closes the connection in the middle of a body it promised
+        # (gitany#25, #13: `run list` on a large page): CUTONCE does it on the first request
+        # and answers whole after, CUTALWAYS every time
+        if (token.startswith("CUTONCE") and n == 1) or token.startswith("CUTALWAYS"):
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", "4096")
+            self.end_headers()
+            self.wfile.write(b'[{"name":')
+            self.wfile.flush()
+            self.close_connection = True
+            return True
         return False
 
     def budget(self):

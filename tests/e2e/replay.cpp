@@ -463,6 +463,22 @@ E2E replay{"replay", [] {
         expect(eq(by_token(platform.requests(), flaky_write).size(), std::size_t{1})) << "a POST is sent once";
     };
 
+    "a read whose body is cut short is read again; one that stays cut short ends as 'truncated response' after the retries (gitany#25 #13)"_test = [&] {
+        if (platform.base.empty()) skip(platform.why_not());
+        const auto dir = platform.dir("cut");
+        const std::string once   = "CUTONCEAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        const std::string always = "CUTALWAYSAAAAAAAAAAAAAAAAAAAAAAAAA";
+        auto read = platform.gitcode({"tag", "list", "-R", "o/r", "--json", "-v"}, dir, once);
+        expect(fatal(e2e::succeeded(read))) << show(read);
+        expect(eq(document(read)["data"].size(), std::size_t{2})) << "the whole answer, not the half";
+        expect(eq(by_token(platform.requests(), once).size(), std::size_t{2})) << "the cut answer, then the whole one";
+        expect(mentions(read, "truncated response")) << "the retry event says why (-v)";
+        auto spent = platform.gitcode({"tag", "list", "-R", "o/r", "--json"}, dir, always);
+        expect(fatal(e2e::exited(spent, 5))) << show(spent);
+        expect(mentions(spent, "truncated response")) << show(spent);
+        expect(eq(by_token(platform.requests(), always).size(), std::size_t{4})) << "one send and three retries, then the error";
+    };
+
     "a platform that stalls ends at the command's deadline: kind timeout, exit 5, nothing retried past it"_test = [&] {
         if (platform.base.empty()) skip(platform.why_not());
         const auto dir = platform.dir("stall");
@@ -572,6 +588,26 @@ E2E replay{"replay", [] {
         const std::string got((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
         expect(eq(got, payload));
         expect(eq(mentions(to_file, token), false));
+    };
+
+    "api: a 2xx that carries no body succeeded — data is null in every format, not 'not JSON' (a dispatch answers 204; gitany#25 #12)"_test = [&] {
+        if (platform.base.empty()) skip(platform.why_not());
+        const auto dir = platform.dir("api-204");
+        const char* dispatch = "repos/o/r/actions/workflows/release.yml/dispatches";
+        auto json = platform.github({"api", "-X", "POST", dispatch, "-f", "ref=main", "--json"}, dir);
+        expect(fatal(e2e::succeeded(json))) << show(json);
+        expect(eq(document(json)["ok"], true)) << show(json);
+        expect(eq(document(json)["data"].is_null(), true)) << show(json);
+        expect(eq(mentions(json, "not JSON"), false)) << show(json);
+        auto nd = platform.github({"api", "-X", "POST", dispatch, "-f", "ref=main", "--output-format", "ndjson"}, dir);
+        expect(fatal(e2e::succeeded(nd))) << show(nd);
+        expect(eq(mentions(nd, "not JSON"), false)) << show(nd);
+        auto human = platform.github({"api", "-X", "POST", dispatch, "-f", "ref=main"}, dir);
+        expect(fatal(e2e::succeeded(human))) << show(human);
+        expect(eq(mentions(human, "not JSON"), false)) << show(human);
+        // a non-2xx is still what it was: classified, not read as an empty success
+        auto refused = platform.github({"api", "-X", "POST", "repos/o/r/actions/workflows/nope.yml/dispatches", "--json"}, dir);
+        expect(eq(document(refused)["ok"], false)) << show(refused);
     };
 
     "mirror --verify only reads: the release must exist, each asset match; a listed asset that answers 404 is not_found, never a mismatch"_test = [&] {

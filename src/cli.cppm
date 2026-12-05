@@ -1414,6 +1414,7 @@ bool begin(Invocation& inv, const Context& ctx, const cl::ParsedArgs& p, bool ra
                                                f["method"]  = r.method;
                                                f["url"]     = sanitize::redact_url(r.url);
                                                f["status"]  = e.http;
+                                               f["reason"]  = e.message; // why it is read again: a status, a cut-short body and how much arrived
                                                f["attempt"] = attempt;
                                                f["after_ms"] = static_cast<long>(after.count());
                                                event(inv, "retry", f);
@@ -2401,6 +2402,18 @@ void flow_api(Invocation& inv, Context& ctx, const cl::ParsedArgs& p) {
         if (binary)
             return report(inv, backend::Error{backend::ErrCode::Usage, "the answer is binary: it does not go to stdout",
                                               "pass --output-file PATH, or use `gitany asset download`"});
+        // a 2xx that carries no body at all (a repository dispatch answers 204) succeeded:
+        // the status is the whole answer, and `data` is null — not "not JSON" (gitany#25, #12).
+        // The typed verbs have always read an empty acknowledgement this way (core::parse).
+        if (resp->body.find_first_not_of(" \t\r\n") == std::string::npos) {
+            const auto rl = net::rate_limit_state(*res.desc, *resp);
+            if (rl.remaining || rl.reset_epoch || rl.limit) {
+                output::RateLimit x; x.limit = rl.limit; x.remaining = rl.remaining; if (rl.reset_epoch) x.reset_at = backend::format_epoch(*rl.reset_epoch);
+                inv.meta.rate_limit = std::move(x);
+            }
+            single = nlohmann::json();
+            break;
+        }
         auto j = backend::parse_json(resp->body);
         if (j.is_discarded()) {
             // not JSON: the bytes, through the boundary, as raw
