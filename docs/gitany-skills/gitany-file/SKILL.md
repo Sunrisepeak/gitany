@@ -36,6 +36,14 @@ $ gitany file put pointers.json --from pointers.json -m "pointer: v1.2.0" -R git
 - Keep a writer's loop small: `file get` → merge your change into `text` → `file put
   --expect-sha <sha>`; on 8, read again and repeat a bounded number of times.
 - A put of the bytes already there costs one read and no commit: scheduled jobs can put freely.
+- A file past 1 MB is described by the platform, not carried: `size` and `sha` are the platform's,
+  `text` is null and a degradation says so; `-o OUT` reads the bytes by the raw route and writes them
+  (up to the platform's 100 MB). Every byte read is checked against the blob sha the platform named: a
+  read that is short or other is exit 6, never a file of zero bytes. `text` is held to 1 MiB.
+- A put answered 404 on a repository you can read is exit 3, not a missing path: this account may not
+  write it through the contents route. On GitHub that includes someone else's fork even when the pull
+  request allows edits from maintainers — `pr get N` shows `head_repo` and `maintainer_can_modify`;
+  push with git.
 - GitHub, GitCode and Gitee answer the same shape (measured 2026-12-04); GitLab's files route
   differs and is declared, not guessed: `gitany platforms show gitlab`.
 
@@ -51,8 +59,8 @@ $ gitany file put pointers.json --from pointers.json -m "pointer: v1.2.0" -R git
 
 - Shapes: `file get` `content` (`path`, `ref`, `sha`, `size`, `text`); `file put` `action`
   (`created`, `updated`, `unchanged`) with `sha` and `commit` — `gitany schema file.put`.
-- Exit codes: 2 usage, 5 the platform refused, 7 no such file, 8 a conflict (exists without
-  `--expect-sha`, or not at the sha named).
+- Exit codes: 2 usage, 3 the account may not write there, 5 the platform refused, 6 the bytes are not
+  the blob named, 7 no such file, 8 a conflict (exists without `--expect-sha`, or not at the sha named).
 - Flags: `gitany file <verb> --help`.
 
 ## See also

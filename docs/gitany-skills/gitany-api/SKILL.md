@@ -34,7 +34,11 @@ $ gitany api repos/acme/my-tool/releases -X POST -F draft=true -f tag_name=v2 -R
 - Placeholders come from `-R` and the flags: `{owner}` `{repo}` `{branch}` `{user}` `{id}`;
   `--placeholder name=value` adds your own.
 - The token travels in a header only and never follows a redirect; it is refused on argv; an
-  error body is parsed, never echoed. `--dry-run` plans the request.
+  error body is parsed, never echoed. `--dry-run` plans the request. A route that answers a
+  redirect to bytes (a log, an archive) is followed without the credential only into
+  `--output-file`; for a job's log `gitany run job-logs` does it to stdout.
+- A 2xx with no body (a repository dispatch answers 204) is a success: `data` is `null`; ask
+  `--include` for the status line.
 - A GraphQL endpoint is `api graphql -X POST -f query='…'`; answers are the platform's own
   shape — not the envelope's `data` — so `gitany schema` does not describe them.
 
@@ -43,7 +47,7 @@ $ gitany api repos/acme/my-tool/releases -X POST -F draft=true -f tag_name=v2 -R
 | To | In order | See |
 |---|---|---|
 | call what no verb names | `platforms show <id>` → `api <endpoint>` | `gitany platforms --agent-skill-doc` |
-| a milestone or a job log | `api` with the platform's endpoint | `gitany milestone --agent-skill-doc`, `gitany run --agent-skill-doc` |
+| a milestone or a run's archive | `api` with the platform's endpoint | `gitany milestone --agent-skill-doc`, `gitany run --agent-skill-doc` |
 | a platform of your own, before it is a file | `api` against it → write the rows | [the grammar](../../platforms.md) |
 
 ## Reference

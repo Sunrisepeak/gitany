@@ -93,5 +93,9 @@ schema 版本中移除。
 | 0 | `run watch 4242 -R o/r --interval 1 --exit-status` | `data.status` `data.conclusion` |
 | 0 | `run artifacts 4242 -R o/r` | `data[].id` `data[].name` `data[].digest` `data[].expired` |
 | 0 | `run download 4242 -R o/r -n dist -D artifacts` | `data[].file` `data[].bytes` `data[].sha256` |
+| 0 | `pr get 12 -R o/r` | `data.number` `data.state` `data.head_sha` `data.base_sha` `data.head_repo` `data.maintainer_can_modify` `data.merge_state` |
+| 0 | `pr update-branch 12 -R o/r` | `data.action` `data.number` |
+| 8 | `pr merge 20 -R o/r --yes` | `error.kind` `error.remedy` |
+| 0 | `pr merge 12 -R o/r --yes` | `data.action` |
 | 0 | `issue list -R o/r --label bug` | `data[].number` `data[].title` `data[].labels` |
 | 0 | `issue create -R o/r -t mirror-failed -l mirror-failed` | `data.action` `data.number` |

@@ -24,6 +24,30 @@ answer validates against it. `--jq EXPR` filters the envelope (a jq subset);
 `tests/unit/data/gitany.v1.txt` names every field, shape and closed value of `gitany.v1`; a
 test fails when one of them disappears, so a name leaves only with a new schema version.
 
+## Reading a document
+
+- **Identifiers are strings; quantities are numbers.** `id`, `number` and every `*_id` are JSON
+  strings — a platform's 64-bit ids lose digits as numbers, and a pull request's number is what the
+  web UI puts in a path, not a count. Counts, sizes and seconds (`commits`, `files_changed`, `size`,
+  `duration_s`, `attempt`) are numbers. `gitany.v1` changes no field's type; convert at the point of
+  use: `--jq '.data.number | tonumber'`.
+- **A null is "the platform did not say", never false or zero.** A list states less than a get
+  (`pr list` has `draft`, the two commits and `head_repo`, and no mergeability or
+  `maintainer_can_modify`). A document that is not the whole truth says so in `meta.degradations`:
+  a file the platform describes without carrying (`text: null`, the size and sha are the platform's),
+  a wait that ran out, a safety let go with `--admin`.
+- **`merge_state`** is `clean`, `conflict`, `blocked`, `behind`, `draft`, `unstable`, `unknown` or
+  `other`. `unknown` means the platform has not computed it yet, and only an open request will be
+  (GitHub says `unknown` of a merged one for ever); `pr get --wait-mergeable S` waits for it.
+- **`status` and `conclusion` of a run.** `status` is the run's own phase, `queued | running | done`,
+  never a job's. `conclusion` is the platform's own word where it states one, folded to `success`,
+  `failure`, `cancelled`, `skipped`, `timed_out` on GitLab and GitCode; `none` is "the platform states
+  none".
+- **A 2xx with no body** (`api` of a dispatch that answers 204) is a success whose `data` is `null`.
+- **`--jq`** reads `.a.b[0]`, `.[]`, slices `.[1:3]` (an array, or a string by code points), `|`, `//`,
+  arithmetic, comparison, `if`, `try`, `reduce`, `[..]`, `{..}`, `@text`, `@json` and a fixed list of
+  builtins (`gitany --jq` says what it lacks, by name).
+
 ## Exit codes
 
 The exit code is the error's class; `net::classify` is the one place an HTTP status
@@ -34,12 +58,12 @@ becomes a class.
 | 0 | ok | |
 | 1 | internal | a bug — never printed as a platform answer |
 | 2 | usage / config / unsupported | a bad flag, a missing account — or a verb the platform declares it does not serve (`kind: "unsupported"`, with the platform's reason) |
-| 3 | auth | the token was refused, or never resolved |
+| 3 | auth | the token was refused, or never resolved — or the account may not write there (a write answered 404 on a repository that reads) |
 | 4 | rate limit | the platform's budget answered (Retry-After honoured) |
 | 5 | remote / timeout | the platform errored, the connection failed, or a time bound fired (`kind: "timeout"`: the idle bound of `[http] timeout`, or the command's `--timeout`) |
-| 6 | verify | the bytes read for an asset do not match its digest; a download that fails is 5 or 7, never 6 |
+| 6 | verify | the bytes read for an asset do not match its digest, or a file's bytes are not the blob the platform named; a download that fails is 5 or 7, never 6 |
 | 7 | not found | |
-| 8 | conflict | the exists-refusal of an ensured create; an asset with the same name and different bytes (add `--replace`); a pull request that is a draft, moved its head, or cannot merge; a stale `--expect-sha` |
+| 8 | conflict | the exists-refusal of an ensured create; an asset with the same name and different bytes (add `--replace`); a pull request that is a draft, moved its head, or cannot merge (`blocked` and `behind` pass with `--admin`, and the platform decides); a stale `--expect-sha` |
 
 ## The security boundary
 

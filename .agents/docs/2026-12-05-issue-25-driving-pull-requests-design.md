@@ -1,6 +1,6 @@
 ---
 subject: gitany 驱动大批量 PR 的缺口 —— issue #25 的十五条:成因、逐项方案、交付切分、探针与待评审的决定
-status: proposed(2026-12-05;待评审,尚未实现任何一项;一项落地即在该项写明验证,全部落地后改为 done)
+status: implemented in 2026.12.5.1(2026-12-05;除 G2 的动词 `pr ready`:它等探针 P2,错误的 remedy 已改;见文末"实现记录")
 ---
 
 # gitany 驱动大批量 PR 的缺口(issue #25)
@@ -163,7 +163,8 @@ GitHub、Gitee 读 `base.sha` 与 `head.repo.full_name`;GitLab 以 `allow_collab
 **方案。**
 1. `size` 取平台所说;不再由解码后的长度推出。
 2. 内联内容缺失(`encoding: none`,或 `size > 0` 而内容为空)→ 以同一路由的 raw 媒体类型再读:GitHub 分区的 `file_get` 加一行 `when = "raw"`;
-   落文件时走 `download_to_file` 流式(§7.8),不进内存。
+   (实现时发现:传输只对**无凭据**的跳转流式,带凭据的读取整体进内存,所以 GitHub 100 MB 的平台上限同时是内存的上限;设计原稿写的
+   "走 `download_to_file` 流式"不成立。)
 3. 没有 `-o`:`text` 只在 ≤ 1 MiB(平台自己的内联上限)时给;超过则 `text: null`,`size`、`sha` 是真的,并写
    `meta.degradations`("N bytes: not shown inline; pass -o PATH")。
 4. **完整性。** 读到的字节的 git blob id 必须等于平台所说的 `sha`,否则是 verify(退出 6):这一整类"读空、读半"的缺陷从静默变成响应。
@@ -317,3 +318,35 @@ S5 才是严格意义上的动词 PR,所以它零改动那三处。版本号随�
 `openkal`),所以独立成 issue,以后再做:**[#26](https://github.com/Sunrisepeak/gitany/issues/26)**。#26 里有:`--storage auto|keyring|vault`(缺省 `auto`:
 有密钥环就用,否则回落到 vault,**回落留记录而不静默**)、对 `mcpplibs.os` 0.4.8 的实测(没有 keyring 模块,也没有相关 issue 或代码)、为什么发布物(OpenKal
 镜像)使这件事先是 `openkal` 的改动、一个可移植的 `os::keyring` 接口草案,以及未测量项。与本方案无依赖,不进 S1–S9 的任何一个 PR。
+
+## 9. 实现记录(2026.12.5.1)
+
+一个 pull request,按切片分 commit,每个 commit 带自己的测试;顺序与 §3 的切分一致,S1–S7 + S8,G2 的动词除外。
+
+| 切片 | commit | 验证 |
+|---|---|---|
+| S1 G13、G12 | `fix(net)`、`fix(api)` | `tests/unit/net.cpp` 两个用例;`replay` 的 204 与截断用例(假平台新增 `CUTONCE`、`CUTALWAYS`) |
+| S2 G8、G14 | `fix(file)` | `replay` 的大文件、blob 不符(退出 6)、fork 404(退出 3)三个用例 |
+| S3 G5、G9 | `feat(pr)` | `tests/unit/backend.cpp`;`replay` 的 `pr get`/列表用例;假平台的 GitHub 搜索命中改为实测形状 |
+| S4 G1、G6 | `feat(pr)`、`fix(platform)` | `tests/unit/core.cpp` 的 `merge_gate` 与 `settle_mergeable` 表;`replay` 的 `--admin`、`--wait-mergeable` 用例 |
+| S5 G3、G4 | `feat(pr,run)` | `replay` 两个用例;对真实 GitHub 读了一份 94 KB 的 job 日志 |
+| S6 G10 | `fix(run)` | `tests/unit/core.cpp` 的 watch 用例 |
+| S7 G15 | `feat(jq)` | `tests/unit/query.cpp` 三个用例 |
+| S8 G7、G11 | `docs` | 契约与 skill 的文字,`replay` 的脚本化约定表加了四行 |
+
+**D1–D8 的结果。** D1 照 G1。D2:`pr ready` 的动词未做——探针 P2 需要写权限,而 GitHub 只有 GraphQL;错误的 remedy 已改,`pr` skill 写明
+GitHub 的 REST 没有这条路由。D3 新动词 `run job-logs`。D4 `pr update-branch` 不要求 `--yes`。D5 保持类型,契约写了规则。D6 用 `auth`(3)。
+D7 改设计文字(§3.1),实现里 GitHub 的 `conclusion` 本来就是平台的词。D8 照 G8,1 MiB。
+
+**实现中发现、同一个 PR 修掉的。**
+- `pr merge --wait-mergeable N` 在 2026.12.4.1 的每次真实运行都被"按名拒绝"(`github carries no --wait-mergeable for pr.merge`):选项由流程读,
+  没有行读它,而"每个声明的选项要么改变请求要么被拒绝"的检查把它当成了第二种。#25 的 #6 正是以为它能用。现已修,有 e2e。
+- GitCode 的 `gitany search` 一直 400:它的搜索页最大 50(51 起 400),gitany 总是要 100。OpSpec 加了 `page_size`(平台文件同名),GitCode 的两个
+  搜索行写 50。
+- `option_values` 的空 `values` 在平台文件里被解析器拒绝,而"一个词都不服务"正是 `--admin` 要表达的;现允许。
+- 重试事件(`-v`)一直接着,但没有原因;现带 `reason`。
+- 假平台的 GitHub 搜索命中带了一个 `repository` 对象,而真实的 GitHub 没有——这正是 #9 的测试证明不了什么的原因;现改为实测形状。
+
+**仍欠的探针。** P1(规则集上的管理员绕过)、P2(draft 的 GraphQL 与 Gitee/GitCode/GitLab)、P3(update-branch 的真实答案与已最新的分支)、
+P5 的 GitLab 带凭据部分、P6(`done` 而 `none` 的真实原因)、P7、P8、P9:都需要写权限或凭据,实现按"以事实拒绝、不近似"的原则声明了它们。
+
