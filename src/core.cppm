@@ -1900,6 +1900,13 @@ MergeVerdict merge_gate(const nlohmann::json& pr, std::string_view number, const
     return v; // clean; unstable and other are the platform's to decide
 }
 
+// Whether the platform's row for `op` maps a verdict at all (the `pr get` row of Gitee and GitCode
+// maps none): an option that waits for one is refused before anything is read.
+bool row_states_mergeability(const backend::Backend& b, backend::Op op) {
+    const auto* row = b.row(op);
+    return row && std::ranges::any_of(row->fields, [](const backend::FieldMap& f) { return (f.to == "merge_state" || f.to == "mergeable") && !f.from.empty(); });
+}
+
 struct Settled {
     nlohmann::json data;
     bool           settled = false; // the platform stated its verdict (or there is none to wait for)
@@ -1912,7 +1919,9 @@ struct Settled {
 Result<Settled> settle_mergeable(nlohmann::json first, const std::function<Result<nlohmann::json>()>& read, long wait_s,
                                  std::chrono::milliseconds step = std::chrono::seconds{2}) {
     const auto unsettled = [](const nlohmann::json& pr) {
-        return backend::jstr(pr, "state") == "open" && backend::jstr(pr, "merge_state") == "unknown";
+        if (backend::jstr(pr, "state") != "open" || !pr.contains("merge_state") || !pr["merge_state"].is_string()) return false;
+        const auto word = pr["merge_state"].get<std::string>();
+        return word == "unknown" || word.empty();
     };
     Settled out{std::move(first), false};
     if (!unsettled(out.data)) {
@@ -1920,8 +1929,13 @@ Result<Settled> settle_mergeable(nlohmann::json first, const std::function<Resul
         return out;
     }
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(wait_s);
-    while (std::chrono::steady_clock::now() < deadline) {
-        if (!net::pause(step)) return std::unexpected(net::deadline_error("waiting for the pull request's mergeability"));
+    for (;;) {
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= deadline) break;
+        // never past the wait that was asked for: `--wait-mergeable 1` is one second, not one step
+        const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now);
+        if (left.count() <= 0) break; // under a millisecond to go: a pause of none would read again at once, in a spin
+        if (!net::pause(std::min(step, left))) return std::unexpected(net::deadline_error("waiting for the pull request's mergeability"));
         auto again = read();
         if (!again) return std::unexpected(again.error());
         out.data = std::move(*again);
@@ -1951,11 +1965,15 @@ Result<OpResult> run_watch(net::Transport& t, const backend::Backend& b, const a
             // times: the one cause the code admits is a status that turned before its
             // conclusion was written (gitany#25, #10; not reproduced). What is still none after
             // that is answered as it is and said not to be final — never a quiet `none`.
-            for (int again = 0; view && backend::jstr(view->data, "conclusion") == "none" && again < 3; ++again) {
-                if (!net::pause(settle)) return std::unexpected(net::deadline_error(std::format("run {} is done, and its conclusion is not stated yet", backend::var(vars, "id"))));
+            // Only where the platform's run row states a conclusion at all: a platform file whose rows
+            // state none has nothing to wait for, and `none` is simply what it says.
+            const auto* run_row = b.row(backend::Op::run_get);
+            const bool  states  = run_row && std::ranges::any_of(run_row->fields, [](const backend::FieldMap& f) { return f.to == "conclusion" && !f.from.empty(); });
+            for (int again = 0; states && view && backend::jstr(view->data, "conclusion") == "none" && again < 3; ++again) {
+                if (!net::pause(settle)) break; // the command's deadline: the view already read is the answer, and it says it is not final
                 view = run_view(t, b, token, vars, max_pages, false);
             }
-            if (view && backend::jstr(view->data, "conclusion") == "none")
+            if (states && view && backend::jstr(view->data, "conclusion") == "none")
                 view->degradations.push_back(std::format("run {} is done and the platform states no conclusion for it (read it again with gitany run view)", backend::var(vars, "id")));
             return view;
         }
@@ -2084,6 +2102,7 @@ Result<OpResult> file_get(net::Transport& t, const backend::Backend& b, const au
     // are read by the raw route, but only when `-o` asks for them — a document does not
     // hold 14 MB of text. Without `-o` the answer is the file's identity, and it says so.
     bool        shown_text = true;
+    bool        read_raw   = false; // the bytes came by the raw route: that is where the text limit applies
     std::string bytes      = std::move(s->bytes);
     long long   size       = static_cast<long long>(bytes.size());
     if (s->inline_missing) {
@@ -2104,15 +2123,17 @@ Result<OpResult> file_get(net::Transport& t, const backend::Backend& b, const au
             out.requests.push_back(*req);
             auto resp = detail::checked(net::send_authed(t, token, *req));
             if (!resp) return std::unexpected(resp.error());
-            bytes = std::move(resp->body);
-            size  = static_cast<long long>(bytes.size());
+            bytes    = std::move(resp->body);
+            size     = static_cast<long long>(bytes.size());
+            read_raw = true;
             if (auto ok = blob_matches(shown, bytes, s->sha); !ok) return std::unexpected(ok.error());
         }
     }
-    const bool text = shown_text && bytes.size() <= inline_text_limit && bytes.find('\0') == std::string::npos && detail::valid_utf8(bytes);
+    const bool over = read_raw && bytes.size() > inline_text_limit; // a file read whole by the raw route is not put into the document as text
+    const bool text = shown_text && !over && bytes.find('\0') == std::string::npos && detail::valid_utf8(bytes);
     out.data = {{"path", shown}, {"ref", backend::var(vars, "ref").empty() ? nlohmann::json(nullptr) : nlohmann::json(std::string(backend::var(vars, "ref")))},
                 {"sha", s->sha}, {"size", size}, {"text", text ? nlohmann::json(bytes) : nlohmann::json(nullptr)}};
-    if (shown_text && !text && bytes.size() > inline_text_limit)
+    if (over)
         out.degradations.push_back(std::format("{} bytes: past the {} bytes a document carries as text; the bytes are in the -o file", bytes.size(), inline_text_limit));
     if (!out_file.empty() && shown_text) {
         std::ofstream o(out_file, std::ios::binary | std::ios::trunc);
@@ -2198,11 +2219,20 @@ Result<OpResult> file_put(net::Transport& t, const backend::Backend& b, const au
             for (const auto key : {"owner", "repo"}) repo_vars[key] = std::string(backend::var(vars, key));
             if (auto readable = run_op(t, b, token, backend::Op::repo_get, repo_vars); readable) {
                 const auto note = b.contents_write_note();
-                Error e{ErrCode::Auth,
-                        std::format("{}/{} is readable, but this account cannot write '{}' there through the contents route (the platform answers 404)",
-                                    backend::var(vars, "owner"), backend::var(vars, "repo"), shown),
-                        note.empty() ? std::string("use an account with write access to the repository, or change the file through git")
-                                     : std::format("{}; gitany pr get <n> shows head_repo and maintainer_can_modify", note)};
+                const auto branch = std::string(backend::var(vars, "branch"));
+                // a branch that was named and does not exist answers the same 404: say both, and
+                // do not call it a permission
+                Error e = branch.empty()
+                    ? Error{ErrCode::Auth,
+                            std::format("{}/{} is readable, but this account cannot write '{}' there through the contents route (the platform answers 404)",
+                                        backend::var(vars, "owner"), backend::var(vars, "repo"), shown),
+                            note.empty() ? std::string("use an account with write access to the repository, or change the file through git")
+                                         : std::format("{}; gitany pr get <n> shows head_repo and maintainer_can_modify", note)}
+                    : Error{ErrCode::NotFound,
+                            std::format("{}/{} is readable, but writing '{}' on branch '{}' answered 404: the branch does not exist, or this account may not write there",
+                                        backend::var(vars, "owner"), backend::var(vars, "repo"), shown, branch),
+                            note.empty() ? std::format("create the branch first (gitany branch create {}), or use an account with write access", branch)
+                                         : std::format("create the branch first (gitany branch create {}); {}", branch, note)};
                 e.http = resp.error().http;
                 return std::unexpected(std::move(e));
             }

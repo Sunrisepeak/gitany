@@ -588,6 +588,12 @@ E2E replay{"replay", [] {
         expect(eq(got == big, true)) << "the file holds every byte";
         expect(eq(document(to_file)["data"]["size"], static_cast<long long>(big.size())));
         expect(eq(document(to_file)["data"]["text"].is_null(), true)) << "past the inline limit the document carries no text";
+        // a platform that carries a large file inline keeps delivering its text: the limit is the raw route's
+        auto gc_put = platform.gitcode({"file", "put", "big/file.txt", "-R", "o/r", "--from", "big.txt", "-m", "big", "--json"}, dir);
+        expect(fatal(e2e::succeeded(gc_put))) << show(gc_put);
+        auto gc_get = platform.gitcode({"file", "get", "big/file.txt", "-R", "o/r", "--json"}, dir);
+        expect(fatal(e2e::succeeded(gc_get))) << show(gc_get);
+        expect(eq(document(gc_get)["data"]["text"].is_string() && document(gc_get)["data"]["text"].get<std::string>().size() == big.size(), true)) << "the whole text, as before";
     };
 
     "file get refuses bytes that are not the blob the platform names: verify, exit 6 — never a file that is short or other than stated (gitany#25 #8)"_test = [&] {
@@ -613,6 +619,10 @@ E2E replay{"replay", [] {
         expect(mentions(put, "push with git")) << show(put);
         expect(eq(mentions(put, "check the owner/repo/tag"), false)) << show(put);
         expect(eq(document(put)["error"]["http"], 404)) << "the platform's own status is kept";
+        // a branch that was named answers the same 404 when it does not exist: not called a permission
+        auto branch = platform.github({"file", "put", "a.json", "-R", "fork/r", "--from", "one.json", "-m", "m", "--branch", "nope", "--json"}, dir);
+        expect(fatal(e2e::exited(branch, 7))) << show(branch);
+        expect(mentions(branch, "the branch does not exist, or this account may not write there")) << show(branch);
         // the same write to a repository that does not exist stays a 404 (exit 7)
         auto gone = platform.github({"file", "put", "a.json", "-R", "nobody/nothing", "--from", "one.json", "-m", "m", "--json"}, dir);
         expect(fatal(e2e::exited(gone, 7))) << show(gone);
@@ -742,8 +752,10 @@ E2E replay{"replay", [] {
         expect(eq(reads("23") - merged_before, std::size_t{1})) << "unknown is all github says of a merged one: no wait";
         auto bad = platform.github({"pr", "get", "12", "-R", "o/r", "--wait-mergeable", "soon", "--json"}, dir);
         expect(fatal(e2e::exited(bad, 2))) << show(bad);
+        const auto asked = platform.requests().size();
         auto none = platform.gitcode({"pr", "get", "12", "-R", "o/r", "--wait-mergeable", "5", "--json"}, dir);
         expect(fatal(e2e::exited(none, 2))) << show(none);
+        expect(eq(platform.requests().size(), asked)) << "refused by name before anything was read";
         expect(mentions(none, "states no mergeability")) << show(none);
     };
 
@@ -826,6 +838,9 @@ E2E replay{"replay", [] {
         auto human = platform.github({"api", "-X", "POST", dispatch, "-f", "ref=main"}, dir);
         expect(fatal(e2e::succeeded(human))) << show(human);
         expect(eq(mentions(human, "not JSON"), false)) << show(human);
+        auto raw = platform.github({"api", "-X", "POST", dispatch, "-f", "ref=main", "--output-format", "raw"}, dir);
+        expect(fatal(e2e::succeeded(raw))) << show(raw);
+        expect(eq(raw.out.find_first_not_of(" \t\r\n") == std::string::npos, true)) << "raw: zero bytes for a body of zero bytes: " << raw.out;
         // a non-2xx is still what it was: classified, not read as an empty success
         auto refused = platform.github({"api", "-X", "POST", "repos/o/r/actions/workflows/nope.yml/dispatches", "--json"}, dir);
         expect(eq(document(refused)["ok"], false)) << show(refused);

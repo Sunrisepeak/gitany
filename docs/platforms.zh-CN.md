@@ -126,5 +126,9 @@ headers = ["Accept: application/json", "Content-Type: application/json"]
 - 模板只能点名动词的参数与选项,以及流程自己的变量 —— `owner`、`repo`、`limit`、`page`、`project`;`fields` 是 JSON 指针;
   枚举词就是上面那些。
 - 文件只从 `~/.gitany/platforms/<id>.toml`(0600,普通文件)或显式的 `--platform-file` 加载 —— 绝不读工作目录。
+- 不属于 validate,但 core 以此要求一行:`file.get` 行映射的 `sha` 是文件字节的 git blob id(SHA-1,40 位十六进制),
+  `gitany file get` 把读到的字节与它核对(不符退出 6);`sha` 是别的东西的行应当不映射它。
+- 为较早的版本写的文件,即使没有声明较晚的版本新增的 op,也能加载:那个 op 读作"未声明",按名拒绝
+  (`gitany platforms show <id>`);`platforms validate` 与 `platforms add` 仍要求每个 op。
 
 这些规则守住的安全边界:[输出契约](contract.zh-CN.md)。

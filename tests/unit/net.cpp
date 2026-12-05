@@ -81,6 +81,31 @@ UTest net_suite{"net", [] {
         expect(eq(u.sent.size(), std::size_t{2}));
     };
 
+    "pause waits what it was asked, not less (a poll that wakes early polls too often)"_test = [] {
+        for (const auto ms : {50, 300}) {
+            const auto began = std::chrono::steady_clock::now();
+            expect(eq(gitany::net::pause(std::chrono::milliseconds{ms}), true));
+            const auto took = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - began).count();
+            expect(took >= ms - 5) << "asked for " << ms << " ms, waited " << took << " ms";
+        }
+    };
+
+    "a cut-short answer that was never meant to carry a body (a redirect, a 204) is not read again"_test = [] {
+        ShortBackoff policy;
+        gitany::auth::ResolvedToken tok{"Authorization", "Bearer t"};
+        tok.allowed_hosts = {"api.example.com"};
+        for (const int status : {302, 204, 304}) {
+            SeqTransport t;
+            t.answers = {gitany::backend::HttpResponseLike{status, "", false}};
+            gitany::backend::Request get;
+            get.url             = "https://api.example.com/x";
+            get.expect_redirect = true;
+            auto r = gitany::net::send_authed(t, tok, get);
+            expect(fatal(static_cast<bool>(r))) << status;
+            expect(eq(t.sent.size(), std::size_t{1})) << status << ": sent once";
+        }
+    };
+
     "a write that arrives cut short is not sent again; a read that stays cut short is returned as it came, after the retries"_test = [] {
         ShortBackoff policy;
         gitany::auth::ResolvedToken tok{"Authorization", "Bearer t"};

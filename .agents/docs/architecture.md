@@ -563,7 +563,7 @@ GitCode、Gitee 的读返回同一形状(`sha` 是 git 的 blob id,`content` 是
 - 超过 1 MB 的文件,平台只描述不携带(GitHub 答 `encoding: none`、空 `content`、真实的 `size` 与 `sha`,2026-12-05 在 14.5 MB 的文件上
   实测;此前 gitany 把它读成 0 字节)。`size` 取平台所说;没有 `-o` 时 `text` 为 null 并记一条降级(写明字节数);有 `-o` 时以 raw 媒体类型
   再读一次(GitHub 分区的 `file_get` 的 `when = "raw"` 行,上限 100 MB),核对 blob id 后写出。带凭据的读取整体进内存——传输只对无凭据的
-  跳转流式(§7.8),所以 100 MB 的平台上限同时是内存的上限。`text` 只在 ≤ 1 MiB 时进文档。
+  跳转流式(§7.8),所以 100 MB 的平台上限同时是内存的上限。经 raw 路由整体读到的字节超过 1 MiB 时 `text` 为 null(平台自己内联携带的,照旧给 `text`)。
 - `put` 被拒绝并答 404 时,再读一次仓库:读得到就是"仓库在,这个账号不能经 contents 路由写它"——`kind: auth`(3),`http: 404`,
   平台自己的备注进 remedy(GitHub:别人的 fork 不能经此路由写,即使 PR 允许维护者编辑,用 git push);读不到仍是 7。备注是平台事实
   (`Backend::contents_write_note`),`core` 不带平台词。

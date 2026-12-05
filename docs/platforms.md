@@ -136,5 +136,11 @@ creates with one method and replaces with another states two rows, `when = "!sha
   are the ones above.
 - The file loads only from `~/.gitany/platforms/<id>.toml` (0600, a regular file) or an explicit
   `--platform-file` — never from a working directory.
+- Not part of validate, but what the core holds a row to: the `sha` a `file.get` row maps is the git blob
+  id of the file's bytes (SHA-1, 40 hex digits), and `gitany file get` checks the bytes it read against it
+  (exit 6); a row whose `sha` is something else should map none.
+- A file written for an earlier release loads even when it does not declare an op a later release added:
+  that op reads as undeclared and is refused by name (`gitany platforms show <id>`); `platforms validate`
+  and `platforms add` still ask for every op.
 
 The security boundary these rules keep: [the output contract](contract.md).

@@ -752,6 +752,10 @@ void run_verb(Invocation& inv, Context& ctx, const schema::Noun& noun, const sch
             const auto [end, ec] = std::from_chars(w->data(), w->data() + w->size(), seconds);
             if (ec != std::errc{} || end != w->data() + w->size() || seconds < 0)
                 return report(inv, backend::Error{backend::ErrCode::Usage, std::format("--wait-mergeable takes a number of seconds, not '{}'", *w), "pass --wait-mergeable 10, or leave it out for one read"});
+            // a wait for a verdict the platform's row does not map is refused by name, before the read
+            if (seconds > 0 && verb.op == backend::Op::pr_get && !core::row_states_mergeability(res.b(), backend::Op::pr_get))
+                return report(inv, backend::Error{backend::ErrCode::Usage,
+                    std::format("{} states no mergeability, so --wait-mergeable would change nothing", res.b().id()), "drop --wait-mergeable: the platform states what it states"});
         }
         const auto read_pr = [&]() -> backend::Result<nlohmann::json> {
             backend::Vars read_vars = vars;
@@ -786,9 +790,6 @@ void run_verb(Invocation& inv, Context& ctx, const schema::Noun& noun, const sch
         // not an error — the last read is the answer, and the degradation says it is not final.
         if (out && verb.op == backend::Op::pr_get && !dry_run) {
             if (const long wait_s = p.value_as<long>("wait-mergeable").value_or(0); wait_s > 0) {
-                if (!core::states_mergeability(out->data))
-                    return report(inv, backend::Error{backend::ErrCode::Usage,
-                        std::format("{} states no mergeability, so --wait-mergeable would change nothing", res.b().id()), "drop --wait-mergeable: the platform states what it states"});
                 auto settled = core::settle_mergeable(out->data, read_pr, wait_s);
                 if (!settled) return report(inv, settled.error());
                 out->data = std::move(settled->data);
@@ -2349,6 +2350,15 @@ void flow_api(Invocation& inv, Context& ctx, const cl::ParsedArgs& p) {
             set_data(inv, "action", {{"action", "downloaded"}, {"file", out_file}, {"out", out_file}, {"bytes", static_cast<long long>(got->bytes)}, {"platform", res.b().id()}});
             return;
         }
+        // an answer that stopped short of its body is not an answer (a GET was already read again for it)
+        if (!resp->body_complete) return report(inv, backend::Error{backend::ErrCode::Remote, "truncated response", "retry"});
+        const auto note_rate_limit = [&] {
+            const auto rl = net::rate_limit_state(*res.desc, *resp);
+            if (rl.remaining || rl.reset_epoch || rl.limit) {
+                output::RateLimit x; x.limit = rl.limit; x.remaining = rl.remaining; if (rl.reset_epoch) x.reset_at = backend::format_epoch(*rl.reset_epoch);
+                inv.meta.rate_limit = std::move(x);
+            }
+        };
         // --include: the status line and the headers as the platform sent
         // them, before the body — through the boundary like every other byte
         if (inv.include) {
@@ -2376,11 +2386,7 @@ void flow_api(Invocation& inv, Context& ctx, const cl::ParsedArgs& p) {
         // the status is the whole answer, and `data` is null — not "not JSON" (gitany#25, #12).
         // The typed verbs have always read an empty acknowledgement this way (core::parse).
         if (resp->body.find_first_not_of(" \t\r\n") == std::string::npos) {
-            const auto rl = net::rate_limit_state(*res.desc, *resp);
-            if (rl.remaining || rl.reset_epoch || rl.limit) {
-                output::RateLimit x; x.limit = rl.limit; x.remaining = rl.remaining; if (rl.reset_epoch) x.reset_at = backend::format_epoch(*rl.reset_epoch);
-                inv.meta.rate_limit = std::move(x);
-            }
+            note_rate_limit();
             single = nlohmann::json();
             break;
         }
@@ -2392,11 +2398,7 @@ void flow_api(Invocation& inv, Context& ctx, const cl::ParsedArgs& p) {
             return;
         }
         if (inv.format == output::Format::raw) { inv.out_lines.push_back(sink_line(inv, resp->body)); return; }
-        const auto rl = net::rate_limit_state(*res.desc, *resp);
-        if (rl.remaining || rl.reset_epoch || rl.limit) {
-            output::RateLimit x; x.limit = rl.limit; x.remaining = rl.remaining; if (rl.reset_epoch) x.reset_at = backend::format_epoch(*rl.reset_epoch);
-            inv.meta.rate_limit = std::move(x);
-        }
+        note_rate_limit();
         if (j.is_array()) {
             array_answer = true;
             for (auto& item : j) {

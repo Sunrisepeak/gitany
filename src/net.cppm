@@ -550,7 +550,8 @@ inline backend::Error truncated_answer(const backend::HttpResponseLike& r) {
 // truncated success for a 404 or a 405 that hides it. Everything else keeps today's outcome —
 // the answer is returned with `body_complete` false, and the caller that needs the body says so.
 inline bool read_again(const RetryPolicy& p, const backend::Request& r, const backend::Result<backend::HttpResponseLike>& out, int attempt) {
-    return out && !out->body_complete && r.method == "GET" && attempt < p.retries;
+    // an answer that carries a body: a redirect, a 204 and a 304 say what they say without one
+    return out && !out->body_complete && r.method == "GET" && attempt < p.retries && out->status >= 200 && out->status < 300 && out->status != 204;
 }
 
 } // namespace detail

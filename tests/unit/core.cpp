@@ -827,6 +827,18 @@ UTest core_suite{"core", [] {
         expect(fatal(static_cast<bool>(merged))) << why(merged);
         expect(eq(merged->settled, true)) << "unknown is all a merged one ever says: there is nothing to wait for";
         expect(eq(reads, 0));
+        // the step never runs past the wait that was asked for: one second is one second, not one step
+        reads = 0;
+        const auto began = std::chrono::steady_clock::now();
+        auto one_second = settle_mergeable(pr("open", "unknown"), never, 1, std::chrono::seconds{5});
+        expect(fatal(static_cast<bool>(one_second))) << why(one_second);
+        expect(std::chrono::steady_clock::now() - began < std::chrono::milliseconds{2500}) << "a step of 5 s inside a wait of 1 s";
+        expect(eq(reads, 1)) << "one read, at the end of the wait";
+        // a verdict stated as an empty word is not stated
+        reads = 0;
+        auto empty_word = settle_mergeable(pr("open", ""), becomes_clean_on_the_third, 5, std::chrono::milliseconds{1});
+        expect(fatal(static_cast<bool>(empty_word))) << why(empty_word);
+        expect(eq(empty_word->data["merge_state"], std::string("clean"))) << "an empty verdict is waited for like unknown";
         auto failing = settle_mergeable(pr("open", "unknown"), []() -> Result<nlohmann::json> { return std::unexpected(Error{ErrCode::Remote, "boom", "retry"}); }, 5,
                                         std::chrono::milliseconds{1});
         expect(!failing) << "a failed read ends the wait with its error";

@@ -39,7 +39,8 @@ $ gitany file put pointers.json --from pointers.json -m "pointer: v1.2.0" -R git
 - A file past 1 MB is described by the platform, not carried: `size` and `sha` are the platform's,
   `text` is null and a degradation says so; `-o OUT` reads the bytes by the raw route and writes them
   (up to the platform's 100 MB). Every byte read is checked against the blob sha the platform named: a
-  read that is short or other is exit 6, never a file of zero bytes. `text` is held to 1 MiB.
+  read that is short or other is exit 6, never a file of zero bytes. A file read whole by the raw
+  route puts no text in the document past 1 MiB; one a platform carries inline keeps its text.
 - A put answered 404 on a repository you can read is exit 3, not a missing path: this account may not
   write it through the contents route. On GitHub that includes someone else's fork even when the pull
   request allows edits from maintainers — `pr get N` shows `head_repo` and `maintainer_can_modify`;

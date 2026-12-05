@@ -465,7 +465,11 @@ public:
     // the template variables closed over them, JSON pointers for fields, the
     // enumerated words, https, the header form, a host allow-list without
     // wildcards, and every op of the catalog served or declared.
-    std::vector<std::string> validate() const {
+    // `every_op` false: the loader's reading. A file written for an older release does not
+    // declare an op a newer one added (gitany#25 added two); it still loads, and that op reads as
+    // undeclared — refused by name, pointing at `gitany platforms show` — instead of the whole
+    // platform being refused after an upgrade. `platforms validate` and `add` stay strict.
+    std::vector<std::string> validate(bool every_op = true) const {
         std::vector<std::string> out = problems_;
         const auto               bad  = [&](std::string m) { out.push_back(std::format("{}: {}", source_, m)); };
         if (!valid_id(desc_.id)) bad(std::format("id '{}' is not [a-z0-9][a-z0-9_-]* (two or more)", desc_.id));
@@ -516,12 +520,13 @@ public:
         std::map<bp::Op, std::size_t, std::less<>> served;
         for (const auto& r : rows_) ++served[r.op];
         for (const auto& d : support_) served[d.op] += 0;
-        for (const auto op : bp::ops_all) {
-            std::size_t n = 0;
-            if (auto it = served.find(op); it != served.end()) n = it->second;
-            const bool declared = std::ranges::any_of(support_, [&](const auto& d) { return d.op == op; });
-            if (n == 0 && !declared) bad(std::format("{} is neither served (a row) nor declared ([support])", bp::to_string(op)));
-        }
+        if (every_op)
+            for (const auto op : bp::ops_all) {
+                std::size_t n = 0;
+                if (auto it = served.find(op); it != served.end()) n = it->second;
+                const bool declared = std::ranges::any_of(support_, [&](const auto& d) { return d.op == op; });
+                if (n == 0 && !declared) bad(std::format("{} is neither served (a row) nor declared ([support])", bp::to_string(op)));
+            }
         for (const auto& d : support_) {
             std::size_t n = 0;
             if (auto it = served.find(d.op); it != served.end()) n = it->second;
@@ -1064,10 +1069,10 @@ struct Checked {
     std::string                 id;
     std::shared_ptr<const File> file;
 };
-inline Checked check_text(std::string_view text, std::string_view source) {
+inline Checked check_text(std::string_view text, std::string_view source, bool every_op = true) {
     Checked out;
     out.file     = File::read(text, source);
-    for (auto& p : out.file->validate()) out.problems.push_back(std::move(p)); // validate() begins with the parse's own problems
+    for (auto& p : out.file->validate(every_op)) out.problems.push_back(std::move(p)); // validate() begins with the parse's own problems
     out.id = std::string(out.file->desc().id);
     if (!out.id.empty() && bp::find(out.id))
         out.problems.push_back(std::format("{}: '{}' is already a platform: a file cannot override it", source, out.id));
@@ -1085,7 +1090,7 @@ inline bool& load_done() {
 }
 // one file's text read through: checked, remembered or registered
 inline void accept(const fs::path& path, std::string_view text, bool named_by_id, Loaded& l) {
-    auto       checked = check_text(text, path.string());
+    auto       checked = check_text(text, path.string(), false); // the loader: an op a newer release added reads as undeclared
     const auto id      = checked.id;
     if (named_by_id && !id.empty() && path.stem() != id)
         checked.problems.push_back(std::format("{}: id '{}' is not the file's name ({}.toml)", path.string(), id, id));
