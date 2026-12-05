@@ -276,6 +276,7 @@ inline std::string serialize(const bp::BackendDesc& desc, std::span<const bp::Op
         }
         if (!r.uploaded_url_pointer.empty()) out += std::format("uploaded_url_pointer = {}\n", detail::quoted(r.uploaded_url_pointer));
         if (!r.stamp.empty()) out += std::format("stamp = {}\n", detail::quoted(r.stamp));
+        if (r.page_size > 0) out += std::format("page_size = {}\n", r.page_size);
         if (!r.body_arrays.empty()) {
             out += "body_arrays = [";
             for (std::size_t i = 0; i < r.body_arrays.size(); ++i)
@@ -420,7 +421,9 @@ private:
                 const auto* option  = ot->get_as<std::string>("option");
                 const auto* reason  = ot->get_as<std::string>("reason");
                 const auto* values  = ot->get_as<toml::array>("values");
-                if (!op_word || !option || !reason || !values || values->empty()) {
+                // an empty list is a statement: the platform serves no word of this option, so it is
+                // refused by name with the reason (a flag such as --admin has no word to give)
+                if (!op_word || !option || !reason || !values) {
                     this->problems_.push_back(std::format("{}: option_values[{}] names op, option, values and reason", source, i));
                     continue;
                 }
@@ -462,7 +465,11 @@ public:
     // the template variables closed over them, JSON pointers for fields, the
     // enumerated words, https, the header form, a host allow-list without
     // wildcards, and every op of the catalog served or declared.
-    std::vector<std::string> validate() const {
+    // `every_op` false: the loader's reading. A file written for an older release does not
+    // declare an op a newer one added (gitany#25 added two); it still loads, and that op reads as
+    // undeclared — refused by name, pointing at `gitany platforms show` — instead of the whole
+    // platform being refused after an upgrade. `platforms validate` and `add` stay strict.
+    std::vector<std::string> validate(bool every_op = true) const {
         std::vector<std::string> out = problems_;
         const auto               bad  = [&](std::string m) { out.push_back(std::format("{}: {}", source_, m)); };
         if (!valid_id(desc_.id)) bad(std::format("id '{}' is not [a-z0-9][a-z0-9_-]* (two or more)", desc_.id));
@@ -513,12 +520,13 @@ public:
         std::map<bp::Op, std::size_t, std::less<>> served;
         for (const auto& r : rows_) ++served[r.op];
         for (const auto& d : support_) served[d.op] += 0;
-        for (const auto op : bp::ops_all) {
-            std::size_t n = 0;
-            if (auto it = served.find(op); it != served.end()) n = it->second;
-            const bool declared = std::ranges::any_of(support_, [&](const auto& d) { return d.op == op; });
-            if (n == 0 && !declared) bad(std::format("{} is neither served (a row) nor declared ([support])", bp::to_string(op)));
-        }
+        if (every_op)
+            for (const auto op : bp::ops_all) {
+                std::size_t n = 0;
+                if (auto it = served.find(op); it != served.end()) n = it->second;
+                const bool declared = std::ranges::any_of(support_, [&](const auto& d) { return d.op == op; });
+                if (n == 0 && !declared) bad(std::format("{} is neither served (a row) nor declared ([support])", bp::to_string(op)));
+            }
         for (const auto& d : support_) {
             std::size_t n = 0;
             if (auto it = served.find(d.op); it != served.end()) n = it->second;
@@ -621,6 +629,7 @@ public:
                 bad(where + "the first step cannot read an answer: give it a path");
             if (!pointer(r.uploaded_url_pointer)) bad(where + "uploaded_url_pointer is a JSON pointer");
         if (!r.stamp.empty() && r.stamp.find_first_of("\" #\t\n") != std::string_view::npos) bad(where + "stamp is one word");
+        if (r.page_size < 0 || r.page_size > 100) bad(where + "page_size is a page the route serves: 1 to 100");
         }
         return out;
     }
@@ -802,6 +811,7 @@ private:
         }
         if (const auto* s2 = t.get_as<std::string>("uploaded_url_pointer")) r.uploaded_url_pointer = str(*s2);
         if (const auto* s2 = t.get_as<std::string>("stamp")) r.stamp = str(*s2);
+        if (const auto* n = t.get_as<std::int64_t>("page_size")) r.page_size = static_cast<long>(n->get());
         if (const auto* arr = t.get_as<toml::array>("body_arrays")) {
             std::vector<bp::BodyArray> as;
             for (const auto& e : *arr) {
@@ -885,7 +895,7 @@ inline bool same_row(const bp::OpSpec& a, const bp::OpSpec& b) {
                               [](const bp::BodyField& l, const bp::BodyField& r) { return l.name == r.name && l.from == r.from && l.type == r.type && l.truth == r.truth && l.required == r.required; }) &&
            std::ranges::equal(a.body_arrays, b.body_arrays, [](const bp::BodyArray& l, const bp::BodyArray& r) { return l.name == r.name && l.from == r.from && l.split == r.split; }) &&
            std::ranges::equal(a.body_pairs, b.body_pairs, [](const bp::BodyPair& l, const bp::BodyPair& r) { return l.name == r.name && l.from == r.from && l.item_sep == r.item_sep && l.kv_sep == r.kv_sep; }) &&
-           a.uploaded_url_pointer == b.uploaded_url_pointer && a.stamp == b.stamp &&
+           a.uploaded_url_pointer == b.uploaded_url_pointer && a.stamp == b.stamp && a.page_size == b.page_size &&
            std::ranges::equal(a.steps, b.steps, [](const bp::Step& l, const bp::Step& r) {
                return l.name == r.name && l.method == r.method && l.path == r.path && l.query == r.query && l.body == r.body && l.content_type == r.content_type &&
                       l.url_from == r.url_from && l.url_cut == r.url_cut && l.headers_from == r.headers_from && l.authed == r.authed &&
@@ -989,6 +999,7 @@ inline nlohmann::json row_json(const bp::OpSpec& r) {
     }
     if (!r.uploaded_url_pointer.empty()) j["uploaded_url_pointer"] = r.uploaded_url_pointer;
     if (!r.stamp.empty()) j["stamp"] = r.stamp;
+    if (r.page_size > 0) j["page_size"] = r.page_size;
     return j;
 }
 
@@ -1058,10 +1069,10 @@ struct Checked {
     std::string                 id;
     std::shared_ptr<const File> file;
 };
-inline Checked check_text(std::string_view text, std::string_view source) {
+inline Checked check_text(std::string_view text, std::string_view source, bool every_op = true) {
     Checked out;
     out.file     = File::read(text, source);
-    for (auto& p : out.file->validate()) out.problems.push_back(std::move(p)); // validate() begins with the parse's own problems
+    for (auto& p : out.file->validate(every_op)) out.problems.push_back(std::move(p)); // validate() begins with the parse's own problems
     out.id = std::string(out.file->desc().id);
     if (!out.id.empty() && bp::find(out.id))
         out.problems.push_back(std::format("{}: '{}' is already a platform: a file cannot override it", source, out.id));
@@ -1079,7 +1090,7 @@ inline bool& load_done() {
 }
 // one file's text read through: checked, remembered or registered
 inline void accept(const fs::path& path, std::string_view text, bool named_by_id, Loaded& l) {
-    auto       checked = check_text(text, path.string());
+    auto       checked = check_text(text, path.string(), false); // the loader: an op a newer release added reads as undeclared
     const auto id      = checked.id;
     if (named_by_id && !id.empty() && path.stem() != id)
         checked.problems.push_back(std::format("{}: id '{}' is not the file's name ({}.toml)", path.string(), id, id));

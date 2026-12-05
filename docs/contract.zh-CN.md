@@ -22,6 +22,24 @@ gitany 打印的每一条回答都是一个文档,在每个平台上都一样。
 (`--fields list` 列出全部列名)。记录 `tests/unit/data/gitany.v1.txt` 列出 `gitany.v1` 的全部字段、形状与
 封闭取值;其中任何一项消失,测试即失败,因此一个名字只在新的 schema 版本中移除。
 
+## 读一份文档
+
+- **标识符是字符串,量是数字。** `id`、`number` 和所有 `*_id` 是 JSON 字符串 —— 平台的 64 位 id 作为数字会丢位,
+  PR 的编号是 web 路径里的那个词,不是计数。计数、大小与秒(`commits`、`files_changed`、`size`、`duration_s`、
+  `attempt`)是数字。`gitany.v1` 不改任何字段的类型;要换类型就在用的地方换:`--jq '.data.number | tonumber'`。
+- **null 是"平台没说",绝不是 false 或 0。** 列表说的比单条少(`pr list` 有 `draft`、两个 commit 与 `head_repo`,
+  没有可合并性与 `maintainer_can_modify`)。一份不是全部真相的文档会在 `meta.degradations` 里说:平台只描述而不
+  携带的文件(`text: null`,大小与 sha 是平台给的)、等到期限仍没等到、用 `--admin` 放行的一道安全门。
+- **`merge_state`** 取 `clean`、`conflict`、`blocked`、`behind`、`draft`、`unstable`、`unknown` 或 `other`。`unknown`
+  表示平台还没算出来,而且只有 open 的请求会被算出来(GitHub 对已合并的永远说 `unknown`);`pr get --wait-mergeable S`
+  等它。
+- **run 的 `status` 与 `conclusion`。** `status` 是 run 自己的阶段,`queued | running | done`,绝不是某个 job 的。
+  `conclusion` 在平台说了的地方是平台自己的词,GitLab 与 GitCode 折成 `success`、`failure`、`cancelled`、`skipped`、
+  `timed_out`;`none` 是"平台没有说"。
+- **没有体的 2xx**(`api` 调用答 204 的 dispatch)是成功,`data` 为 `null`。
+- **`--jq`** 读 `.a.b[0]`、`.[]`、切片 `.[1:3]`(数组,或按码点切的字符串)、`|`、`//`、算术、比较、`if`、`try`、
+  `reduce`、`[..]`、`{..}`、`@text`、`@json` 与一张固定的内建函数表(缺什么 `gitany --jq` 会按名说)。
+
 ## 退出码
 
 退出码就是错误的类别;`net::classify` 是 HTTP 状态变成类别的唯一一处。
@@ -31,12 +49,12 @@ gitany 打印的每一条回答都是一个文档,在每个平台上都一样。
 | 0 | ok | |
 | 1 | internal | 缺陷 —— 绝不会作为平台回答打印 |
 | 2 | usage / config / unsupported | 参数错、缺账号 —— 或平台声明不服务的动词(`kind: "unsupported"`,带平台自己的理由) |
-| 3 | auth | token 被拒,或没解析出来 |
+| 3 | auth | token 被拒,或没解析出来 —— 或该账号不能在那里写(对一个能读的仓库,写入答了 404) |
 | 4 | rate limit | 平台的预算回答了(遵守 Retry-After) |
 | 5 | remote / timeout | 平台出错、连接失败,或时限触发(`kind: "timeout"`:`[http] timeout` 的空闲时限,或命令的 `--timeout`) |
-| 6 | verify | 读到的 asset 字节与摘要不符;下载失败是 5 或 7,不是 6 |
+| 6 | verify | 读到的 asset 字节与摘要不符,或文件的字节不是平台所说的那个 blob;下载失败是 5 或 7,不是 6 |
 | 7 | not found | |
-| 8 | conflict | 确保式创建的存在拒绝;同名而字节不同的 asset(加 `--replace`);草稿、头已移动或不能合并的 PR;过期的 `--expect-sha` |
+| 8 | conflict | 确保式创建的存在拒绝;同名而字节不同的 asset(加 `--replace`);草稿、头已移动或不能合并的 PR(`blocked` 与 `behind` 可用 `--admin` 放行,由平台裁决);过期的 `--expect-sha` |
 
 ## 安全边界
 

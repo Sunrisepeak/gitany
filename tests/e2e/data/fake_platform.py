@@ -67,10 +67,15 @@ def blob_id(data):
 
 def contents(handler, prefix, path, method, base):
     """The contents route of one platform shape; False when the path is not one."""
-    m = re.match(r"/repos/o/r/contents/(.+)$", path)
+    m = re.match(r"/repos/(o|fork)/r/contents/(.+)$", path)
     if not m:
         return False
-    name = m.group(1)
+    name = m.group(2)
+    if m.group(1) == "fork":
+        # someone else's fork (reported 2026-12-05, gitany#25 #14): github answers 404 to a read
+        # of a path it lacks and 404 to a write the account may not make; the repository reads
+        handler.json_reply(404, {"message": "Not Found"})
+        return True
     key = (prefix, name)
     with LOCK:
         current = FILES.get(key)
@@ -78,11 +83,22 @@ def contents(handler, prefix, path, method, base):
         if current is None:
             handler.json_reply(404, {"message": "Not Found"})
         else:
+            if prefix == "github" and len(current) > 1000000:
+                # past 1 MB the route describes the file and does not carry it (measured
+                # 2026-12-05 on a 14.5 MB file): `encoding: none`, an empty content, the real
+                # size and sha; the raw media type answers the bytes
+                if "vnd.github.raw" in (handler.headers.get("Accept") or ""):
+                    handler.reply(200, current, content_type="application/vnd.github.raw")
+                else:
+                    handler.json_reply(200, {"type": "file", "path": name, "name": name.rsplit("/", 1)[-1], "size": len(current),
+                                             "sha": blob_id(current), "encoding": "none", "content": ""})
+                return True
+            shown_sha = ("0" * 40) if handler.token().startswith("BADBLOB") else blob_id(current)  # a platform whose sha is not its bytes
             b64 = base64.b64encode(current).decode()
             if prefix == "github":  # github wraps the base64 at 60 columns
                 b64 = "\n".join(b64[i:i + 60] for i in range(0, len(b64), 60)) + "\n"
             handler.json_reply(200, {"type": "file", "path": name, "name": name.rsplit("/", 1)[-1], "size": len(current),
-                                     "sha": blob_id(current), "encoding": "base64", "content": b64})
+                                     "sha": shown_sha, "encoding": "base64", "content": b64})
         return True
     body = handler.json_body or {}
     data = base64.b64decode(body.get("content", ""))
@@ -103,6 +119,7 @@ def contents(handler, prefix, path, method, base):
                            {"content": {"path": name, "sha": None if prefix == "gitcode" else blob_id(data)},
                             "commit": {"sha": "c0ffee%034d" % len(FILES)}})
     return True
+PR_READS = {}  # github pull request number -> how many times it was read (a lazy verdict settles on a later read)
 RATE_LIMITED = set()  # tokens that got a 429, for a case to count them
 LINKS = []  # gitlab: the release links made in this run — the list starts empty
 GITCODE_UPLOADED = []  # gitcode: assets this run put on a release
@@ -211,6 +228,18 @@ class Handler(BaseHTTPRequestHandler):
         if token.startswith("FLAKY") and n == 1:
             self.json_reply(503, {"message": "upstream unavailable"})
             return True
+        # a platform that closes the connection in the middle of a body it promised
+        # (gitany#25, #13: `run list` on a large page): CUTONCE does it on the first request
+        # and answers whole after, CUTALWAYS every time
+        if (token.startswith("CUTONCE") and n == 1) or token.startswith("CUTALWAYS"):
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", "4096")
+            self.end_headers()
+            self.wfile.write(b'[{"name":')
+            self.wfile.flush()
+            self.close_connection = True
+            return True
         return False
 
     def budget(self):
@@ -243,6 +272,48 @@ class Handler(BaseHTTPRequestHandler):
                 "html_url": "https://127.0.0.1/o/r/pulls/" + str(number),
                 "head": {"ref": head, "sha": self.SHA_DEV if head == "dev" else self.SHA_MAIN},
                 "base": {"ref": base}, "user": {"login": "ada"}}
+
+    # github's pull requests by number, in the shape measured 2026-12-05 (gitany#25): a get names its
+    # base's commit, its head's repository, the maintainer flag and its mergeability. GitHub computes
+    # the verdict lazily — `unknown` until a later read — and says `unknown` of a merged one for ever.
+    GITHUB_PRS = {
+        12: {"state": "open", "mergeable": True, "mergeable_state": "clean"},
+        20: {"state": "open", "mergeable": True, "mergeable_state": "blocked"},
+        21: {"state": "open", "mergeable": True, "mergeable_state": "behind"},
+        22: {"state": "open", "lazy": 1},          # unknown for one read
+        23: {"state": "closed", "merged": True, "mergeable": None, "mergeable_state": "unknown"},
+        24: {"state": "open", "draft": True, "mergeable": None, "mergeable_state": "draft", "fork": True},
+        25: {"state": "open", "mergeable": False, "mergeable_state": "dirty"},
+        26: {"state": "open", "lazy": 1},          # unknown for one read
+        27: {"state": "open", "lazy": 10 ** 6},    # never settles
+        28: {"state": "open", "lazy": 1},          # unknown for one read (a merge that does not wait meets it)
+        29: {"state": "open", "lazy": 1},          # unknown for one read (a merge that waits)
+    }
+
+    def github_pull(self, number):
+        spec = dict(self.GITHUB_PRS.get(number, {"state": "open", "mergeable": True, "mergeable_state": "clean"}))
+        with LOCK:
+            PR_READS[number] = PR_READS.get(number, 0) + 1
+            seen = PR_READS[number]
+        lazy = spec.pop("lazy", 0)
+        if lazy:
+            spec.update(mergeable=None, mergeable_state="unknown") if seen <= lazy else spec.update(mergeable=True, mergeable_state="clean")
+        fork = spec.pop("fork", False)
+        merged = spec.pop("merged", False)
+        pr = self.pull(number, "Add x", spec.pop("state"))
+        pr["head"] = {"ref": "dev", "sha": self.SHA_DEV, "repo": {"full_name": "fork/r" if fork else "o/r"}}
+        pr["base"] = {"ref": "main", "sha": self.SHA_MAIN, "repo": {"full_name": "o/r"}}
+        pr.update(draft=spec.pop("draft", False), maintainer_can_modify=fork, merged_at="2026-12-01T00:00:00Z" if merged else None, **spec)
+        return pr
+
+    def github_merge(self, number, h):
+        j = self.json_body or {}
+        if j.get("sha") and j["sha"] != self.SHA_DEV:  # the platform guards --expect-head too
+            self.json_reply(409, {"message": "Head branch was modified. Review and try the merge again."}, h)
+        elif self.GITHUB_PRS.get(number, {}).get("mergeable_state") in ("blocked", "behind") and not self.token().startswith("ADMIN"):
+            self.json_reply(405, {"message": "Required status check \"ci\" is expected."}, h)  # an administrator is let through
+        else:
+            self.json_reply(200, {"sha": "c0ffee" + "0" * 34, "merged": True, "message": "Pull Request successfully merged"}, h)
 
     def issue(self, number, title, state="open"):
         return {"number": number, "id": 700 + number, "title": title, "state": state,
@@ -452,6 +523,11 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(204, b"")
         # (design §3.1): the search endpoints, probed with a credential: a bare
         # array both, paged like every v5 list; search/code is no route at all
+        elif (path in ("/api/v5/search/repositories", "/api/v5/search/issues") and (self.headers.get("Authorization") or "").startswith("Bearer ")
+              and int((parse_qs(self.path.partition("?")[2]).get("per_page") or ["30"])[0]) > 50):
+            # measured 2026-12-05 against api.gitcode.com (which authenticates with Bearer; gitee's
+            # "token" form reads a page of 100 there): a search page of 50 reads, 51 to 100 answer 400
+            self.json_reply(400, {"error_msg": "per_page must be between 1 and 50"}, h)
         elif path == "/api/v5/search/repositories":
             self.json_reply(200, [{"id": 5, "full_name": "acme/my-tool", "web_url": base + "/acme/my-tool",
                                    "pushed_at": "2026-02-03T04:05:06+08:00"}], h)
@@ -516,6 +592,10 @@ class Handler(BaseHTTPRequestHandler):
         if api == "/user/repos":
             self.json_reply(200, [{"id": 5, "name": "r", "full_name": "o/r", "private": False, "owner": {"login": "o"},
                                    "html_url": base + "/o/r", "default_branch": "main"}], h)
+        elif re.search(r"/repos/fork/r$", api) and method == "GET":
+            self.json_reply(200, {"id": 6, "name": "r", "full_name": "fork/r", "private": False, "owner": {"login": "fork"},
+                                  "description": "someone else's fork", "default_branch": "main", "archived": False,
+                                  "html_url": base + "/fork/r"}, h)
         elif re.search(r"/repos/o/r$", api) and method == "GET":
             self.json_reply(200, {"id": 5, "name": "r", "full_name": "o/r", "private": True, "owner": {"login": "o"},
                                   "description": "the repository", "default_branch": "main", "archived": False,
@@ -619,6 +699,9 @@ class Handler(BaseHTTPRequestHandler):
                                   "html_url": base + "/o/r/actions/runs/4242", "created_at": "2026-02-03T04:05:06Z"}, h)
         elif re.search(r"/actions/runs/4242/logs$", path) and method == "GET":
             self.reply(302, b"", headers={"Location": base + "/log/4242"})
+        elif re.search(r"/actions/jobs/5151/logs$", path) and method == "GET":
+            # one job's log: a 302 to a signed url, as the run's archive is (documented 2026-12-05)
+            self.reply(302, b"", headers={"Location": base + "/log/4242"})
         elif re.search(r"/actions/runs/4242/cancel$", path) and method == "POST":
             self.json_reply(202, {})
         elif re.search(r"/actions/runs/4242/rerun$", path) and method == "POST":
@@ -652,16 +735,30 @@ class Handler(BaseHTTPRequestHandler):
             pr = "+is:pr" in self.path or "%2Bis:pr" in self.path or "%2Bis%3Apr" in self.path
             self.json_reply(200, {"total_count": 1, "incomplete_results": False, "items": [
                 {"id": 17 if pr else 16, "title": "rebase main" if pr else "upload fails",
-                 "repository": {"full_name": "acme/my-tool"},
+                 "repository_url": base + "/api/v3/repos/acme/my-tool",  # github names no `repository` object (measured 2026-12-05)
                  "html_url": base + "/acme/my-tool/pull/17" if pr else base + "/acme/my-tool/issues/16",
                  "updated_at": "2026-02-04T05:06:07Z"}]}, h)
         elif api == "/search/code":
             self.json_reply(200, {"total_count": 1, "incomplete_results": False, "items": [
                 {"name": "tool.cpp", "path": "src/tool.cpp",
                  "html_url": base + "/acme/my-tool/blob/main/src/tool.cpp"}]}, h)
+        elif re.search(r"/repos/o/r/pulls/\d+$", api) and method == "GET":
+            self.json_reply(200, self.github_pull(int(api.rsplit("/", 1)[1])), h)
+        elif re.search(r"/repos/o/r/pulls/\d+/merge$", api) and method == "PUT":
+            self.github_merge(int(api.split("/")[-2]), h)
+        elif re.search(r"/repos/o/r/pulls/\d+/update-branch$", api) and method == "PUT":
+            # Pull requests › Update a pull request branch (documented 2026-12-05): 202, the push after the answer
+            asked = (self.json_body or {}).get("expected_head_sha")
+            if asked and asked != self.SHA_DEV:
+                self.json_reply(422, {"message": "Validation Failed: expected head sha didn't match current head ref."}, h)
+            else:
+                self.json_reply(202, {"message": "Updating pull request branch.", "url": base + "/api/v3/repos/o/r/pulls/12"}, h)
         elif api.endswith("/pulls") and method == "GET":
             self.json_reply(200, [{"number": 12, "id": 912, "title": "Add x", "state": "open", "merged_at": None,
-                                   "user": {"login": "ada"}, "head": {"ref": "dev"}, "base": {"ref": "main"},
+                                   "user": {"login": "ada"},
+                                   # a list names the commits and the head's repository, and no mergeability or maintainer flag (measured 2026-12-05)
+                                   "head": {"ref": "dev", "sha": self.SHA_DEV, "repo": {"full_name": "o/r"}},
+                                   "base": {"ref": "main", "sha": self.SHA_MAIN},
                                    "html_url": base + "/o/r/pull/12"}], h)
         elif api.endswith("/issues") and method == "GET":
             # github's issues feed carries pull requests too, marked with a pull_request object

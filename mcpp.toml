@@ -2,7 +2,7 @@
 name        = "gitany"
 # The date of the release and its number that day, the way mcpp numbers its
 # releases (2026.12.2.1; a component is never zero-padded).
-version     = "2026.12.4.1"
+version     = "2026.12.5.1"
 description = "A static, multi-platform release/asset CLI (GitHub, GitLab, Gitee, GitCode, and your own) in modular C++23"
 license     = "Apache-2.0"
 
@@ -19,6 +19,13 @@ mcpplibs.mwrap.mbedtls = "3.6.8.1"
 # tinyhttps asks for 3.6.1, and two versions of a C source package cannot share
 # one build. 3.6.x is one LTS branch.
 compat.mbedtls = { version = "3.6.8", override = true }
+# One openkal for the whole graph, for the same reason: the OpenKal image on Linux
+# (openkal-musl 0.30.3 over openkal-ld, the toolchain the release is packed with) builds
+# against openkal 0.26.0, and a native build resolves the newest, 0.26.1 since the index
+# published it (2026-12-05); a lock file holds one version of a package, so the two kinds
+# of leg each rewrote it and CI's "the lock file holds" failed on every leg of main.
+# Remove the pin when the image toolchain follows 0.26.x.
+mcpplibs.openkal = { version = "0.26.0", override = true }
 
 # The operating-system layer (AGENTS.md: OS capabilities go through
 # mcpplibs.os): terminals, the standard streams as bytes, files, the

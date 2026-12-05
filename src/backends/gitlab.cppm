@@ -132,6 +132,10 @@ constexpr FieldMap pr_fields[] = {
     {"head", "/source_branch", text},
     {"base", "/target_branch", text},
     {"head_sha", "/sha", text},
+    // `diff_refs` is null once a merge request is merged and for a list's items (measured
+    // 2026-12-05), and the source is a project id, not a name: `head_repo` stays null
+    {"base_sha", "/diff_refs/base_sha", text},
+    {"maintainer_can_modify", "/allow_collaboration", boolean},
     {"merged", "/merged_at", present},
     {"draft", "/draft", boolean},
     {"merge_state", "/detailed_merge_status", merge_state},
@@ -271,6 +275,9 @@ private:
         // (design §3.1): the pipeline is the grain — its log lives on its jobs,
         // its artifacts on its jobs, and gitlab names no workflow entity.
         {backend::Op::run_logs, backend::Support::unsupported, "a pipeline has no log of its own; a job's log does (gitany api projects/{owner}%2F{repo}/jobs/{id}/trace)"},
+        // (gitany#25): GitLab's rebase rebases the source onto the target; it does not merge the target in
+        {backend::Op::pr_update_branch, backend::Support::unsupported, "GitLab's rebase endpoint (PUT merge_requests/:iid/rebase) rebases the source branch onto the target, which is another operation than merging the base into the head"},
+        {backend::Op::job_logs, backend::Support::planned, "the trace route (GET projects/:id/jobs/:id/trace) answered 401 to an anonymous probe on a public project (measured 2026-12-05); its shape waits for a credential"},
         {backend::Op::run_artifacts, backend::Support::unsupported, "a pipeline's artifacts hang off its jobs, not the pipeline (gitany api .../jobs lists them)"},
         {backend::Op::artifact_download, backend::Support::unsupported, "a pipeline's artifacts hang off its jobs, not the pipeline (gitany api .../jobs/<id>/artifacts reads one)"},
         {backend::Op::release_latest, backend::Support::planned, "GitLab names it releases/permalink/latest; not yet measured on an instance"},
@@ -289,6 +296,8 @@ private:
     // The words of --method this platform serves for a merge.
     static constexpr backend::ValuesDecl option_values_[] = {
         {backend::Op::pr_merge, "method", rows::merge_methods, "a merge request is merged or squashed into its target; a rebase onto it is another endpoint there"},
+        // a flag with no word it serves: refused by name until a ruleset's bypass is measured here (gitany#25, #1)
+        {backend::Op::pr_merge, "admin", {}, "no way past a blocked or behind verdict was measured on this platform: its merge answers for itself"},
     };
     static std::string project_id(std::string_view org, std::string_view repo) {
         return url_encode(std::format("{}/{}", org, repo));

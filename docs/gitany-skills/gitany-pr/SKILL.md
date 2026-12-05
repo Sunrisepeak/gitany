@@ -14,6 +14,8 @@ the request.
 
 ```console
 $ gitany pr create --head feature/x --base main --title "x" --body "what changed" -R github.com/acme/my-tool --dry-run
+$ gitany pr update-branch 12 -R github.com/acme/my-tool --dry-run
+$ gitany pr merge 12 --admin --yes -R github.com/acme/my-tool --dry-run
 ```
 
 | When you need | Add | Default |
@@ -31,7 +33,13 @@ $ gitany pr create --head feature/x --base main --title "x" --body "what changed
   `--body` or `--body-file`. Keep long prose out of argv: `--body-file -` reads stdin.
 - `pr labels N --labels a,b` adds labels; the labels themselves are `gitany label --agent-skill-doc`'s.
 - `pr get N` carries `draft`, `mergeable`, `merge_state`, `files_changed` and `commits` beside the
-  discussion fields; a null means the platform has not said, never false. A list states only `draft`.
+  discussion fields, and where a push goes: `base_sha`, `head_repo` (a fork's, not the base's; null
+  when it was deleted) and `maintainer_can_modify`. A null means the platform has not said, never
+  false: a list states `draft`, the two commits and `head_repo`, and no mergeability or flag.
+- `merge_state` is `clean`, `conflict`, `blocked`, `behind`, `draft`, `unstable`, `unknown` or `other`.
+  `unknown` is the platform saying it has not computed it yet (GitHub does so on a first read; it
+  says `unknown` of a merged request for ever); `pr get N --wait-mergeable S` reads again every 2 s
+  while the request is open, and a wait that runs out is the last read plus a degradation, not an error.
 - `pr files N` lists the changed files (`path`, `previous_path`, `status`, `additions`, `deletions`,
   `changes`); `pr reviews N` lists review state (`user`, `state`, `submitted_at`, `body`). Comments
   are the discussion; reviews are state.
@@ -41,8 +49,19 @@ $ gitany pr create --head feature/x --base main --title "x" --body "what changed
   state, or an unset mergeability is refused before the merge. `--wait-mergeable S` re-reads every
   2 s while the platform is still computing; a platform that states no mergeability is left to decide
   (and refuses `--wait-mergeable` by name).
+- `blocked` and `behind` are the platform's prediction for an ordinary caller. An administrator the
+  rules let through passes `--admin`: the request is sent and the platform decides (a degradation
+  says so). A draft, a conflict, a closed or merged request and a moved head stay refused. GitHub
+  serves `--admin`; the other platforms refuse it by name until a bypass is measured there.
+- `pr update-branch N [--expect-head <sha>]` asks the platform to bring the head up to date with its
+  base (GitHub merges the base in). It answers `requested`: the push comes after the answer, so read
+  the new head with `pr get N`, then `pr merge N --expect-head <new>`. GitLab's rebase is another
+  operation and is refused with that reason.
+- Marking a draft ready for review has no verb: GitHub's REST API has no route for it (its web page,
+  or the GraphQL mutation `markPullRequestReadyForReview`).
 - `pr merge N --expect-head <sha>` reads the request first and merges nothing when its head is
-  another commit (exit 8): the change moved since it was read.
+  another commit (exit 8): the change moved since it was read. GitHub is sent the sha too, so the
+  platform refuses a head that moved after the read.
 - `pr merge N --subject <text> --body <text>` name the commit the merge lands (GitHub's
   `commit_title`/`commit_message`, GitLab's `squash_commit_message`/`merge_commit_message`): a
   platform that states neither refuses them by name.

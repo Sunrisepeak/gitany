@@ -43,7 +43,7 @@ export namespace gitany::cli {
 
 // The one copy of the version beside mcpp.toml's: tests/e2e/cli.cpp holds the
 // two together (the program states what the manifest declares).
-inline constexpr std::string_view version = "2026.12.4.1";
+inline constexpr std::string_view version = "2026.12.5.1";
 
 // --- the invocation ----------------------------------------------------------------------
 
@@ -552,6 +552,7 @@ backend::Vars vars_for(const schema::Noun& noun, const schema::Verb& verb, const
     put("latest", p.value("latest").value_or(""));
     put("target", p.value("target").value_or(""));
     put("expect_head", p.value("expect-head").value_or(""));
+    if (p.is_flag_set("admin")) v["admin"] = "true"; // pr merge: let the platform decide a `blocked` or `behind` verdict
     if (n == "workflow" && positionals.size() > 1) { // `workflow start <id> key=value…`: the inputs, one per line
         std::string inputs;
         for (std::size_t i = 1; i < positionals.size(); ++i) inputs += (i > 1 ? "\n" : "") + positionals[i];
@@ -691,6 +692,13 @@ void run_verb(Invocation& inv, Context& ctx, const schema::Noun& noun, const sch
         if (verb.flow == schema::Flow::release_edit) op = backend::Op::release_edit;
         if (op == backend::Op::none) continue; // a flow the core drives step by step: nothing is assembled here
         if (from == "expect_head" && verb.op == backend::Op::pr_merge) continue; // the flow reads the pull request first, then merges
+        if (from == "admin" && verb.op == backend::Op::pr_merge) { // a flag that lets a verdict through: no field of the request
+            if (const auto* d = res.b().values_of(op, from))       // the platforms it is not measured on say so, by name
+                return report(inv, backend::Error{backend::ErrCode::Usage,
+                    std::format("{} carries no --admin for {}: {}", res.b().id(), inv.meta.command, d->reason), "drop --admin: the platform decides the merge"});
+            continue;
+        }
+        if (from == "wait_mergeable" && (verb.op == backend::Op::pr_merge || verb.op == backend::Op::pr_get)) continue; // read by the flow, not by a row
         if (const auto* words = res.b().values_of(op, from)) { // the platform names the words of this option it serves
             const std::string word = p.value(o.name).value_or("");
             if (std::ranges::find(words->values, std::string_view(word)) == words->values.end()) {
@@ -738,94 +746,57 @@ void run_verb(Invocation& inv, Context& ctx, const schema::Noun& noun, const sch
         // or merged change, a conflict, or a head that moved is refused before
         // the merge (design §6.4). A platform that states no mergeability is
         // left to decide; --wait-mergeable is refused there by name.
+        // --wait-mergeable is a number of seconds: a word is a mistake, not a wait of none
+        if (const auto w = p.value("wait-mergeable"); w && !w->empty()) {
+            long seconds = -1;
+            const auto [end, ec] = std::from_chars(w->data(), w->data() + w->size(), seconds);
+            if (ec != std::errc{} || end != w->data() + w->size() || seconds < 0)
+                return report(inv, backend::Error{backend::ErrCode::Usage, std::format("--wait-mergeable takes a number of seconds, not '{}'", *w), "pass --wait-mergeable 10, or leave it out for one read"});
+            // a wait for a verdict the platform's row does not map is refused by name, before the read
+            if (seconds > 0 && verb.op == backend::Op::pr_get && !core::row_states_mergeability(res.b(), backend::Op::pr_get))
+                return report(inv, backend::Error{backend::ErrCode::Usage,
+                    std::format("{} states no mergeability, so --wait-mergeable would change nothing", res.b().id()), "drop --wait-mergeable: the platform states what it states"});
+        }
+        const auto read_pr = [&]() -> backend::Result<nlohmann::json> {
+            backend::Vars read_vars = vars;
+            read_vars.erase("expect_head");
+            auto got = core::run_op(ctx.transport, res.b(), res.token, backend::Op::pr_get, read_vars, core::Page{1, 1, 1}, false);
+            if (!got) return std::unexpected(got.error());
+            return std::move(got->data);
+        };
         if (verb.op == backend::Op::pr_merge && !dry_run) {
-            const auto read = [&]() {
-                backend::Vars read_vars = vars;
-                read_vars.erase("expect_head");
-                return core::run_op(ctx.transport, res.b(), res.token, backend::Op::pr_get, read_vars, core::Page{1, 1, 1}, false);
-            };
-            auto current = read();
+            core::MergeOptions gate{.expect_head = vars["expect_head"], .wait_s = p.value_as<long>("wait-mergeable").value_or(0),
+                                    .admin = p.is_flag_set("admin"), .platform = std::string(res.b().id())};
+            auto current = read_pr();
             if (!current) return report(inv, current.error());
-            const auto& data = current->data;
-            const std::string state = data.contains("state") && data["state"].is_string() ? data["state"].get<std::string>() : std::string{};
-            const bool merged = data.contains("merged") && data["merged"].is_boolean() && data["merged"].get<bool>();
-            const bool draft  = data.contains("draft") && data["draft"].is_boolean() && data["draft"].get<bool>();
-            if (merged || state == "merged")
-                return report(inv, backend::Error{backend::ErrCode::Conflict, std::format("pull request #{} is already merged", vars["number"]),
-                                                  "read it with gitany pr get; nothing was merged"});
-            if (state == "closed")
-                return report(inv, backend::Error{backend::ErrCode::Conflict, std::format("pull request #{} is closed", vars["number"]),
-                                                  "reopen it first, or open a new pull request; nothing was merged"});
-            if (draft)
-                return report(inv, backend::Error{backend::ErrCode::Conflict, std::format("pull request #{} is a draft", vars["number"]),
-                                                  "mark it ready for review on the platform (github: POST /pulls/<n>/ready_for_review), then merge"});
-            const std::string head = data.contains("head_sha") && data["head_sha"].is_string() ? data["head_sha"].get<std::string>() : std::string{};
-            if (!vars["expect_head"].empty() && head != vars["expect_head"])
-                return report(inv, backend::Error{backend::ErrCode::Conflict,
-                    std::format("pull request #{}'s head is {}, not {}", vars["number"], head.empty() ? "not stated" : head, vars["expect_head"]),
-                    "the change moved since it was read: read it again, then merge the head you meant; nothing was merged"});
-            const long wait_s = p.value_as<long>("wait-mergeable").value_or(0);
-            const bool reports_mergeable = data.contains("mergeable") && !data["mergeable"].is_null();
-            const bool reports_state = data.contains("merge_state") && data["merge_state"].is_string();
-            if (!reports_mergeable && !reports_state) {
-                if (wait_s > 0)
-                    return report(inv, backend::Error{backend::ErrCode::Usage,
-                        std::format("{} states no mergeability, so --wait-mergeable would change nothing", res.b().id()),
-                        "drop --wait-mergeable: the platform decides the merge"});
-                // no mergeability at all: the platform decides, as before
-            } else {
-                const auto mergeable = reports_mergeable ? data["mergeable"].get<bool>() : std::optional<bool>{};
-                auto merge_state = reports_state ? data["merge_state"].get<std::string>() : std::string{};
-                const auto decide = [&](std::string_view word) -> std::optional<backend::Error> {
-                    if (word == "clean") return std::nullopt;
-                    if (word == "conflict")
-                        return backend::Error{backend::ErrCode::Conflict, std::format("pull request #{} conflicts with its base", vars["number"]),
-                                              "resolve the conflict (gitany pr get shows the branches), push, then merge"};
-                    if (word == "blocked")
-                        return backend::Error{backend::ErrCode::Conflict, std::format("pull request #{} is blocked by the platform's rules", vars["number"]),
-                                              "check the required reviews and checks (gitany pr get; gitany commit checks), then merge"};
-                    if (word == "behind")
-                        return backend::Error{backend::ErrCode::Conflict, std::format("pull request #{} is behind its base", vars["number"]),
-                                              "update the branch from the base, then merge"};
-                    if (word == "draft")
-                        return backend::Error{backend::ErrCode::Conflict, std::format("pull request #{} is a draft", vars["number"]),
-                                              "mark it ready for review, then merge"};
-                    if (word == "unstable" || word == "other") return std::nullopt; // the platform decides
-                    if (word == "unknown" || word.empty()) {
-                        if (wait_s <= 0)
-                            return backend::Error{backend::ErrCode::Conflict,
-                                std::format("pull request #{}'s mergeability is not computed yet", vars["number"]),
-                                "retry with --wait-mergeable 10, or read it with gitany pr get"};
-                        return std::nullopt;
-                    }
-                    return std::nullopt;
-                };
-                if (merge_state.empty() && mergeable.has_value()) merge_state = *mergeable ? "clean" : "conflict";
-                if (auto failure = decide(merge_state)) return report(inv, *failure);
-                if (merge_state == "unknown" && wait_s > 0) {
-                    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(wait_s);
-                    bool settled = false;
-                    while (std::chrono::steady_clock::now() < deadline) {
-                        std::this_thread::sleep_for(std::chrono::seconds(2));
-                        auto again = read();
-                        if (!again) break;
-                        if (!again->data.contains("merge_state") || !again->data["merge_state"].is_string()) break;
-                        merge_state = again->data["merge_state"].get<std::string>();
-                        if (merge_state != "unknown" && !merge_state.empty()) {
-                            settled = true;
-                            if (auto failure = decide(merge_state)) return report(inv, *failure);
-                            break;
-                        }
-                    }
-                    if (!settled)
-                        return report(inv, backend::Error{backend::ErrCode::Conflict,
-                            std::format("pull request #{}'s mergeability was still unknown after {}s", vars["number"], wait_s),
-                            "read it with gitany pr get, or merge from the platform's web UI; nothing was merged"});
-                }
+            auto verdict = core::merge_gate(*current, vars["number"], gate);
+            if (verdict.settle) {
+                auto settled = core::settle_mergeable(*current, read_pr, gate.wait_s);
+                if (!settled) return report(inv, settled.error());
+                gate.waited = true;
+                verdict     = core::merge_gate(settled->data, vars["number"], gate);
+            }
+            if (verdict.refuse) return report(inv, *verdict.refuse);
+            if (!verdict.bypassed.empty()) { // a safety let go is said, as every degradation is
+                const auto note = std::format("admin: merging past the platform's '{}' verdict for #{}; the platform decides for this account", verdict.bypassed, vars["number"]);
+                inv.meta.degradations.push_back(note);
+                warn(inv, "degraded: " + note);
             }
         }
         out = verb.op == backend::Op::assets_list ? core::asset_list(ctx.transport, res.b(), res.token, vars, page, dry_run)
                                                   : core::run_op(ctx.transport, res.b(), res.token, verb.op, vars, page, dry_run);
+        // `pr get --wait-mergeable`: GitHub computes mergeability on a first read and answers
+        // `unknown` meanwhile (gitany#25, #6). The same wait as the merge's; a wait that runs out is
+        // not an error — the last read is the answer, and the degradation says it is not final.
+        if (out && verb.op == backend::Op::pr_get && !dry_run) {
+            if (const long wait_s = p.value_as<long>("wait-mergeable").value_or(0); wait_s > 0) {
+                auto settled = core::settle_mergeable(out->data, read_pr, wait_s);
+                if (!settled) return report(inv, settled.error());
+                out->data = std::move(settled->data);
+                if (!settled->settled)
+                    out->degradations.push_back(std::format("merge_state is still unknown after {}s: the platform has not computed it yet (read again later)", wait_s));
+            }
+        }
         break;
     }
     case schema::Flow::repo_create: {
@@ -1061,7 +1032,7 @@ void run_verb(Invocation& inv, Context& ctx, const schema::Noun& noun, const sch
     // row) says what it did: the action, the kind, the name, the platform
     if (verb.shape == "action" && out->data.is_object() && !out->data.contains("action")) {
         const std::string v(verb.name);
-        out->data["action"] = v == "create" ? "created" : v == "delete" ? "deleted" : v == "merge" ? "merged" : v == "close" ? "closed"
+        out->data["action"] = v == "create" ? "created" : v == "delete" ? "deleted" : v == "merge" ? "merged" : v == "update-branch" ? "requested" : v == "close" ? "closed"
                            : v == "edit" || v == "update" ? "updated" : v == "reopen" ? "reopened" : v == "comment" ? "commented" : v;
         out->data["kind"]   = noun.name;
         if (!positionals.empty()) {
@@ -1414,6 +1385,7 @@ bool begin(Invocation& inv, const Context& ctx, const cl::ParsedArgs& p, bool ra
                                                f["method"]  = r.method;
                                                f["url"]     = sanitize::redact_url(r.url);
                                                f["status"]  = e.http;
+                                               f["reason"]  = e.message; // why it is read again: a status, a cut-short body and how much arrived
                                                f["attempt"] = attempt;
                                                f["after_ms"] = static_cast<long>(after.count());
                                                event(inv, "retry", f);
@@ -2378,6 +2350,15 @@ void flow_api(Invocation& inv, Context& ctx, const cl::ParsedArgs& p) {
             set_data(inv, "action", {{"action", "downloaded"}, {"file", out_file}, {"out", out_file}, {"bytes", static_cast<long long>(got->bytes)}, {"platform", res.b().id()}});
             return;
         }
+        // an answer that stopped short of its body is not an answer (a GET was already read again for it)
+        if (!resp->body_complete) return report(inv, backend::Error{backend::ErrCode::Remote, "truncated response", "retry"});
+        const auto note_rate_limit = [&] {
+            const auto rl = net::rate_limit_state(*res.desc, *resp);
+            if (rl.remaining || rl.reset_epoch || rl.limit) {
+                output::RateLimit x; x.limit = rl.limit; x.remaining = rl.remaining; if (rl.reset_epoch) x.reset_at = backend::format_epoch(*rl.reset_epoch);
+                inv.meta.rate_limit = std::move(x);
+            }
+        };
         // --include: the status line and the headers as the platform sent
         // them, before the body — through the boundary like every other byte
         if (inv.include) {
@@ -2401,6 +2382,14 @@ void flow_api(Invocation& inv, Context& ctx, const cl::ParsedArgs& p) {
         if (binary)
             return report(inv, backend::Error{backend::ErrCode::Usage, "the answer is binary: it does not go to stdout",
                                               "pass --output-file PATH, or use `gitany asset download`"});
+        // a 2xx that carries no body at all (a repository dispatch answers 204) succeeded:
+        // the status is the whole answer, and `data` is null — not "not JSON" (gitany#25, #12).
+        // The typed verbs have always read an empty acknowledgement this way (core::parse).
+        if (resp->body.find_first_not_of(" \t\r\n") == std::string::npos) {
+            note_rate_limit();
+            single = nlohmann::json();
+            break;
+        }
         auto j = backend::parse_json(resp->body);
         if (j.is_discarded()) {
             // not JSON: the bytes, through the boundary, as raw
@@ -2409,11 +2398,7 @@ void flow_api(Invocation& inv, Context& ctx, const cl::ParsedArgs& p) {
             return;
         }
         if (inv.format == output::Format::raw) { inv.out_lines.push_back(sink_line(inv, resp->body)); return; }
-        const auto rl = net::rate_limit_state(*res.desc, *resp);
-        if (rl.remaining || rl.reset_epoch || rl.limit) {
-            output::RateLimit x; x.limit = rl.limit; x.remaining = rl.remaining; if (rl.reset_epoch) x.reset_at = backend::format_epoch(*rl.reset_epoch);
-            inv.meta.rate_limit = std::move(x);
-        }
+        note_rate_limit();
         if (j.is_array()) {
             array_answer = true;
             for (auto& item : j) {

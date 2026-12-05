@@ -68,6 +68,9 @@ values = ["merge", "squash"]
 reason = "a merge request is merged or squashed into its target; a rebase onto it is another endpoint there"
 ```
 
+空的 `values = []` 表示平台对该选项一个词都不服务:像 `pr.merge --admin` 这样的开关因此被按名拒绝并带上原因,
+直到在该平台上测量了它的行为。
+
 目录里的每个动词(`gitany schema` 列出)要么有一行,要么在这里声明为 `supported`、`unsupported` 或
 `planned`;一行加一个非 `supported` 的声明是不允许的。`unsupported` 或 `planned` 必须写原因。被拒的动词回答
 `kind: "unsupported"`、退出码 2,带上那条原因 —— 绝不悄悄落到另一个平台上。
@@ -100,6 +103,7 @@ headers = ["Accept: application/json", "Content-Type: application/json"]
 | `query` | 查询模板;`{#limit}`、`{#page}` 是列表自己的变量;`{?key=name}` 是可选的参数 `&key=value`,变量给出了才发 |
 | `body` | JSON 模板:`{name}` 把值放成 JSON 字符串,`{=name}` 在你自己写的字符串里做转义 |
 | `page` | `none`、`link_next`、`next_header` 或 `page_param` |
+| `page_size` | 该路由能服务的最大页,`1` 到 `100`,低于 core 默认的 100 时才写(GitCode 的搜索是 50,51 起答 400);core 按这个大小整页读取,再裁剪 |
 | `items` | 指向答案里那个数组的 JSON 指针 |
 | `fields` | `[{ to, from, conv }]`:从 JSON 指针读出并转换 —— `text`、`id`、`number`、`boolean`、`first_line`、`state`、`rfc3339`、`epoch_ms`(平台的毫秒时间戳,0 读 null)、`size`、`present`、`base_name`、`dir_name`、`web_repo`、`names`(对象数组取其 `name`,字符串数组原样)、`result_word`(同时是阶段和结果的状态词 → `success | failure | cancelled | skipped | timed_out`)、`digest`(`sha256:<hex>` 或 `<hex>` → 小写的 hex;其他算法的摘要读作 null) |
 | `headers` | 固定的头,`Name: value` |
@@ -122,5 +126,9 @@ headers = ["Accept: application/json", "Content-Type: application/json"]
 - 模板只能点名动词的参数与选项,以及流程自己的变量 —— `owner`、`repo`、`limit`、`page`、`project`;`fields` 是 JSON 指针;
   枚举词就是上面那些。
 - 文件只从 `~/.gitany/platforms/<id>.toml`(0600,普通文件)或显式的 `--platform-file` 加载 —— 绝不读工作目录。
+- 不属于 validate,但 core 以此要求一行:`file.get` 行映射的 `sha` 是文件字节的 git blob id(SHA-1,40 位十六进制),
+  `gitany file get` 把读到的字节与它核对(不符退出 6);`sha` 是别的东西的行应当不映射它。
+- 为较早的版本写的文件,即使没有声明较晚的版本新增的 op,也能加载:那个 op 读作"未声明",按名拒绝
+  (`gitany platforms show <id>`);`platforms validate` 与 `platforms add` 仍要求每个 op。
 
 这些规则守住的安全边界:[输出契约](contract.zh-CN.md)。

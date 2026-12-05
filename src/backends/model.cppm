@@ -159,12 +159,15 @@ enum class Op : std::uint8_t {
     release_latest,
     file_get,
     file_put,
+    // gitany#25: a pull request's branch brought up to date with its base, and one job's log
+    pr_update_branch,
+    job_logs,
 };
 
 // Every op of the table, in order: what a platform's rows and its
 // declarations together must cover (design §4.3) — the built-ins are
 // asserted against it, a platform file is validated against it.
-inline constexpr std::array<Op, 68> ops_all{{
+inline constexpr std::array<Op, 70> ops_all{{
     Op::tags_list,
     Op::tag_create,
     Op::tag_delete,
@@ -233,6 +236,8 @@ inline constexpr std::array<Op, 68> ops_all{{
     Op::release_latest,
     Op::file_get,
     Op::file_put,
+    Op::pr_update_branch,
+    Op::job_logs,
 }};
 
 // A set of ops: what a platform serves. `a | b` is the set of both; `has(set,
@@ -288,6 +293,8 @@ inline std::string to_string(Op op) {
     case Op::release_latest:  return "release.latest";
     case Op::file_get:        return "file.get";
     case Op::file_put:        return "file.put";
+    case Op::pr_update_branch: return "pr.update-branch";
+    case Op::job_logs:        return "run.job-logs";
     case Op::search_repos:  return "search.repo";
     case Op::search_issues: return "search.issue";
     case Op::search_prs:    return "search.pr";
@@ -1281,6 +1288,10 @@ struct OpSpec {
     // a search row stamps this value into every item's "kind" — one
     // shape across kinds, the item carries which it is (design §3.1).
     std::string_view          stamp;
+    // The largest page this row's route serves, where it is smaller than the core's 100:
+    // GitCode's search answers 400 to per_page=51 and over (measured 2026-12-05, gitany#25).
+    // 0 = the core's default. The core reads whole pages of this size and trims.
+    long                      page_size = 0;
 };
 
 // The interface the core drives. Plans are pure: they build requests and
@@ -1331,6 +1342,11 @@ public:
     // The values of an option a platform serves for a verb, where it serves
     // only some of them; nullptr when it states nothing (it serves them all).
     virtual std::span<const ValuesDecl> option_values() const { return {}; }
+    // What the platform's contents route does with a write its account may not make:
+    // github answers 404 (and ignores a pull request's allow-edits-from-maintainers).
+    // Said after a refused write whose repository reads, so the 404 is explained
+    // as a permission rather than as a missing path (gitany#25, #14). "" = nothing stated.
+    virtual std::string_view contents_write_note() const { return {}; }
     const ValuesDecl* values_of(Op op, std::string_view option) const {
         for (const auto& d : option_values())
             if (d.op == op && d.option == option) return &d;

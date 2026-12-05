@@ -301,6 +301,49 @@ UTest platform_suite{"platform", [] {
         expect(eq(j["support"].size(), std::size_t{2}));
     };
 
+    "a platform file written before an op existed still loads, and that op is refused by name; validate and add stay strict (gitany#25 added two ops)"_test = [] {
+        gp::unload();
+        namespace fs = std::filesystem;
+        const auto home = fs::temp_directory_path() / std::format("gitany-oldfile-{}", std::chrono::steady_clock::now().time_since_epoch().count());
+        fs::create_directories(home / "platforms");
+        struct Cleanup {
+            fs::path p;
+            ~Cleanup() {
+                std::error_code ec;
+                fs::remove_all(p, ec);
+                gp::unload();
+            }
+        } cleanup{home};
+        // the file a 2026.12.4.1 user wrote: every op but the two this release added
+        std::string old;
+        {
+            std::istringstream in(complete(minimal));
+            for (std::string line; std::getline(in, line);)
+                if (line.find("\"pr.update-branch\"") == std::string::npos && line.find("\"run.job-logs\"") == std::string::npos) old += line + "\n";
+        }
+        const auto file = home / "platforms" / "corp.toml";
+        {
+            std::ofstream out(file, std::ios::binary);
+            out << old;
+        }
+        std::error_code ec;
+        fs::permissions(file, fs::perms::owner_read | fs::perms::owner_write, fs::perm_options::replace, ec);
+        // validate (and add) say what is missing
+        const auto strict = gp::check(file);
+        expect(fatal(!strict.problems.empty())) << "validate is strict";
+        expect(strict.problems[0].find("pr.update-branch is neither served") != std::string::npos) << strict.problems[0];
+        // the loader loads it
+        const gitany::config::Env env{{"GITANY_HOME", home.string()}};
+        const auto& l = gp::load(env);
+        expect(fatal(find("corp") != nullptr)) << "the platform still registers after an upgrade";
+        expect(eq(l.refused.size(), std::size_t{0}));
+        auto b = make("corp");
+        expect(fatal(static_cast<bool>(b)));
+        expect(eq(b->support_of(Op::pr_update_branch).first, gitany::backend::Support::undeclared)) << "the new op reads as undeclared, and is refused when used";
+        expect(eq(b->support_of(Op::job_logs).first, gitany::backend::Support::undeclared));
+        expect(eq(b->support_of(Op::pr_list).first, gitany::backend::Support::supported)) << "what it did declare is unchanged";
+    };
+
     "the loader reads only GITANY_HOME/platforms: a private, well-named, valid file registers; a built-in's id, a misnamed file and a loose file are refused; a file elsewhere is never seen"_test = [] {
         gp::unload();
         namespace fs = std::filesystem;

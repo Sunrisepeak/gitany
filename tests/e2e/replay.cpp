@@ -463,6 +463,22 @@ E2E replay{"replay", [] {
         expect(eq(by_token(platform.requests(), flaky_write).size(), std::size_t{1})) << "a POST is sent once";
     };
 
+    "a read whose body is cut short is read again; one that stays cut short ends as 'truncated response' after the retries (gitany#25 #13)"_test = [&] {
+        if (platform.base.empty()) skip(platform.why_not());
+        const auto dir = platform.dir("cut");
+        const std::string once   = "CUTONCEAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        const std::string always = "CUTALWAYSAAAAAAAAAAAAAAAAAAAAAAAAA";
+        auto read = platform.gitcode({"tag", "list", "-R", "o/r", "--json", "-v"}, dir, once);
+        expect(fatal(e2e::succeeded(read))) << show(read);
+        expect(eq(document(read)["data"].size(), std::size_t{2})) << "the whole answer, not the half";
+        expect(eq(by_token(platform.requests(), once).size(), std::size_t{2})) << "the cut answer, then the whole one";
+        expect(mentions(read, "truncated response")) << "the retry event says why (-v)";
+        auto spent = platform.gitcode({"tag", "list", "-R", "o/r", "--json"}, dir, always, {{"GITANY_HTTP_RETRIES", "1"}});
+        expect(fatal(e2e::exited(spent, 5))) << show(spent);
+        expect(mentions(spent, "truncated response")) << show(spent);
+        expect(eq(by_token(platform.requests(), always).size(), std::size_t{2})) << "one send and the one retry the setting allows, then the error";
+    };
+
     "a platform that stalls ends at the command's deadline: kind timeout, exit 5, nothing retried past it"_test = [&] {
         if (platform.base.empty()) skip(platform.why_not());
         const auto dir = platform.dir("stall");
@@ -545,6 +561,67 @@ E2E replay{"replay", [] {
         expect(eq(document(pushes)["data"][0]["head_repo"], "fork/r"));
     };
 
+    "file get of a file past the contents route's inline limit never answers an empty file: the size and sha are the platform's, text is null with a degradation, and -o writes the verified bytes (gitany#25 #8)"_test = [&] {
+        if (platform.base.empty()) skip(platform.why_not());
+        const auto dir = platform.dir("file-big");
+        std::string big;
+        while (big.size() < 1'100'000) big += "0123456789abcdef\n"; // past the fake's 1 MB and the 1 MiB of a document
+        write_text(dir / "big.txt", big);
+        auto put = platform.github({"file", "put", "big/file.txt", "-R", "o/r", "--from", "big.txt", "-m", "big", "--json"}, dir);
+        expect(fatal(e2e::succeeded(put))) << show(put);
+        const auto sha = document(put)["data"]["sha"].get<std::string>();
+        // without -o: the file's identity, honestly — not size 0 and text ""
+        auto bare = platform.github({"file", "get", "big/file.txt", "-R", "o/r", "--json"}, dir);
+        expect(fatal(e2e::succeeded(bare))) << show(bare);
+        expect(eq(document(bare)["data"]["size"], static_cast<long long>(big.size()))) << show(bare);
+        expect(eq(document(bare)["data"]["sha"], sha)) << show(bare);
+        expect(eq(document(bare)["data"]["text"].is_null(), true)) << show(bare);
+        bool said = false; // the harness's own TLS note is a degradation too: look for ours among them
+        for (const auto& note : document(bare)["meta"]["degradations"])
+            said = said || note.get<std::string>().starts_with(std::to_string(big.size()) + " bytes: the platform does not return the file inline");
+        expect(said) << "a degradation names the size and what to do: " << show(bare);
+        // with -o: the bytes, read by the raw route and checked against the blob id
+        auto to_file = platform.github({"file", "get", "big/file.txt", "-R", "o/r", "-o", "big.out", "--json"}, dir);
+        expect(fatal(e2e::succeeded(to_file))) << show(to_file);
+        std::ifstream in(dir / "big.out", std::ios::binary);
+        const std::string got((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        expect(eq(got == big, true)) << "the file holds every byte";
+        expect(eq(document(to_file)["data"]["size"], static_cast<long long>(big.size())));
+        expect(eq(document(to_file)["data"]["text"].is_null(), true)) << "past the inline limit the document carries no text";
+    };
+
+    "file get refuses bytes that are not the blob the platform names: verify, exit 6 — never a file that is short or other than stated (gitany#25 #8)"_test = [&] {
+        if (platform.base.empty()) skip(platform.why_not());
+        const auto dir = platform.dir("file-blob");
+        write_text(dir / "one.json", "{\"v\":1}\n");
+        auto put = platform.github({"file", "put", "blob/a.json", "-R", "o/r", "--from", "one.json", "-m", "m", "--json"}, dir);
+        expect(fatal(e2e::succeeded(put))) << show(put);
+        auto bad = platform.github({"file", "get", "blob/a.json", "-R", "o/r", "--json"}, dir, {{"GITANY_TOKEN_GITHUB", std::string("BADBLOB") + std::string(25, 'A')}});
+        expect(fatal(e2e::exited(bad, 6))) << show(bad);
+        expect(mentions(bad, "not the " + std::string(40, '0') + " the platform states")) << show(bad);
+        auto good = platform.github({"file", "get", "blob/a.json", "-R", "o/r", "--json"}, dir);
+        expect(fatal(e2e::succeeded(good))) << show(good);
+    };
+
+    "file put to a repository the account reads but may not write says so: an auth error naming the route's limit, not 'check the owner/repo/tag' (gitany#25 #14)"_test = [&] {
+        if (platform.base.empty()) skip(platform.why_not());
+        const auto dir = platform.dir("file-fork");
+        write_text(dir / "one.json", "{\"v\":1}\n");
+        auto put = platform.github({"file", "put", "a.json", "-R", "fork/r", "--from", "one.json", "-m", "m", "--json"}, dir);
+        expect(fatal(e2e::exited(put, 3))) << show(put);
+        expect(mentions(put, "is readable, but this account cannot write")) << show(put);
+        expect(mentions(put, "push with git")) << show(put);
+        expect(eq(mentions(put, "check the owner/repo/tag"), false)) << show(put);
+        expect(eq(document(put)["error"]["http"], 404)) << "the platform's own status is kept";
+        // a branch that was named answers the same 404 when it does not exist: not called a permission
+        auto branch = platform.github({"file", "put", "a.json", "-R", "fork/r", "--from", "one.json", "-m", "m", "--branch", "nope", "--json"}, dir);
+        expect(fatal(e2e::exited(branch, 7))) << show(branch);
+        expect(mentions(branch, "the branch does not exist, or this account may not write there")) << show(branch);
+        // the same write to a repository that does not exist stays a 404 (exit 7)
+        auto gone = platform.github({"file", "put", "a.json", "-R", "nobody/nothing", "--from", "one.json", "-m", "m", "--json"}, dir);
+        expect(fatal(e2e::exited(gone, 7))) << show(gone);
+    };
+
     "api --input sends the file as the body: the plan counts its bytes, and the platform receives them"_test = [&] {
         if (platform.base.empty()) skip(platform.why_not());
         const auto dir = platform.dir("api-input");
@@ -572,6 +649,195 @@ E2E replay{"replay", [] {
         const std::string got((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
         expect(eq(got, payload));
         expect(eq(mentions(to_file, token), false));
+    };
+
+    "pr update-branch asks the platform to bring the head up to date and answers requested (202, the push comes after); --expect-head is the platform's guard; platforms that cannot say why (gitany#25 #3)"_test = [&] {
+        if (platform.base.empty()) skip(platform.why_not());
+        const auto dir = platform.dir("pr-update");
+        auto plan = platform.github({"pr", "update-branch", "12", "-R", "o/r", "--expect-head", std::string(40, 'c'), "--dry-run", "--json"}, dir);
+        expect(fatal(e2e::succeeded(plan))) << show(plan);
+        auto done = platform.github({"pr", "update-branch", "12", "-R", "o/r", "--expect-head", std::string(40, 'c'), "--json"}, dir);
+        expect(fatal(e2e::succeeded(done))) << show(done);
+        expect(eq(document(done)["data"]["action"], "requested")) << show(done);
+        expect(eq(document(done)["data"]["number"], "12"));
+        nlohmann::json put;
+        for (const auto& r : platform.requests())
+            if (r["method"] == "PUT" && r["path"].get<std::string>().ends_with("/pulls/12/update-branch")) put = r;
+        expect(fatal(put.contains("json") && put["json"].is_object())) << "the request was sent";
+        expect(eq(put["json"].value("expected_head_sha", std::string{}), std::string(40, 'c'))) << put.dump();
+        auto bare = platform.github({"pr", "update-branch", "12", "-R", "o/r", "--json"}, dir);
+        expect(fatal(e2e::succeeded(bare))) << show(bare);
+        auto moved = platform.github({"pr", "update-branch", "12", "-R", "o/r", "--expect-head", std::string(40, 'f'), "--json"}, dir);
+        expect(fatal(!e2e::succeeded(moved))) << "the platform refuses a head that is not the one named: " << show(moved);
+        auto gl = platform.gitlab({"pr", "update-branch", "3", "-R", "o/r", "--json"}, dir);
+        expect(fatal(e2e::exited(gl, 2))) << show(gl);
+        expect(mentions(gl, "rebases the source branch onto the target")) << "the reason is the platform's own fact";
+        auto gc = platform.gitcode({"pr", "update-branch", "3", "-R", "o/r", "--json"}, dir);
+        expect(fatal(e2e::exited(gc, 2))) << show(gc);
+        expect(eq(document(gc)["error"]["kind"], "unsupported"));
+    };
+
+    "run job-logs reads one job's log as raw bytes through the signed hop, without the credential; a platform with no byte stream says why (gitany#25 #4)"_test = [&] {
+        if (platform.base.empty()) skip(platform.why_not());
+        const auto dir = platform.dir("job-logs");
+        const auto before = platform.requests().size();
+        auto logs = platform.github({"run", "job-logs", "5151", "-R", "o/r"}, dir);
+        expect(fatal(e2e::succeeded(logs))) << show(logs);
+        expect(logs.out.starts_with("log line one\nlog line two\n")) << logs.out << " — the bytes of the job, no envelope";
+        expect(eq(mentions(logs, token), false)) << "a log is where a credential is echoed back: it crosses the sanitizer";
+        const auto log = platform.requests();
+        bool asked = false;
+        for (std::size_t i = before; i < log.size(); ++i) {
+            const auto path = log[i]["path"].get<std::string>();
+            if (path.ends_with("/actions/jobs/5151/logs")) asked = true;
+            if (path.starts_with("/log/")) expect(eq(log[i]["authorization"].is_null(), true)) << "the signed hop carried no credential: " << log[i].dump();
+        }
+        expect(eq(asked, true)) << "the job's own route was read, not the run's";
+        auto gc = platform.gitcode({"run", "job-logs", "5151", "-R", "o/r", "--json"}, dir);
+        expect(fatal(e2e::exited(gc, 2))) << show(gc);
+        expect(mentions(gc, "POST query answering JSON")) << show(gc);
+    };
+
+    "pr get says where a push goes — the base's commit, the head's repository, whether maintainers may push — and a list says what it knows and nothing more (gitany#25 #5)"_test = [&] {
+        if (platform.base.empty()) skip(platform.why_not());
+        const auto dir = platform.dir("pr-shape");
+        auto own = platform.github({"pr", "get", "12", "-R", "o/r", "--json"}, dir);
+        expect(fatal(e2e::succeeded(own))) << show(own);
+        expect(eq(document(own)["data"]["base_sha"], std::string(40, 'b'))) << show(own);
+        expect(eq(document(own)["data"]["head_repo"], "o/r"));
+        expect(eq(document(own)["data"]["maintainer_can_modify"], false));
+        auto fork = platform.github({"pr", "get", "24", "-R", "o/r", "--json"}, dir);
+        expect(fatal(e2e::succeeded(fork))) << show(fork);
+        expect(eq(document(fork)["data"]["head_repo"], "fork/r")) << "a fork's, not the base's";
+        expect(eq(document(fork)["data"]["maintainer_can_modify"], true));
+        auto list = platform.github({"pr", "list", "-R", "o/r", "--json"}, dir);
+        expect(fatal(e2e::succeeded(list))) << show(list);
+        expect(eq(document(list)["data"][0]["base_sha"], std::string(40, 'b')));
+        expect(eq(document(list)["data"][0]["head_repo"], "o/r"));
+        expect(eq(document(list)["data"][0]["maintainer_can_modify"].is_null(), true)) << "a list does not state it: null, never false";
+        expect(eq(document(list)["data"][0]["merge_state"].is_null(), true)) << "nor its mergeability";
+    };
+
+    "pr get --wait-mergeable reads again until the platform has computed its verdict; a verdict that never comes is the last read and a degradation, not an error; a merged pull request is not waited for (gitany#25 #6)"_test = [&] {
+        if (platform.base.empty()) skip(platform.why_not());
+        const auto dir = platform.dir("pr-wait");
+        const auto reads = [&](std::string_view number) {
+            std::size_t n = 0;
+            for (const auto& r : platform.requests())
+                if (r["method"] == "GET" && r["path"].get<std::string>().ends_with(std::format("/pulls/{}", number))) ++n;
+            return n;
+        };
+        auto once = platform.github({"pr", "get", "26", "-R", "o/r", "--json"}, dir);
+        expect(fatal(e2e::succeeded(once))) << show(once);
+        expect(eq(document(once)["data"]["merge_state"], "unknown")) << "GitHub computes it on a first read and says unknown meanwhile";
+        const auto before = reads("22");
+        auto waited = platform.github({"pr", "get", "22", "-R", "o/r", "--wait-mergeable", "30", "--json"}, dir);
+        expect(fatal(e2e::succeeded(waited))) << show(waited);
+        expect(eq(document(waited)["data"]["merge_state"], "clean")) << show(waited);
+        expect(eq(reads("22") - before, std::size_t{2})) << "the first read and one more, until it settled";
+        expect(eq(mentions(waited, "still unknown"), false)) << show(waited);
+        auto never = platform.github({"pr", "get", "27", "-R", "o/r", "--wait-mergeable", "1", "--json"}, dir);
+        expect(fatal(e2e::succeeded(never))) << show(never);
+        expect(eq(document(never)["data"]["merge_state"], "unknown"));
+        expect(mentions(never, "still unknown after 1s")) << "the last read is the answer, and it says it is not final";
+        const auto merged_before = reads("23");
+        auto merged = platform.github({"pr", "get", "23", "-R", "o/r", "--wait-mergeable", "30", "--json"}, dir);
+        expect(fatal(e2e::succeeded(merged))) << show(merged);
+        expect(eq(reads("23") - merged_before, std::size_t{1})) << "unknown is all github says of a merged one: no wait";
+        auto bad = platform.github({"pr", "get", "12", "-R", "o/r", "--wait-mergeable", "soon", "--json"}, dir);
+        expect(fatal(e2e::exited(bad, 2))) << show(bad);
+        const auto asked = platform.requests().size();
+        auto none = platform.gitcode({"pr", "get", "12", "-R", "o/r", "--wait-mergeable", "5", "--json"}, dir);
+        expect(fatal(e2e::exited(none, 2))) << show(none);
+        expect(eq(platform.requests().size(), asked)) << "refused by name before anything was read";
+        expect(mentions(none, "states no mergeability")) << show(none);
+    };
+
+    "pr merge: blocked and behind stop at the gate unless --admin lets the platform decide; a draft, a conflict and a moved head stay refused; --wait-mergeable works (gitany#25 #1 #6)"_test = [&] {
+        if (platform.base.empty()) skip(platform.why_not());
+        const auto dir = platform.dir("pr-admin");
+        const auto merged_ = [&](std::size_t from, std::string_view number) {
+            const auto log = platform.requests(); // by value: one copy, not a reference into a temporary
+            for (std::size_t i = from; i < log.size(); ++i) {
+                const auto& r = log[i];
+                if (r["method"] == "PUT" && r["path"].get<std::string>().ends_with(std::format("/pulls/{}/merge", number))) return true;
+            }
+            return false;
+        };
+        // without --admin: refused by the gate, nothing sent, and the remedy names the way through
+        auto from = platform.requests().size();
+        auto blocked = platform.github({"pr", "merge", "20", "-R", "o/r", "--yes", "--json"}, dir);
+        expect(fatal(e2e::exited(blocked, 8))) << show(blocked);
+        expect(mentions(blocked, "--admin")) << show(blocked);
+        expect(eq(merged_(from, "20"), false)) << "the merge was not sent";
+        // with --admin and an account the rules do not let through: the request goes, the platform refuses
+        from = platform.requests().size();
+        auto refused = platform.github({"pr", "merge", "20", "-R", "o/r", "--admin", "--yes", "--json"}, dir);
+        expect(fatal(e2e::exited(refused, 5))) << show(refused);
+        expect(eq(merged_(from, "20"), true)) << "the platform was asked, which is what --admin is for";
+        expect(mentions(refused, "admin: merging past the platform's 'blocked' verdict")) << "the bypass is a degradation";
+        // with an account it lets through: merged, and --expect-head is the platform's guard too
+        const std::string admin = "ADMIN" + std::string(27, 'A');
+        for (const std::string number : {"20", "21"}) {
+            auto done = platform.github({"pr", "merge", number, "-R", "o/r", "--admin", "--expect-head", std::string(40, 'c'), "--yes", "--json"}, dir,
+                                        {{"GITANY_TOKEN_GITHUB", admin}});
+            expect(fatal(e2e::succeeded(done))) << show(done);
+            expect(eq(document(done)["data"]["action"], "merged")) << show(done);
+        }
+        const auto log = platform.requests(); // a copy: requests() returns the log by value
+        nlohmann::json put;
+        for (const auto& r : log)
+            if (r["method"] == "PUT" && r["path"].get<std::string>().ends_with("/pulls/21/merge")) put = r;
+        expect(fatal(put.contains("json") && put["json"].is_object())) << "the merge's body was logged";
+        expect(eq(put["json"].value("sha", std::string{}), std::string(40, 'c'))) << "--expect-head reached the platform as `sha`: " << put.dump();
+        // what no account can merge stays refused, --admin or not
+        for (const auto& [number, why] : {std::pair<std::string, std::string>{"25", "conflicts"}, {"24", "is a draft"}, {"23", "already merged"}}) {
+            from = platform.requests().size();
+            auto no = platform.github({"pr", "merge", number, "-R", "o/r", "--admin", "--yes", "--json"}, dir, {{"GITANY_TOKEN_GITHUB", admin}});
+            expect(fatal(e2e::exited(no, 8))) << show(no);
+            expect(mentions(no, why)) << number << ": " << show(no);
+            expect(eq(merged_(from, number), false)) << number << ": nothing was sent";
+        }
+        from = platform.requests().size();
+        auto moved = platform.github({"pr", "merge", "20", "-R", "o/r", "--admin", "--expect-head", std::string(40, 'f'), "--yes", "--json"}, dir, {{"GITANY_TOKEN_GITHUB", admin}});
+        expect(fatal(e2e::exited(moved, 8))) << show(moved);
+        expect(eq(merged_(from, "20"), false)) << "a head that moved merges nothing";
+        // a platform it was not measured on refuses it by name, before any request
+        from = platform.requests().size();
+        auto gc = platform.gitcode({"pr", "merge", "12", "-R", "o/r", "--admin", "--yes", "--json"}, dir);
+        expect(fatal(e2e::exited(gc, 2))) << show(gc);
+        expect(mentions(gc, "carries no --admin for pr.merge")) << show(gc);
+        expect(eq(platform.requests().size(), from)) << "nothing was sent";
+        // --wait-mergeable: refused by name on every real run in 2026.12.4.1; it waits for the verdict now
+        auto waited = platform.github({"pr", "merge", "29", "-R", "o/r", "--wait-mergeable", "30", "--yes", "--json"}, dir);
+        expect(fatal(e2e::succeeded(waited))) << show(waited);
+        expect(eq(document(waited)["data"]["action"], "merged")) << show(waited);
+        auto fast = platform.github({"pr", "merge", "28", "-R", "o/r", "--yes", "--json"}, dir);
+        expect(fatal(e2e::exited(fast, 8))) << show(fast);
+        expect(mentions(fast, "--wait-mergeable 10")) << "an unknown verdict is refused with the way to wait";
+    };
+
+    "api: a 2xx that carries no body succeeded — data is null in every format, not 'not JSON' (a dispatch answers 204; gitany#25 #12)"_test = [&] {
+        if (platform.base.empty()) skip(platform.why_not());
+        const auto dir = platform.dir("api-204");
+        const char* dispatch = "repos/o/r/actions/workflows/release.yml/dispatches";
+        auto json = platform.github({"api", "-X", "POST", dispatch, "-f", "ref=main", "--json"}, dir);
+        expect(fatal(e2e::succeeded(json))) << show(json);
+        expect(eq(document(json)["ok"], true)) << show(json);
+        expect(eq(document(json)["data"].is_null(), true)) << show(json);
+        expect(eq(mentions(json, "not JSON"), false)) << show(json);
+        auto nd = platform.github({"api", "-X", "POST", dispatch, "-f", "ref=main", "--output-format", "ndjson"}, dir);
+        expect(fatal(e2e::succeeded(nd))) << show(nd);
+        expect(eq(mentions(nd, "not JSON"), false)) << show(nd);
+        auto human = platform.github({"api", "-X", "POST", dispatch, "-f", "ref=main"}, dir);
+        expect(fatal(e2e::succeeded(human))) << show(human);
+        expect(eq(mentions(human, "not JSON"), false)) << show(human);
+        auto raw = platform.github({"api", "-X", "POST", dispatch, "-f", "ref=main", "--output-format", "raw"}, dir);
+        expect(fatal(e2e::succeeded(raw))) << show(raw);
+        expect(eq(raw.out.find_first_not_of(" \t\r\n") == std::string::npos, true)) << "raw: zero bytes for a body of zero bytes: " << raw.out;
+        // a non-2xx is still what it was: classified, not read as an empty success
+        auto refused = platform.github({"api", "-X", "POST", "repos/o/r/actions/workflows/nope.yml/dispatches", "--json"}, dir);
+        expect(eq(document(refused)["ok"], false)) << show(refused);
     };
 
     "mirror --verify only reads: the release must exist, each asset match; a listed asset that answers 404 is not_found, never a mismatch"_test = [&] {
@@ -1871,8 +2137,9 @@ fields = [{{ to = "id", from = "/id", conv = "id" }}, {{ to = "tag", from = "/ta
             return it != d.end() ? *it : nlohmann::json();
         };
         // the options that never shape a request: what a create does when the object exists;
-        // --expect-head is read by the merge's own flow (the pull request first), never sent
-        static const std::set<std::string, std::less<>> control{"on-exists", "expect-head"};
+        // --expect-head, --admin and --wait-mergeable are read by the merge's own flow (the pull request
+        // first): they change what is sent, not the request's fields — their own cases state how
+        static const std::set<std::string, std::less<>> control{"on-exists", "expect-head", "admin", "wait-mergeable"};
         // a value for each argument and option, by name
         const auto sample = [](std::string_view name) -> std::string {
             if (name == "tag") return "v9";

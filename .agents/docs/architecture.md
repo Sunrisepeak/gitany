@@ -36,6 +36,9 @@ alias 只展开为 gitany 的参数;GraphQL 透传、响应缓存、模板语言
 5. **凭据不越界。** token 结构上只能到达所属账号的 (platform, host);请求体不含 token 值。
 6. **不确定即说明。** 非幂等请求传输失败记为 `uncertain`,不盲重试,给出核对命令。
 7. **未实测不写事实。** 平台形状以探针或已发出的请求为准;未核实的动词以事实拒绝,不近似。
+8. **预检是预测,不是裁决。** 本地的门只拒绝"任何账号都做不到"的事(已合并、已关闭、草稿、冲突、头已移动);依账号
+   而异的结论(`blocked`、`behind`)是平台对一个普通调用者的预测,交给平台裁决,并给出越过的开关;越过是降级,记入
+   `meta.degradations`(§4.4)。
 
 ### 1.4 术语
 
@@ -125,10 +128,10 @@ flowchart LR
 | `release` | list · create · get(`--latest`)· edit · delete |
 | `asset` | upload(`--replace` · `--no-backup`)· verify · list · download · delete |
 | `file` | get(`--ref` · `-o`)· put(`--from` · `-m` · `--branch` · `--expect-sha`):仓库里的一个文件,经平台的 contents 路由读写,不 clone |
-| `pr` | list · get · create · edit · comment · comments · labels · merge · close · reopen · files · reviews |
+| `pr` | list · get(`--wait-mergeable`)· create · edit · comment · comments · labels · merge(`--expect-head` · `--wait-mergeable` · `--admin`)· update-branch(`--expect-head`)· close · reopen · files · reviews |
 | `issue` | list(`--label`)· get · create · edit · comment · comments · close · reopen |
 | `label` · `milestone` | list;`label` 另有 create · delete |
-| `run` | list(`--workflow` · `--branch` · `--sha` · `--event`)· view · watch(§7.7)· jobs · cancel · retry(`--failed`)· logs · artifacts · download(`-n` · `-D`) |
+| `run` | list(`--workflow` · `--branch` · `--sha` · `--event`)· view · watch(§7.7)· jobs · cancel · retry(`--failed`)· logs · job-logs · artifacts · download(`-n` · `-D`) |
 | `workflow` | list · start |
 | `search` | repo · issue · pr · code |
 | `mirror` | `--plan <file>`(Flow,§7.6);`--verify` 只读 |
@@ -161,12 +164,17 @@ flowchart LR
 至少两个内置平台有真实的 API;动词能落在 `noun.verb` 与声明式行上。否则留在 `api`。
 
 **CI 执行与搜索的输出。** `run = { id, workflow, status, conclusion, branch, sha, url, created_at, duration_s }`,
-`status ∈ queued | running | done`,`conclusion ∈ success | failure | cancelled | skipped | none`;
+`status ∈ queued | running | done`(run 自己的阶段,不是某个 job 的),`conclusion` 是平台说的词(GitHub 原样:success、
+failure、cancelled、skipped、neutral、timed_out、action_required、stale、startup_failure;GitLab 与 GitCode 经 `result_word`
+折成 success、failure、cancelled、skipped、timed_out),`none` 表示平台没有说(2026-12-05 起这样写,此前写成封闭集,与实现
+不一致);
 `artifact = { name, size, url }`;搜索的命中是 `{ kind, id, title, repo, path, url, updated_at }`,`search` 跨仓库,
 `-R` 不约束它。命中所处的位置是各平台的行自己的事实:GitHub 的搜索答一个对象
 `{ total_count, incomplete_results, items }`,行从 `items` 取;GitLab 与 GitCode 答数组(GitCode 于
 2026-12-03 以凭据探测,`search/code` 答 404)。假平台的形状必须与探测一致,否则 e2e 证明不了行读得对。
-`run logs` 是原始的字节流,到 stdout 或 `--output`,不走信封。
+`run logs` 与 `run job-logs` 是原始的字节流,到 stdout 或 `--output`,不走信封;job 日志是独立的动词(op `job_logs`),因为支持按
+op 声明(§4.3):GitLab 已把 `run.logs` 声明为不支持("流水线本身没有日志"),而 job 的日志是它能提供的。GitHub 的 run 级日志是归档
+(zip),job 级是文本,都经 302 到签名地址,带凭据的第一跳不跟随,字节不带凭据读取(§8.2)。
 `job = { id, name, status, conclusion, started_at, completed_at, url }`(`run view` 的 `jobs`、`run jobs`);
 `check = { name, status, conclusion, url, started_at, completed_at }`(`commit checks`:GitHub 先列 check runs,
 再列 commit statuses)。2026-12-03 实测:GitHub 的 `actions/runs/{id}/jobs`、`commits/{ref}/check-runs` 与
@@ -216,6 +224,8 @@ GitCode 的 actions API 在 `/api/v8`(v5 的 base 之外):`actions/runs`、`runs
   编码。
 - `-F` 按类型解析(`true`、数字、`[…]`、`{…}`、`@path`、`@-`;其余为字符串),`-f` 是原样的字符串;GET 与 DELETE 的
   字段进 query,其它方法进 JSON 体。
+- 2xx 且没有体(`repository_dispatch` 答 204)是成功,`data` 为 `null`,各输出格式一致;状态码用 `--include` 看。类型化动词对空体的
+  确认一直如此(`core::parse`)。
 - 安全的边界与资源的动词完全相同(§8)。
 
 ### 3.5 别名与补全
@@ -247,6 +257,7 @@ alias 只展开为 gitany 的参数,不经过 shell。补全由命令树生成�
 | `vars` · `when` | 派生的变量;行级的条件(`"owner"`、`"!owner"`、`"method=squash"`、`"!method=squash"`),同一动词可有多行 |
 | `body_fields` · `body_arrays` · `body_pairs` · `state_map` | 只写给出了的字段;逗号拆成数组;`key=value` 的项拆成对象(手动启动的 inputs);写方向的状态词表 |
 | `stamp` · `needs_repo` | 把一个值盖进每个命中;动词是否跨仓库 |
+| `page_size` | 该路由能服务的最大页(1–100),低于 core 默认的 100 时才写:GitCode 的搜索是 50,51 起答 400(2026-12-05 实测);core 按它整页读取再裁剪;平台文件同名 |
 | `steps` | 多步动词(§4.4) |
 
 - 未给出的选项不出现在请求体里,用平台的默认,不写死任何值。
@@ -281,7 +292,8 @@ alias 只展开为 gitany 的参数,不经过 shell。补全由命令树生成�
 - 选项的取值同样是数据(`ValuesDecl`):`pr merge --method` 的词是 gitany 的词表;一个平台只服务其中几个时,在分区里
   声明它服务的词与理由,其余的词在发请求之前被拒,消息与"没有这个字段"同一种写法
   (`carries no --method for pr.merge with 'rebase'`)。GitLab 没有 rebase 合并,Gitee、GitCode 的合并行只写一种方式
-  (未实测:合并是终态),都这样声明;没声明的平台服务选项词表里的每一个词。
+  (未实测:合并是终态),都这样声明;没声明的平台服务选项词表里的每一个词。`values` 为空表示该平台对这个选项一个词都不服务:
+  没有词可给的开关(`pr merge --admin`)在没有实测过绕过的平台(GitLab、Gitee、GitCode)被按名拒绝,带理由。
 
 ### 4.4 多步动词
 
@@ -292,7 +304,15 @@ alias 只展开为 gitany 的参数,不经过 shell。补全由命令树生成�
 - 四个内置平台的资产上传都是 `steps`:GitHub 取 `upload_url` 后向 `uploads.github.com` 带凭据 PUT;GitLab 以
   multipart 上传到 `uploads` 后建 asset link;Gitee 是 `attach_files` 的 multipart;GitCode 取预签名的 URL 后不带凭据 PUT。
 - `delete` 一律先取后删,不存在的对象被报告。`tag` 与 `branch` 的 `create` 先把 `--ref` 解析成 commit id。
-- `pr merge --expect-head <sha>` 先读后写:头提交不是给定的那个就以 8 退出,只留下一次读,什么都不合并。
+- `pr merge` 先读后写,读之后的门是 `core::merge_gate`(纯函数,表驱动测试):已合并、已关闭、草稿、冲突、`--expect-head`
+  不符都以 8 退出,只留下一次读,什么都不合并。`blocked`、`behind` 是平台对普通调用者的预测(原则 8):`--admin` 让这两个结论通过,
+  请求照发,由平台对这个账号裁决,越过记入 `meta.degradations`;草稿、冲突、已关闭或已合并、头已移动仍被拒——没有任何账号能合并它们。
+  `unknown`(平台还没算出可合并性)按 `--wait-mergeable S` 每 2 s 重读(`core::settle_mergeable`),只等 open 的请求:GitHub 对已合并的
+  永远答 `unknown`(2026-12-05 实测)。`pr get --wait-mergeable` 用同一个函数,期限到了不是错误:最后一次读是答案,加一条降级。
+  GitHub 的合并还把 `--expect-head` 作为 `sha` 发给平台,读与写之间的窗口由平台以 409 关闭。
+- `pr update-branch <n> [--expect-head <sha>]`:GitHub 的 `PUT …/update-branch`,体里只有 `expected_head_sha`;答 202,推送发生在答案之后,
+  所以动作是 `requested`,新的头用 `pr get` 读。GitLab 的 rebase 是另一种操作(变基而非把 base 合入),声明 `unsupported`;Gitee、
+  GitCode 未测,声明 `planned`。
 - `asset verify` 是 core 的逻辑:计算摘要、比对;平台只声明是否报远端的哈希与哈希的位置。
 
 ### 4.5 平台文件
@@ -329,8 +349,9 @@ alias 只展开为 gitany 的参数,不经过 shell。补全由命令树生成�
 - 键名是 snake_case;`gitany.v1` 内只做加性的变更,改名或改语义时开 `gitany.v2`。
 - `ndjson`:零或多行 `{"type":"item","data":{…}}`,最后恰好一行 `{"type":"end",…}`;边翻页边输出。
 - `--fields`:投影来自每个资源的字段表,`base` 字段默认输出,`expand` 字段显式点名才请求;人类的列读同一张表。
-- `--jq`:作用于整个信封的 jq 子集,路径、管道、构造、`select`、`map`、`length`、`keys`、`//`、比较与算术、
-  `@text`、`@json`;价值在 `ndjson` 的边产边滤。
+- `--jq`:作用于整个信封的 jq 子集,路径、切片(`.[a:b]` · `.[a:]` · `.[:b]`,数组与字符串,字符串按码点)、管道、构造、`select`、
+  `map`、`length`、`keys`、`//`、比较与算术、`@text`、`@json`;价值在 `ndjson` 的边产边滤。标识符是字符串、量是数字,`gitany.v1`
+  不改任何字段的类型,要换类型用 `tonumber`(契约的"读一份文档")。
 - 人类的输出由同一张字段表渲染,不是契约。`raw` 的字节流(`run logs`、`auth token`、`api --output-format raw`)
   不走信封。
 
@@ -470,7 +491,10 @@ worker 在该作用域的 Slot 里选下一个可用的,即 ready 且令牌桶�
 
 ### 7.4 重试与故障隔离
 
-408、5xx、传输失败:幂等的 Job(GET、HEAD)在同一 Slot 重试至多 3 次,退避 0.5 s · 2ⁿ 加 jitter,尊重 `Retry-After`;
+408、5xx、传输失败:幂等的 Job(GET、HEAD)在同一 Slot 重试至多 3 次,退避 0.5 s · 2ⁿ 加 jitter,尊重 `Retry-After`。
+**读到一半的应答**(`body_complete` 为假,2026-12-05 起)同样重试,但只对 GET:写的应答已经到了,写多半已生效,再发一次会把被截断的
+成功换成掩盖它的 404 或 405(PUT、DELETE 在"发送失败"时按幂等重试,在"应答到了"时不重试)。重试事件带原因,读到一半的写明已读与声明的
+字节数,用尽后仍是 `truncated response`(5);
 非幂等的 Job 不重试。重试只在传输层做一层,池的冷却是另一层。传输每线程一个 `HttpClient` 的实例;代理、`NO_PROXY`
 与代理认证见 §8.2。
 
@@ -534,7 +558,15 @@ GitCode、Gitee 的读返回同一形状(`sha` 是 git 的 blob id,`content` 是
 
 - `put` 不带 `--expect-sha` 时只创建:同样的字节是 `unchanged`(不提交),不同的字节是冲突(8),remedy 给出当前的
   sha。带 `--expect-sha` 时先读,不在该 sha 即冲突;写入被拒绝后再读一次,文件已变化即冲突,不猜测 400 的含义。
-- 本地的 blob id 用 SHA-1(`"blob <size>\0"` 加字节)计算,与平台给出的 sha 比较。
+- 本地的 blob id 用 SHA-1(`"blob <size>\0"` 加字节)计算,与平台给出的 sha 比较。读到的字节不是平台所说的那个 blob 就以 6 退出
+  (`file get` 的内联内容与 raw 读取都查;40 位以外的哈希不比):读空、读短从静默变成响应。
+- 超过 1 MB 的文件,平台只描述不携带(GitHub 答 `encoding: none`、空 `content`、真实的 `size` 与 `sha`,2026-12-05 在 14.5 MB 的文件上
+  实测;此前 gitany 把它读成 0 字节)。`size` 取平台所说;没有 `-o` 时 `text` 为 null 并记一条降级(写明字节数);有 `-o` 时以 raw 媒体类型
+  再读一次(GitHub 分区的 `file_get` 的 `when = "raw"` 行,上限 100 MB),核对 blob id 后写出。带凭据的读取整体进内存——传输只对无凭据的
+  跳转流式(§7.8),所以 100 MB 的平台上限同时是内存的上限。经 raw 路由整体读到的字节超过 1 MiB 时 `text` 为 null(平台自己内联携带的,照旧给 `text`)。
+- `put` 被拒绝并答 404 时,再读一次仓库:读得到就是"仓库在,这个账号不能经 contents 路由写它"——`kind: auth`(3),`http: 404`,
+  平台自己的备注进 remedy(GitHub:别人的 fork 不能经此路由写,即使 PR 允许维护者编辑,用 git push);读不到仍是 7。备注是平台事实
+  (`Backend::contents_write_note`),`core` 不带平台词。
 - 路径按段编码,`..`、`.`、开头的 `/`、反斜杠与控制字符在发送之前拒绝。
 - GitLab 的 `repository/files/:path` 是另一种形状,尚未在实例上测量,声明为 planned。
 
@@ -705,3 +737,8 @@ xim-pkgindex 当前的版本,账号是只在该 step 上设置的 `GITANY_TOKEN_
 | 配置与平台文件的保存是临时文件加 rename | 并行的读者不读半截 |
 | 历史是类型化的白名单 | 结构性的保证,不靠事后的清洗 |
 | vault 的代际标记按记录,选择器由 nonce 与密钥派生 | 不耦合上游 token 的长度;同一条 token 两次写入的字节不同 |
+| `--admin` 只让 `blocked`、`behind` 通过,并记为降级 | 草稿、冲突、已合并、已关闭没有任何账号能合并,早拒绝仍然对;依账号而异的结论才交给平台(原则 8) |
+| job 日志是 `run job-logs`,不是 `run logs --job` | 支持按 op 声明:GitLab 的 `run.logs` 不支持而 job 日志可支持;一个 flag 切换 op 要 cli 里的分派 |
+| 标识符是字符串、量是数字,v1 不改字段类型 | 64 位 id 作为数字丢位;改类型是非加性变更;`tonumber` 在用的地方换 |
+| 读到一半的应答按传输失败重试,而不是调小页 | 截断与页大小的关系未证实;重试是对的层,事件里的字节数是下一次定位的证据 |
+| `file get` 核对 blob id | 读空、读短的一整类缺陷从静默变成响应 |

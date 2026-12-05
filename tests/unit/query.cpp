@@ -96,13 +96,46 @@ UTest query_suite{"query", [] {
         expect(eq(run(".[]", "null"), std::string("")));
     };
 
-    "slices are outside the subset"_test = [] {
-        const Error e = compile_error(".[2:]");
-        expect(eq(e.code, ErrCode::Usage));
-        expect(contains(e.message, "unexpected ':' at column 4")) << e.message;
-        expect(contains(e.message, "slices")) << e.message;
-        expect(!q::compile(".[:2]"));
-        expect(!q::compile(".a[1:2]"));
+    // gitany#25, #15: `.data[0:8]` needed a second tool. The subset reads a slice as jq does.
+    "a slice cuts an array: either end may be left out, a negative one counts from the end, what is outside is cut off (gitany#25 #15)"_test = [] {
+        const std::string five = "[1,2,3,4,5]";
+        expect(eq(run(".[1:3]", five), std::string("[2,3]")));
+        expect(eq(run(".[2:]", five), std::string("[3,4,5]")));
+        expect(eq(run(".[:2]", five), std::string("[1,2]")));
+        expect(eq(run(".[-2:]", five), std::string("[4,5]")));
+        expect(eq(run(".[:-1]", five), std::string("[1,2,3,4]")));
+        expect(eq(run(".[-10:2]", five), std::string("[1,2]"))) << "a start before the beginning is the beginning";
+        expect(eq(run(".[3:99]", five), std::string("[4,5]"))) << "an end past the end is the end";
+        expect(eq(run(".[10:]", five), std::string("[]")));
+        expect(eq(run(".[3:1]", five), std::string("[]"))) << "an end before the start is empty, not an error";
+        expect(eq(run(".[1.2:3.5]", five), std::string("[2,3,4]"))) << "a fraction rounds outward: the start down, the end up";
+        expect(eq(run(".[0:0]", five), std::string("[]")));
+        expect(eq(run(".[1:3]", "null"), std::string("null"))) << "null is null, as an index of null is";
+    };
+
+    "a slice cuts a string at code points, and composes with the rest of the language"_test = [] {
+        expect(eq(run(".[1:3]", R"("abcdef")"), std::string("bc")));
+        expect(eq(run(".[1:3]", R"("héllo")"), std::string("él"))) << "code points, not bytes";
+        expect(eq(run(".[-2:]", R"("héllo")"), std::string("lo")));
+        expect(eq(run(".data[0:2]", R"({"data":[{"n":"1"},{"n":"2"},{"n":"3"}]})"), std::string(R"([{"n":"1"},{"n":"2"}])")));
+        expect(eq(run("[.[] | .[0:1]]", R"([[1,2],[3,4]])"), std::string("[[1],[3]]")));
+        expect(eq(run(".[(1):(1+2)]", "[1,2,3,4]"), std::string("[2,3]"))) << "an end is any expression";
+        expect(eq(run("[.[:2][] | . * 10]", "[1,2,3]"), std::string("[10,20]")));
+        expect(eq(run(".a[1:2]?", R"({"a":5})"), std::string(""))) << "a slice is guarded by ? as an index is: the step it ends, not the ones before";
+    };
+
+    "a slice of what cannot be sliced, or by what is not a number, says so"_test = [] {
+        const auto fails = [](std::string_view expr, std::string_view input, std::string_view says) {
+            const Error e = eval_error(expr, input);
+            expect(contains(e.message, says)) << expr << ": " << e.message;
+        };
+        fails(".[1:2]", R"({"a":1})", "Cannot index object with object");
+        fails(".[1:2]", "5", "Cannot index number with object");
+        fails(R"(.["a":2])", "[1,2,3]", "must be numbers");
+        // jq has no `.[:]` either: a slice names an end
+        const Error none = compile_error(".[:]");
+        expect(eq(none.code, ErrCode::Usage));
+        expect(contains(none.message, "names at least one end")) << none.message;
     };
 
     "indexing out of range, negatively and on null yields null"_test = [] {

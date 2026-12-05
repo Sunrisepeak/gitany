@@ -115,7 +115,7 @@ jobs:
       - name: Test (unit, cli e2e, TLS threat replay against the fake platform)
         run: |
           set -o pipefail
-          mcpp test $TARGET 2>&1 | tee ci-test.log
+          mcpp test $TARGET --timeout 900 2>&1 | tee ci-test.log
 
       # A skipped case is a case nobody ran, and a leg with one is not green:
       # the private-CA replay once turned a leg green on macOS by skipping when
@@ -134,7 +134,7 @@ jobs:
           fi
           if [ "$total" -ne "$clean" ]; then
             # which cases, and why: the records of one more run, as data
-            mcpp test $TARGET --message-format json > ci-test.ndjson 2>/dev/null || true
+            mcpp test $TARGET --timeout 900 --message-format json > ci-test.ndjson 2>/dev/null || true
             skips=$(grep -ac '"status":"skip"' ci-test.ndjson || true)
             echo "::error title=ci::a test run skipped ${skips} case(s); every leg runs every case"
             grep -aE "$summary" ci-test.log || true

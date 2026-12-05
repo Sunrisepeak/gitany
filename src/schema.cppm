@@ -117,6 +117,7 @@ inline constexpr Opt expect_sha_opt{"expect-sha", '\0', "sha", "replace the file
 inline constexpr Opt interval_opt{"interval", '\0', "SECONDS", "seconds between two reads of the run (default 10)", {}};
 inline constexpr Opt exit_status_flag{"exit-status", '\0', "", "a run that did not succeed exits 5 (the answer is the run either way)", {}, false, true};
 inline constexpr Opt wait_mergeable_opt{"wait-mergeable", '\0', "SECONDS", "wait this long for the platform to compute mergeability (0: one read, no wait)", {}};
+inline constexpr Opt admin_flag{"admin", '\0', "", "send the merge although the platform says blocked or behind: the platform decides for this account (an administrator a ruleset lets through); a draft, a conflict or a moved head is still refused", {}, false, true};
 
 // The options a verb cannot run without: refused before any request, named.
 inline constexpr Opt title_req_opt{"title", 't', "text", "the title", {}, true};
@@ -175,7 +176,10 @@ inline constexpr std::array issue_create_opts{title_req_opt, body_opt, body_file
 inline constexpr std::array edit_opts{title_opt, body_opt, body_file_opt};
 inline constexpr std::array comment_opts{body_opt, body_file_opt};
 inline constexpr std::array labels_opt_only{labels_opt};
-inline constexpr std::array pr_merge_opts{method_opt, expect_head_opt, subject_opt, body_opt, wait_mergeable_opt};
+inline constexpr std::array pr_merge_opts{method_opt, expect_head_opt, subject_opt, body_opt, wait_mergeable_opt, admin_flag};
+inline constexpr std::array pr_get_opts{wait_mergeable_opt};
+inline constexpr Opt update_expect_head_opt{"expect-head", '\0', "sha", "update only while the head is this commit: a head that moved is refused by the platform, nothing is pushed"};
+inline constexpr std::array pr_update_branch_opts{update_expect_head_opt};
 inline constexpr std::array label_create_opts{color_opt, description_opt};
 inline constexpr std::array max_pages_opt_only{max_pages_opt};
 inline constexpr std::array run_list_opts{workflow_opt, branch_opt, sha_opt, event_opt, limit_opt, page_opt};
@@ -239,13 +243,15 @@ inline constexpr std::array asset_verbs{
 
 inline constexpr std::array pr_verbs{
     Verb{"list", backend::Op::pr_list, "the pull requests", "pr[]", Flow::op, false, false, true, none_arg, state_list_opts},
-    Verb{"get", backend::Op::pr_get, "the pull request by its number", "pr", Flow::op, false, false, true, number_arg_only, none_opt},
+    Verb{"get", backend::Op::pr_get, "the pull request by its number (--wait-mergeable waits for a verdict the platform has not computed yet)", "pr", Flow::op, false, false, true, number_arg_only, pr_get_opts},
     Verb{"create", backend::Op::pr_create, "open a pull request --head → --base", "action", Flow::op, false, true, true, none_arg, pr_create_opts},
     Verb{"edit", backend::Op::pr_edit, "change the title or the text", "action", Flow::op, false, true, true, number_arg_only, edit_opts},
     Verb{"comment", backend::Op::pr_comment, "comment (--body or --body-file)", "action", Flow::op, false, true, true, number_arg_only, comment_opts},
     Verb{"comments", backend::Op::pr_comments, "the comments", "comment[]", Flow::op, false, false, true, number_arg_only, list_opts},
     Verb{"labels", backend::Op::pr_labels, "add the labels (--labels a,b)", "action", Flow::op, false, true, true, number_arg_only, labels_opt_only},
     Verb{"merge", backend::Op::pr_merge, "merge the pull request (--method picks the way; a draft, a conflict or a moved head is refused before the merge)", "action", Flow::op, true, true, true, number_arg_only, pr_merge_opts, true},
+    Verb{"update-branch", backend::Op::pr_update_branch, "bring the pull request's branch up to date with its base (the platform pushes a commit to the head; it is asynchronous: read the new head with pr get)", "action", Flow::op, false, true, true,
+         number_arg_only, pr_update_branch_opts},
     Verb{"close", backend::Op::pr_close, "close the pull request", "action", Flow::op, true, true, true, number_arg_only, none_opt},
     Verb{"reopen", backend::Op::pr_reopen, "reopen the pull request", "action", Flow::op, false, true, true, number_arg_only, none_opt},
     Verb{"files", backend::Op::pr_files, "the files the pull request changes", "file[]", Flow::op, false, false, true, number_arg_only, list_opts},
@@ -316,6 +322,7 @@ inline constexpr std::array run_verbs{
     Verb{"retry", backend::Op::run_retry, "run it again (--failed: only the jobs that did not pass)", "action", Flow::run_retry, false, true, true, id_arg_only,
          run_retry_opts},
     Verb{"logs", backend::Op::run_logs, "the run's log, raw bytes (no envelope)", "raw", Flow::op, false, false, true, id_arg_only, none_opt, true},
+    Verb{"job-logs", backend::Op::job_logs, "one job's log, raw bytes (no envelope); the job's id is in `run jobs`", "raw", Flow::op, false, false, true, id_arg_only, none_opt, true},
     Verb{"artifacts", backend::Op::run_artifacts, "the run's artifacts", "artifact[]", Flow::op, false, false, true, id_arg_only, none_opt},
     Verb{"download", backend::Op::none, "download the run's artifacts, each as <name>.zip under -D (no credential on the bytes)", "download", Flow::run_download, false, false, true,
          id_arg_only, run_download_opts, true},
@@ -428,6 +435,7 @@ inline constexpr std::pair<backend::Op, std::string_view> flow_vars[] = {
     {backend::Op::job_retry, "job"},                                            // the id of a job the flow read (run retry --failed)
     {backend::Op::run_retry, "failed_jobs"},                                    // the ids of the jobs that did not pass, a JSON array
     {backend::Op::artifact_download, "artifact_id"},                            // each artifact's id, read from the run's list
+    {backend::Op::file_get, "raw"},                                             // the flow's second read of a file the platform described without carrying (gitany#25, #8)
     {backend::Op::file_put, "content"},                                         // the file's bytes, base64
     {backend::Op::file_put, "sha"},                                             // the blob sha the file is at, read first
     {backend::Op::file_put, "ref"},                                             // the read before the write is at --branch

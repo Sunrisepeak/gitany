@@ -112,6 +112,27 @@ constexpr FieldMap discussion_fields[] = {
     {"updated_at", "/updated_at", rfc3339},
     {"body", "/body", text},
 };
+// A pull request: the discussion shape plus where a push goes. Measured 2026-12-05 on gitee.com
+// and on api.gitcode.com with a credential: both carry `base.sha` and `head.repo.full_name` in a list
+// and in a get, and neither states a maintainer-edits flag (`maintainer_can_modify` reads null).
+constexpr FieldMap pr_fields[] = {
+    {"id", "/id", id},
+    {"number", "/number", id},
+    {"title", "/title", text},
+    {"state", "/state", state},
+    {"user", "/user/login", text},
+    {"head", "/head/ref", text},
+    {"base", "/base/ref", text},
+    {"head_sha", "/head/sha", text},
+    {"base_sha", "/base/sha", text},
+    {"head_repo", "/head/repo/full_name", text},
+    {"merged", "/merged_at", present},
+    {"labels", "/labels", names},
+    {"url", "/html_url", text},
+    {"created_at", "/created_at", rfc3339},
+    {"updated_at", "/updated_at", rfc3339},
+    {"body", "/body", text},
+};
 constexpr FieldMap repo_fields[] = {
     {"id", "/id", id},
     {"name", "/full_name|/name", base_name},
@@ -286,11 +307,11 @@ private:
             {.op = Op::asset_upload, .steps = rows::upload_steps},
             // 获取仓库 Pull Requests: `state` is open | closed | all.
             {.op = Op::pr_list, .method = "GET", .path = "repos/{owner}/{repo}/pulls",
-             .query = "per_page={#limit}&page={#page}&state={state}", .page = page_param, .fields = rows::discussion_fields,
+             .query = "per_page={#limit}&page={#page}&state={state}", .page = page_param, .fields = rows::pr_fields,
              .post = Post::pr_state, .headers = rows::accept},
             // 获取单个 Pull Request.
             {.op = Op::pr_get, .method = "GET", .path = "repos/{owner}/{repo}/pulls/{number}",
-             .fields = rows::discussion_fields, .post = Post::pr_state, .headers = rows::accept},
+             .fields = rows::pr_fields, .post = Post::pr_state, .headers = rows::accept},
             // 创建 Pull Request.
             {.op = Op::pr_create, .method = "POST", .path = "repos/{owner}/{repo}/pulls",
              .body = R"({{"title":{title},"head":{head},"base":{base},"body":{body}}})",
@@ -423,6 +444,8 @@ private:
         {backend::Op::run_cancel, backend::Support::planned, "no cancel route was found with a credential; the account's repositories run no pipeline"},
         {backend::Op::run_retry, backend::Support::planned, "no rerun route was found with a credential; the account's repositories run no pipeline"},
         {backend::Op::run_logs, backend::Support::planned, "no log route was found with a credential; the account's repositories run no pipeline"},
+        {backend::Op::pr_update_branch, backend::Support::planned, "no route that brings a pull request's branch up to date was measured on this platform"},
+        {backend::Op::job_logs, backend::Support::planned, "no log route was found with a credential; the account's repositories run no pipeline"},
         {backend::Op::run_artifacts, backend::Support::planned, "no artifacts route was found with a credential; the account's repositories run no pipeline"},
         {backend::Op::artifact_download, backend::Support::planned, "no artifacts route was found with a credential; the account's repositories run no pipeline"},
         {backend::Op::release_latest, backend::Support::planned, "releases/latest answered 404 on the repositories probed (2026-12-04), none of which had a release; unmeasured on one that has"},
@@ -441,6 +464,8 @@ private:
     // states one. Not measured — a merge is final, none was spent on it.
     static constexpr backend::ValuesDecl option_values_[] = {
         {backend::Op::pr_merge, "method", rows::merge_methods, "the v5 merge endpoint states one way to merge, and none other was measured"},
+        // a flag with no word it serves: refused by name until a ruleset's bypass is measured here (gitany#25, #1)
+        {backend::Op::pr_merge, "admin", {}, "no way past a blocked or behind verdict was measured on this platform: its merge answers for itself"},
     };
 
     std::vector<OpSpec> rows_; // per instance: the plan closures build urls from base_

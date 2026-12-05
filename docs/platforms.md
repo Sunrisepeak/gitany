@@ -70,6 +70,9 @@ values = ["merge", "squash"]
 reason = "a merge request is merged or squashed into its target; a rebase onto it is another endpoint there"
 ```
 
+An empty `values = []` says the platform serves no word of that option at all: a flag such as `pr.merge --admin`
+is then refused by name, with the reason, until the platform's behaviour is measured.
+
 Every verb of the catalog (`gitany schema` lists them) is served by a row or declared here as
 `supported`, `unsupported` or `planned`; never both a row and a declaration other than
 `supported`. An `unsupported` or `planned` verb needs its reason. A refused verb answers
@@ -103,6 +106,7 @@ headers = ["Accept: application/json", "Content-Type: application/json"]
 | `query` | a query template; `{#limit}`, `{#page}` are the list's own variables; `{?key=name}` is an extra parameter, `&key=value`, sent only when the variable is given |
 | `body` | a JSON template: `{name}` puts the value as a JSON string, `{=name}` escapes it inside a string of yours |
 | `page` | `none`, `link_next`, `next_header` or `page_param` |
+| `page_size` | the largest page the route serves, `1` to `100`, where it is below the core's 100 (GitCode's search: 50, and 51 and over answer 400); the core reads whole pages of this size and trims |
 | `items` | a JSON pointer to the array inside an answer |
 | `fields` | `[{ to, from, conv }]`: an answer field read from a JSON pointer and converted — `text`, `id`, `number`, `boolean`, `first_line`, `state`, `rfc3339`, `epoch_ms` (a platform's milliseconds; 0 reads null), `size`, `present`, `base_name`, `dir_name`, `web_repo`, `names` (an array of objects → their `name`, an array of strings as is), `result_word` (a status word that is the phase and the outcome both → `success | failure | cancelled | skipped | timed_out`), `digest` (`sha256:<hex>` or `<hex>` → the lowercase hex; another algorithm's digest reads null) |
 | `headers` | fixed headers, `Name: value` |
@@ -132,5 +136,11 @@ creates with one method and replaces with another states two rows, `when = "!sha
   are the ones above.
 - The file loads only from `~/.gitany/platforms/<id>.toml` (0600, a regular file) or an explicit
   `--platform-file` — never from a working directory.
+- Not part of validate, but what the core holds a row to: the `sha` a `file.get` row maps is the git blob
+  id of the file's bytes (SHA-1, 40 hex digits), and `gitany file get` checks the bytes it read against it
+  (exit 6); a row whose `sha` is something else should map none.
+- A file written for an earlier release loads even when it does not declare an op a later release added:
+  that op reads as undeclared and is refused by name (`gitany platforms show <id>`); `platforms validate`
+  and `platforms add` still ask for every op.
 
 The security boundary these rules keep: [the output contract](contract.md).

@@ -126,9 +126,9 @@ UTest backend_suite{"platform", [] {
             // the workflow entity and check runs. (The assertion found gitcode's pr.reopen
             // undeclared: the code of the time refused it with no fact.)
             const std::size_t expected = std::string_view(r.id) == "github"   ? 2
-                                         : std::string_view(r.id) == "gitlab" ? 8 // and an artifact's archive (2026.12.4.1)
+                                         : std::string_view(r.id) == "gitlab" ? 9 // and an artifact's archive (2026.12.4.1), and a branch update that is a rebase there (gitany#25)
                                          : std::string_view(r.id) == "gitee"  ? 7
-                                                                              : 10; // gitcode
+                                                                              : 11; // gitcode, and a job's log that is a JSON query (gitany#25)
             expect(eq(unsupported, expected)) << std::string(r.id);
         }
     };
@@ -752,9 +752,76 @@ UTest backend_suite{"platform", [] {
         expect(eq(milestone.at("number"), std::string("2")));
         expect(eq(milestone.at("due_on"), std::string("2026-12-01T06:00:00Z"))) << "an offset is read, the time is UTC";
         auto empty = parse(*gh, Op::pr_get, "{}");
-        expect(keys_are(empty, {"id", "number", "title", "state", "user", "head", "base", "head_sha", "merged", "draft", "mergeable",
+        expect(keys_are(empty, {"id", "number", "title", "state", "user", "head", "base", "head_sha", "base_sha", "head_repo", "maintainer_can_modify", "merged", "draft", "mergeable",
                                 "merge_state", "files_changed", "commits", "labels", "url", "created_at", "updated_at", "body"}));
         for (const auto& item : empty.items()) expect(item.value().is_null()) << item.key();
+    };
+
+    "a pull request says where a push goes: its base's commit, the head's repository, and whether the maintainers may push there (gitany#25 #5)"_test = [] {
+        auto gh = make("github");
+        // measured 2026-12-05: a get names all three
+        auto get = parse(*gh, Op::pr_get,
+                         R"j({"number":9,"state":"open","head":{"ref":"x","sha":"hhh","repo":{"full_name":"fork/r"}},"base":{"ref":"main","sha":"bbb","repo":{"full_name":"o/r"}},"maintainer_can_modify":true})j");
+        expect(eq(get.at("base_sha"), std::string("bbb")));
+        expect(eq(get.at("head_repo"), std::string("fork/r")));
+        expect(eq(get.at("maintainer_can_modify"), true));
+        // a deleted fork: no head repository, and the key stays
+        auto gone = parse(*gh, Op::pr_get, R"j({"number":9,"head":{"ref":"x","sha":"hhh","repo":null},"base":{"ref":"main","sha":"bbb"},"maintainer_can_modify":false})j");
+        expect(gone.at("head_repo").is_null());
+        expect(eq(gone.at("maintainer_can_modify"), false)) << "a stated false is false";
+        // a list names the first two and not the flag: null, never false
+        auto list = parse(*gh, Op::pr_list, R"j([{"number":9,"head":{"ref":"x","sha":"hhh","repo":{"full_name":"fork/r"}},"base":{"ref":"main","sha":"bbb"}}])j").at(0);
+        expect(eq(list.at("base_sha"), std::string("bbb")));
+        expect(eq(list.at("head_repo"), std::string("fork/r")));
+        expect(list.at("maintainer_can_modify").is_null()) << "the list route does not state it";
+        // gitee and gitcode (measured 2026-12-05): the first two, no flag
+        for (const std::string id : {"gitee", "gitcode"}) {
+            auto b  = make(id);
+            auto pr = parse(*b, Op::pr_get, R"j({"number":9,"head":{"ref":"x","sha":"hhh","repo":{"full_name":"fork/r"}},"base":{"ref":"main","sha":"bbb"}})j");
+            expect(eq(pr.at("base_sha"), std::string("bbb"))) << id;
+            expect(eq(pr.at("head_repo"), std::string("fork/r"))) << id;
+            expect(!pr.contains("maintainer_can_modify") || pr.at("maintainer_can_modify").is_null()) << id;
+        }
+        // gitlab: allow_collaboration is the flag; the source is a project id, not a name
+        auto gl = make("gitlab");
+        auto mr = parse(*gl, Op::pr_get, R"j({"iid":3,"sha":"hhh","diff_refs":{"base_sha":"bbb"},"allow_collaboration":true,"source_project_id":7})j");
+        expect(eq(mr.at("base_sha"), std::string("bbb")));
+        expect(eq(mr.at("maintainer_can_modify"), true));
+        expect(!mr.contains("head_repo") || mr.at("head_repo").is_null()) << "a project id names no repository";
+    };
+
+    "update-branch and job-logs plan the documented routes: the head guard is the body's only member, a job is read by its own id (gitany#25 #3 #4)"_test = [] {
+        auto gh = make("github");
+        Vars n{{"owner", "o"}, {"repo", "r"}, {"number", "9"}};
+        auto bare = plan(*gh, Op::pr_update_branch, n);
+        expect(fatal(static_cast<bool>(bare)));
+        expect(eq(bare->method, std::string("PUT")));
+        expect(bare->url.ends_with("/repos/o/r/pulls/9/update-branch")) << bare->url;
+        expect(eq(bare->body, std::string{})) << "no head named: no body";
+        n["expect_head"] = "abc123";
+        auto guarded = plan(*gh, Op::pr_update_branch, n);
+        expect(fatal(static_cast<bool>(guarded)));
+        expect(eq(guarded->body, std::string(R"({"expected_head_sha":"abc123"})")));
+        auto logs = plan(*gh, Op::job_logs, Vars{{"owner", "o"}, {"repo", "r"}, {"id", "5151"}});
+        expect(fatal(static_cast<bool>(logs)));
+        expect(eq(logs->method, std::string("GET")));
+        expect(logs->url.ends_with("/repos/o/r/actions/jobs/5151/logs")) << logs->url;
+        // the others say why, in the platform's own words
+        for (const std::string id : {"gitlab", "gitee", "gitcode"}) {
+            auto b = make(id);
+            expect(!b->row(Op::pr_update_branch)) << id;
+            const auto [state, reason] = b->support_of(Op::pr_update_branch);
+            expect(state != gitany::backend::Support::supported && !reason.empty()) << id;
+        }
+        expect(eq(make("gitlab")->support_of(Op::job_logs).first, gitany::backend::Support::planned)) << "its trace answered 401 to an anonymous probe";
+        expect(eq(make("gitcode")->support_of(Op::job_logs).first, gitany::backend::Support::unsupported)) << "a POST query answering JSON";
+    };
+
+    "a github search hit names its repository from its web url: an issue or pull request hit has no `repository` object (gitany#25 #9)"_test = [] {
+        auto gh  = make("github");
+        auto hit = parse(*gh, Op::search_prs,
+                         R"j({"total_count":1,"incomplete_results":false,"items":[{"id":6795212566,"title":"t","html_url":"https://github.com/Sunrisepeak/gitany/pull/24","repository_url":"https://api.github.com/repos/Sunrisepeak/gitany"}]})j").at(0);
+        expect(eq(hit.at("repo"), std::string("Sunrisepeak/gitany")));
     };
 
     "an issue and a pull request carry their labels, their text and their head's commit, in each platform's measured shape"_test = [] {

@@ -66,11 +66,12 @@ source  = "index+mcpplibs@0.1.0"
 hash    = "fnv1a:ed3f1edab3b8ca06"
 targets = ["aarch64-macos", "aarch64-openkal", "x86_64-linux-gnu", "x86_64-linux-musl", "x86_64-openkal", "x86_64-windows-msvc"]
 
-[package."openkal"]
+[package."mcpplibs.openkal"]
 namespace = "mcpplibs"
 version = "0.26.0"
 source  = "index+mcpplibs@0.26.0"
-hash    = "fnv1a:5ff41f0772150d19"
+hash    = "fnv1a:c3fee37e68789129"
+override = true
 targets = ["aarch64-macos", "aarch64-openkal", "x86_64-linux-gnu", "x86_64-linux-musl", "x86_64-openkal", "x86_64-windows-msvc"]
 
 [package."openkal-ld"]
@@ -83,9 +84,9 @@ targets = ["aarch64-openkal", "x86_64-openkal"]
 
 [package."openkal-linux"]
 namespace = "mcpplibs"
-version = "0.27.2"
-source  = "index+mcpplibs@0.27.2"
-hash    = "fnv1a:46947a3324a908e5"
+version = "0.27.3"
+source  = "index+mcpplibs@0.27.3"
+hash    = "fnv1a:4694793324a90732"
 targets = ["x86_64-linux-gnu", "x86_64-linux-musl", "x86_64-openkal"]
 
 [package."openkal-llvm-runtime"]
@@ -122,9 +123,9 @@ targets = ["aarch64-openkal", "x86_64-openkal"]
 
 [package."openkal-windows"]
 namespace = "mcpplibs"
-version = "0.23.1"
-source  = "index+mcpplibs@0.23.1"
-hash    = "fnv1a:af8c452396aff6a5"
+version = "0.23.2"
+source  = "index+mcpplibs@0.23.2"
+hash    = "fnv1a:af8c422396aff18c"
 targets = ["aarch64-openkal", "x86_64-windows-msvc"]
 
 [package."mcpplibs.os"]

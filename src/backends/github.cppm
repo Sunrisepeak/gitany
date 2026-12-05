@@ -25,6 +25,8 @@ using enum Conv;
 constexpr Header accept[]       = {{"Accept", "application/vnd.github+json"}, {"X-GitHub-Api-Version", "2022-11-28"}};
 constexpr Header accept_json[]   = {{"Accept", "application/vnd.github+json"}, {"X-GitHub-Api-Version", "2022-11-28"},
                                     {"Content-Type", "application/json"}};
+// The raw media type: the file's own bytes, not a JSON object about them.
+constexpr Header accept_raw[]    = {{"Accept", "application/vnd.github.raw+json"}, {"X-GitHub-Api-Version", "2022-11-28"}};
 constexpr std::string_view list_query = "per_page={#limit}&page={#page}";
 
 // the primitives (design §4.2): the shapes v0.2's plan closures stated in code.
@@ -61,7 +63,12 @@ constexpr BodyField issue_create_fields[]{{"title", "title", "string", "", true}
 // Pull requests › Merge a pull request: `merge_method` is one of merge, squash,
 // rebase; given nothing, the repository's own allowed method is used. The commit
 // the merge lands is named by `--subject` and `--body` when they are given.
-constexpr BodyField merge_fields[]{{"merge_method", "method", "string"}, {"commit_title", "subject", "string"}, {"commit_message", "body", "string"}};
+// `sha` makes the platform the guard of --expect-head: it answers 409 to a head that moved after
+// the read (the Merge a pull request reference), where the read-then-write alone leaves a window.
+// Pull requests › Update a pull request branch: the only member is the head the caller read.
+constexpr BodyField update_branch_fields[]{{"expected_head_sha", "expect_head", "string"}};
+constexpr BodyField merge_fields[]{{"merge_method", "method", "string"}, {"commit_title", "subject", "string"}, {"commit_message", "body", "string"},
+                                   {"sha", "expect_head", "string"}};
 // Actions › Create a workflow dispatch event: `ref`, and `inputs` as the
 // workflow declares them (each a string).
 constexpr BodyField dispatch_fields[]{{"ref", "ref", "string", "", true}};
@@ -151,6 +158,11 @@ constexpr FieldMap pr_fields[] = {
     {"head", "/head/ref", text},
     {"base", "/base/ref", text},
     {"head_sha", "/head/sha", text},
+    // where a push goes and whether it is allowed (measured 2026-12-05): the base's commit
+    // and the head's repository come with a list too; `maintainer_can_modify` only with a get
+    {"base_sha", "/base/sha", text},
+    {"head_repo", "/head/repo/full_name", text},
+    {"maintainer_can_modify", "/maintainer_can_modify", boolean},
     {"merged", "/merged_at", present},
     {"draft", "/draft", boolean},
     {"mergeable", "/mergeable", boolean},
@@ -229,7 +241,9 @@ constexpr FieldMap search_repo_fields[] = {
 constexpr FieldMap search_discussion_fields[] = {
     {"id", "/id", id},
     {"title", "/title", text},
-    {"repo", "/repository/full_name", text},
+    // an issue or pull request hit carries `repository_url` (the API's) and `html_url`, and
+    // no `repository` object (measured 2026-12-05): its repository is the web url's
+    {"repo", "/html_url", web_repo},
     {"url", "/html_url", text},
     {"updated_at", "/updated_at|/created_at", rfc3339},
 };
@@ -325,6 +339,11 @@ public:
     // Not measured: the shapes are the reference's.
     std::span<const OpSpec> ops() const override { return rows_; }
     std::span<const backend::SupportDecl> support() const override { return unsupported_; }
+    // Reported on 2026-12-05 (gitany#25, #14) on a contributor's fork: the write answers 404
+    // although the repository reads and the pull request allows edits from maintainers.
+    std::string_view contents_write_note() const override {
+        return "someone else's fork is not written through the contents route, even when its pull request allows edits from maintainers: push with git";
+    }
     std::optional<Request> asset_content(const Vars& v) const override {
         Request r = request("GET", repo_path(v) + "/releases/assets/" + std::string(url_encode(var(v, "asset_id"))), false);
         r.headers[std::string(rows::asset_content_headers[0].name)] = std::string(rows::asset_content_headers[0].value);
@@ -407,7 +426,12 @@ private:
             // file's blob sha and base64 content; a write PUTs both create and update,
             // the update naming the sha it replaces (409 when stale, 422 when missing).
             {.op = Op::file_get, .method = "GET", .path = "repos/{owner}/{repo}/contents/{#path}", .query = "{?ref=ref}",
-             .headers = rows::accept},
+             .headers = rows::accept, .when = "!raw"},
+            // A file over 1 MB answers `encoding: none` and no content (measured 2026-12-05 on a
+            // 14.5 MB file); the raw media type answers its bytes (all 14,548,958 of them),
+            // up to the route's 100 MB.
+            {.op = Op::file_get, .method = "GET", .path = "repos/{owner}/{repo}/contents/{#path}", .query = "{?ref=ref}",
+             .headers = rows::accept_raw, .when = "raw"},
             {.op = Op::file_put, .method = "PUT", .path = "repos/{owner}/{repo}/contents/{#path}", .headers = rows::accept_json,
              .body_fields = rows::file_put_fields},
             // Releases › Get the latest release: the most recent that is neither a
@@ -460,6 +484,11 @@ private:
             // merge lands is named by --subject and --body when they are given.
             {.op = Op::pr_merge, .method = "PUT", .path = "repos/{owner}/{repo}/pulls/{number}/merge",
              .headers = rows::accept_json, .body_fields = rows::merge_fields, .body_optional = true},
+            // Pull requests › Update a pull request branch (documented 2026-12-05): the base is merged
+            // into the head; the answer is 202 and the push happens after it. 422 when the branch
+            // cannot be updated, 403 when the token may not push to the head.
+            {.op = Op::pr_update_branch, .method = "PUT", .path = "repos/{owner}/{repo}/pulls/{number}/update-branch",
+             .headers = rows::accept_json, .body_fields = rows::update_branch_fields, .body_optional = true},
             // Pull requests › Update a pull request, with state closed.
             {.op = Op::pr_close, .method = "PATCH", .path = "repos/{owner}/{repo}/pulls/{number}",
              .body = R"({{"state":"closed"}})", .fields = rows::discussion_fields, .post = Post::pr_state,
@@ -592,6 +621,10 @@ private:
             {.op = Op::run_retry, .method = "POST", .path = "repos/{owner}/{repo}/actions/runs/{id}/rerun-failed-jobs",
              .headers = rows::accept_json, .when = "failed"},
             {.op = Op::run_logs, .method = "GET", .path = "repos/{owner}/{repo}/actions/runs/{id}/logs",
+             .headers = rows::accept},
+            // Actions › Download job logs for a workflow run: a 302 to a signed url, as the run's
+            // archive; the bytes are one job's text. The flow fetches the url without the credential.
+            {.op = Op::job_logs, .method = "GET", .path = "repos/{owner}/{repo}/actions/jobs/{id}/logs",
              .headers = rows::accept},
             {.op = Op::run_artifacts, .method = "GET", .path = "repos/{owner}/{repo}/actions/runs/{id}/artifacts",
              .query = "per_page={#limit}&page={#page}", .page = link_next, .items = "/artifacts",
