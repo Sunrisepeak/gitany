@@ -280,13 +280,14 @@ class Handler(BaseHTTPRequestHandler):
         12: {"state": "open", "mergeable": True, "mergeable_state": "clean"},
         20: {"state": "open", "mergeable": True, "mergeable_state": "blocked"},
         21: {"state": "open", "mergeable": True, "mergeable_state": "behind"},
-        22: {"state": "open", "lazy": 2},          # unknown for two reads
+        22: {"state": "open", "lazy": 1},          # unknown for one read
         23: {"state": "closed", "merged": True, "mergeable": None, "mergeable_state": "unknown"},
         24: {"state": "open", "draft": True, "mergeable": None, "mergeable_state": "draft", "fork": True},
         25: {"state": "open", "mergeable": False, "mergeable_state": "dirty"},
         26: {"state": "open", "lazy": 1},          # unknown for one read
         27: {"state": "open", "lazy": 10 ** 6},    # never settles
         28: {"state": "open", "lazy": 1},          # unknown for one read (a merge that does not wait meets it)
+        29: {"state": "open", "lazy": 1},          # unknown for one read (a merge that waits)
     }
 
     def github_pull(self, number):

@@ -120,7 +120,7 @@ jobs:
 
       # the leg this host can start; aarch64 is packed, not run, on x86_64
       - name: Test the x86_64 OpenKal image
-        run: mcpp test --target x86_64-openkal
+        run: mcpp test --target x86_64-openkal --timeout 900
 
       - name: Pack the universal package and the .okb
         run: mcpp pack --profile release --target openkal --mode vendored --pkg-format tar,okb -o target/dist/

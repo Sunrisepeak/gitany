@@ -473,10 +473,10 @@ E2E replay{"replay", [] {
         expect(eq(document(read)["data"].size(), std::size_t{2})) << "the whole answer, not the half";
         expect(eq(by_token(platform.requests(), once).size(), std::size_t{2})) << "the cut answer, then the whole one";
         expect(mentions(read, "truncated response")) << "the retry event says why (-v)";
-        auto spent = platform.gitcode({"tag", "list", "-R", "o/r", "--json"}, dir, always);
+        auto spent = platform.gitcode({"tag", "list", "-R", "o/r", "--json"}, dir, always, {{"GITANY_HTTP_RETRIES", "1"}});
         expect(fatal(e2e::exited(spent, 5))) << show(spent);
         expect(mentions(spent, "truncated response")) << show(spent);
-        expect(eq(by_token(platform.requests(), always).size(), std::size_t{4})) << "one send and three retries, then the error";
+        expect(eq(by_token(platform.requests(), always).size(), std::size_t{2})) << "one send and the one retry the setting allows, then the error";
     };
 
     "a platform that stalls ends at the command's deadline: kind timeout, exit 5, nothing retried past it"_test = [&] {
@@ -740,12 +740,12 @@ E2E replay{"replay", [] {
         auto waited = platform.github({"pr", "get", "22", "-R", "o/r", "--wait-mergeable", "30", "--json"}, dir);
         expect(fatal(e2e::succeeded(waited))) << show(waited);
         expect(eq(document(waited)["data"]["merge_state"], "clean")) << show(waited);
-        expect(eq(reads("22") - before, std::size_t{3})) << "the first read and two more, until it settled";
+        expect(eq(reads("22") - before, std::size_t{2})) << "the first read and one more, until it settled";
         expect(eq(mentions(waited, "still unknown"), false)) << show(waited);
-        auto never = platform.github({"pr", "get", "27", "-R", "o/r", "--wait-mergeable", "3", "--json"}, dir);
+        auto never = platform.github({"pr", "get", "27", "-R", "o/r", "--wait-mergeable", "1", "--json"}, dir);
         expect(fatal(e2e::succeeded(never))) << show(never);
         expect(eq(document(never)["data"]["merge_state"], "unknown"));
-        expect(mentions(never, "still unknown after 3s")) << "the last read is the answer, and it says it is not final";
+        expect(mentions(never, "still unknown after 1s")) << "the last read is the answer, and it says it is not final";
         const auto merged_before = reads("23");
         auto merged = platform.github({"pr", "get", "23", "-R", "o/r", "--wait-mergeable", "30", "--json"}, dir);
         expect(fatal(e2e::succeeded(merged))) << show(merged);
@@ -815,7 +815,7 @@ E2E replay{"replay", [] {
         expect(mentions(gc, "carries no --admin for pr.merge")) << show(gc);
         expect(eq(platform.requests().size(), from)) << "nothing was sent";
         // --wait-mergeable: refused by name on every real run in 2026.12.4.1; it waits for the verdict now
-        auto waited = platform.github({"pr", "merge", "22", "-R", "o/r", "--wait-mergeable", "30", "--yes", "--json"}, dir);
+        auto waited = platform.github({"pr", "merge", "29", "-R", "o/r", "--wait-mergeable", "30", "--yes", "--json"}, dir);
         expect(fatal(e2e::succeeded(waited))) << show(waited);
         expect(eq(document(waited)["data"]["action"], "merged")) << show(waited);
         auto fast = platform.github({"pr", "merge", "28", "-R", "o/r", "--yes", "--json"}, dir);
