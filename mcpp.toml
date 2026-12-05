@@ -2,7 +2,7 @@
 name        = "gitany"
 # The date of the release and its number that day, the way mcpp numbers its
 # releases (2026.12.2.1; a component is never zero-padded).
-version     = "2026.12.4.1"
+version     = "2026.12.5.1"
 description = "A static, multi-platform release/asset CLI (GitHub, GitLab, Gitee, GitCode, and your own) in modular C++23"
 license     = "Apache-2.0"
 
