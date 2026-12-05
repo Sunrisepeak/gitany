@@ -79,7 +79,7 @@ Error usage(std::string message, std::string remedy) {
 }
 
 constexpr std::string_view SUBSET_REMEDY =
-    "the gitany --jq subset has: paths (.a.b[0], .[]), |, //, arithmetic, comparison, "
+    "the gitany --jq subset has: paths (.a.b[0], .[], slices .[1:3]), |, //, arithmetic, comparison, "
     "if/then/elif/else/end, try/catch, reduce, EXPR as $x | BODY, [EXPR], {a: EXPR}, @text/@json "
     "and a fixed list of builtins";
 constexpr std::string_view SYNTAX_REMEDY =
@@ -142,7 +142,7 @@ bool truthy(const Json& v) {
 // ------------------------------------------------------------------ AST
 
 enum class Kind : std::uint8_t {
-    Identity, Index, Iterate, Literal, Str, Array, Object,
+    Identity, Index, Slice, Iterate, Literal, Str, Array, Object,
     Pipe, Comma, Alt, And, Or, Cmp, Arith, Neg,
     If, Try, Reduce, Bind, Call, Var, Format,
 };
@@ -265,7 +265,6 @@ constexpr std::pair<std::string_view, std::string_view> OUTSIDE_SUBSET[] = {
     {"!", "use `not`"},
     {"&&", "use `and`"},
     {"||", "use `or`"},
-    {":", "slices such as .[2:] are not in the gitany --jq subset"},
     {"def", "function definitions (`def`) are not in the gitany --jq subset"},
     {"foreach", "`foreach` is not in the gitany --jq subset"},
     {"label", "`label` is not in the gitany --jq subset"},
@@ -658,6 +657,19 @@ struct Parser {
         return n;
     }
 
+    // `.[from:to]`: either bound may be left out, which reads as null (gitany#25, #15)
+    Node* mk_slice(Node* target, Node* from, Node* to) {
+        Node* n = mk(Kind::Slice, target->begin, prev_end());
+        n->kids = {target, from, to};
+        return n;
+    }
+
+    Node* null_literal(std::size_t at) {
+        Node* n  = mk(Kind::Literal, at, at);
+        n->literal = Json(nullptr);
+        return n;
+    }
+
     void fail(std::size_t pos, std::string message, std::string_view remedy) {
         if (!err) err = usage(std::move(message), std::string(remedy));
     }
@@ -879,8 +891,24 @@ struct Parser {
                     e        = it;
                     continue;
                 }
-                Node* idx = parse_pipe();
+                // `.[:to]`, `.[from:]`, `.[from:to]` — a slice — or `.[key]`
+                const bool open_start = is_sym(":");
+                Node* idx = open_start ? null_literal(cur().pos) : parse_pipe();
                 if (err) return nullptr;
+                if (accept_sym(":")) {
+                    if (open_start && is_sym("]")) { // jq has no `.[:]` either: a slice names an end
+                        fail(cur().pos, "a slice names at least one end", "write .[from:], .[:to] or .[from:to]");
+                        return nullptr;
+                    }
+                    Node* upto = is_sym("]") ? null_literal(cur().pos) : parse_pipe();
+                    if (err) return nullptr;
+                    if (!expect_sym("]", "']'")) return nullptr;
+                    target = e;
+                    from   = at;
+                    step   = true;
+                    e      = mk_slice(e, idx, upto);
+                    continue;
+                }
                 if (!expect_sym("]", "']'")) return nullptr;
                 target = e;
                 from   = at;
@@ -897,6 +925,7 @@ struct Parser {
                     body->text   = e->text;
                     body->kids   = {dot};
                     if (e->kind == Kind::Index) body->kids.push_back(e->kids[1]);
+                    if (e->kind == Kind::Slice) { body->kids.push_back(e->kids[1]); body->kids.push_back(e->kids[2]); }
                     Node* guard  = mk(Kind::Try, from, c.pos + 1);
                     guard->kids   = {body};
                     Node* pipe   = mk(Kind::Pipe, e->begin, c.pos + 1);
@@ -1474,6 +1503,38 @@ Flow index(const Json& v, const Json& key, const Node& at, const Sink& out) {
         return fault(at, std::format("Cannot index {} with number ({})", v.type_name(), key.dump()));
     }
     return fault(at, std::format("Cannot index {} with {} ({})", v.type_name(), key.type_name(), excerpt(key.dump())));
+}
+
+// `.[from:to]` of an array or of a string, as jq reads it: a bound that is left out is the
+// end it names; a negative one counts from the end; a fraction rounds outward (the start
+// down, the end up); what falls outside is cut off, never an error; null is null. A
+// string is cut at code points, not bytes.
+Flow slice(const Json& v, const Json& from, const Json& to, const Node& at, const Sink& out) {
+    if (v.is_null()) return out(Json(nullptr));
+    if (!v.is_array() && !v.is_string()) return fault(at, std::format("Cannot index {} with object", v.type_name()));
+    for (const Json* bound : {&from, &to})
+        if (!bound->is_null() && !bound->is_number()) return fault(at, "Start and end indices of an array slice must be numbers");
+    std::vector<std::size_t> cut; // a string's code points: where each starts, and where the text ends
+    if (v.is_string()) {
+        const auto& s = v.get_ref<const std::string&>();
+        for (std::size_t i = 0; i < s.size(); ++i)
+            if ((static_cast<unsigned char>(s[i]) & 0xC0) != 0x80) cut.push_back(i);
+        cut.push_back(s.size());
+    }
+    const double len = static_cast<double>(v.is_array() ? v.size() : cut.size() - 1);
+    double a = from.is_null() ? 0.0 : from.get<double>();
+    double z = to.is_null() ? len : to.get<double>();
+    if (a < 0) a += len;
+    if (z < 0) z += len;
+    a = std::isnan(a) ? 0.0 : std::clamp(a, 0.0, len);
+    z = std::isnan(z) ? len : std::min(z, len);
+    if (z < a) z = a;
+    const auto lo = static_cast<std::size_t>(std::floor(a));
+    const auto hi = static_cast<std::size_t>(std::ceil(z));
+    if (v.is_string()) return out(Json(v.get_ref<const std::string&>().substr(cut[lo], cut[hi] - cut[lo])));
+    Json cutout = Json::array();
+    for (std::size_t i = lo; i < hi; ++i) cutout.push_back(v[i]);
+    return out(std::move(cutout));
 }
 
 // `.[]`: the elements of an array, the values of an object, nothing on null.
@@ -2113,6 +2174,12 @@ Flow eval_node(const Node& n, const Json& in, const Env& env, const Sink& out) {
     case Kind::Index:
         return eval_node(*n.kids[0], in, env, [&](const Json& v) -> Flow {
             return eval_node(*n.kids[1], in, env, [&](const Json& key) -> Flow { return index(v, key, n, out); });
+        });
+    case Kind::Slice:
+        return eval_node(*n.kids[0], in, env, [&](const Json& v) -> Flow {
+            return eval_node(*n.kids[1], in, env, [&](const Json& from) -> Flow {
+                return eval_node(*n.kids[2], in, env, [&](const Json& to) -> Flow { return slice(v, from, to, n, out); });
+            });
         });
     case Kind::Iterate:
         return eval_node(*n.kids[0], in, env, [&](const Json& v) -> Flow { return iterate(v, n, out); });
