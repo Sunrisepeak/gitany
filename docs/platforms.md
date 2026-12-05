@@ -70,6 +70,9 @@ values = ["merge", "squash"]
 reason = "a merge request is merged or squashed into its target; a rebase onto it is another endpoint there"
 ```
 
+An empty `values = []` says the platform serves no word of that option at all: a flag such as `pr.merge --admin`
+is then refused by name, with the reason, until the platform's behaviour is measured.
+
 Every verb of the catalog (`gitany schema` lists them) is served by a row or declared here as
 `supported`, `unsupported` or `planned`; never both a row and a declaration other than
 `supported`. An `unsupported` or `planned` verb needs its reason. A refused verb answers

@@ -68,6 +68,9 @@ values = ["merge", "squash"]
 reason = "a merge request is merged or squashed into its target; a rebase onto it is another endpoint there"
 ```
 
+空的 `values = []` 表示平台对该选项一个词都不服务:像 `pr.merge --admin` 这样的开关因此被按名拒绝并带上原因,
+直到在该平台上测量了它的行为。
+
 目录里的每个动词(`gitany schema` 列出)要么有一行,要么在这里声明为 `supported`、`unsupported` 或
 `planned`;一行加一个非 `supported` 的声明是不允许的。`unsupported` 或 `planned` 必须写原因。被拒的动词回答
 `kind: "unsupported"`、退出码 2,带上那条原因 —— 绝不悄悄落到另一个平台上。

@@ -421,7 +421,9 @@ private:
                 const auto* option  = ot->get_as<std::string>("option");
                 const auto* reason  = ot->get_as<std::string>("reason");
                 const auto* values  = ot->get_as<toml::array>("values");
-                if (!op_word || !option || !reason || !values || values->empty()) {
+                // an empty list is a statement: the platform serves no word of this option, so it is
+                // refused by name with the reason (a flag such as --admin has no word to give)
+                if (!op_word || !option || !reason || !values) {
                     this->problems_.push_back(std::format("{}: option_values[{}] names op, option, values and reason", source, i));
                     continue;
                 }
