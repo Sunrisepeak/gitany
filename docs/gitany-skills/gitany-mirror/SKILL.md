@@ -8,12 +8,25 @@ license: Apache-2.0
 
 One command for "make it so everywhere": ensure the releases exist, upload the assets, verify
 their digests — across platforms, with a pool of accounts spreading the rate budget. A plan is a
-JSON array of entries (`--plan FILE`); each entry names a target and the files with their digests:
+JSON array of entries (`--plan FILE`); an entry without `assets` ensures its release, an entry
+with `assets` uploads and verifies them:
 
 ```json
-[{"platform": "gitee", "owner/repo": "acme/my-tool", "tag": "v1.2.3",
-  "assets": [{"file": "dist/my-tool.tar.gz", "sha256": "<digest>"}]}]
+[{"platform": "gitee", "org": "acme", "repo": "my-tool", "tag": "v1.2.3"},
+ {"platform": "gitee", "org": "acme", "repo": "my-tool", "tag": "v1.2.3", "after": 0,
+  "assets": [{"file": "my-tool.tar.gz", "path": "dist/my-tool.tar.gz", "sha256": "<digest>"}]}]
 ```
+
+| Key | Where | Means |
+|---|---|---|
+| `platform`, `org`, `repo`, `tag` | entry | the target; all four, `org` and `repo` as two keys (not `owner/repo`) |
+| `host` | entry | a self-managed instance of the platform |
+| `after` | entry | the index of the step this one waits for; a step is one entry without assets, or one per asset, counted from 0 |
+| `pool`, `account` | entry | the pool or the one account the step draws from (`account` wins) |
+| `file` | asset | the asset's name on the platform; its digest is read back under this name |
+| `path` | asset | the local file to upload; without it the step only verifies |
+| `sha256` or `xxh64` | asset | the digest the read-back must match |
+| `replace` | asset | overwrite a same-named asset with different bytes |
 
 ## Start here
 
@@ -34,6 +47,10 @@ $ gitany mirror --plan <plan.json> --parallel 6
 
 - An entry's asset needs its digest (`sha256` or `xxh64`) in the plan: verify is part of the
   step, not an afterthought.
+- An asset entry does not ensure its release: the upload fails when the tag has none. Put an
+  entry without `assets` first and make the asset entry's `after` name its step.
+- The upload is named after `path`'s file name and the read-back looks up `file`: give both the
+  same name, or the upload lands under one name and the verify reads another.
 - Rehearse first: `--dry-run` lists every request the plan would make, per account.
 - One account's 429 cools down and the step requeues on another account of the pool — one
   account's budget never fails another's step (`gitany auth --agent-skill-doc`).
@@ -49,6 +66,10 @@ $ gitany mirror --plan <plan.json> --parallel 6
   mismatch is read again, up to five times five seconds apart: a CDN may serve the old object
   for a while after an upload. A download that fails is `not_found` or `remote`, never a
   mismatch.
+- GitCode has answered the upload host's `PUT` with 401 after five to nine uploads in one run
+  (reported in gitany#28; the same token succeeded minutes later). gitany reports it as an
+  authentication failure and does not requeue: run the plan again — finished steps are
+  `unchanged` — until every step is `uploaded`, `unchanged` or `verified`.
 - Every asset of a release is read when one is looked up, however many pages that takes.
 - Each step writes a `mirror.*` event to the log; the summary says what was ensured, uploaded,
   verified, and what failed with which account.
