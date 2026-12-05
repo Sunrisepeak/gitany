@@ -532,6 +532,25 @@ inline std::chrono::milliseconds backoff_for(const RetryPolicy& p, int attempt, 
     return wait;
 }
 
+// A read that ended before its last byte, as an error the retry loop can name: the
+// bytes that arrived and, when the platform declared one, the length it promised.
+// The request itself was sent and answered, so this is not a transport failure
+// to the transport — it is one to whoever must act on the body (design §7.4).
+inline backend::Error truncated_answer(const backend::HttpResponseLike& r) {
+    const auto declared = r.header("Content-Length");
+    return backend::Error{backend::ErrCode::Remote,
+                          std::format("truncated response: {} bytes read{}", r.body.size(),
+                                      declared.empty() ? std::string{} : std::format(" of {} declared", declared)),
+                          "retry", r.status};
+}
+
+// Whether a cut-short answer is read again: a request that may be repeated, with
+// attempts left. Everything else keeps today's outcome — the answer is returned
+// with `body_complete` false, and the caller that needs the body says so.
+inline bool read_again(const RetryPolicy& p, const backend::Request& r, const backend::Result<backend::HttpResponseLike>& out, int attempt) {
+    return out && !out->body_complete && r.idempotent() && attempt < p.retries;
+}
+
 } // namespace detail
 
 // The guard: a URL that names a credential parameter never leaves the tool,
@@ -586,11 +605,13 @@ backend::Result<backend::HttpResponseLike> send_authed(Transport& transport, con
         const auto& policy = retry_policy();
         for (int attempt = 0;; ++attempt) {
             auto       out       = detail::send_body(transport, r);
-            const bool retryable = !out && out.error().code != backend::ErrCode::Timeout && r.idempotent() && attempt < policy.retries &&
-                                   (out.error().http == 0 || out.error().http == 408 || out.error().http == 429 || out.error().http >= 500);
+            const bool cut       = detail::read_again(policy, r, out, attempt);
+            const bool retryable = cut || (!out && out.error().code != backend::ErrCode::Timeout && r.idempotent() && attempt < policy.retries &&
+                                           (out.error().http == 0 || out.error().http == 408 || out.error().http == 429 || out.error().http >= 500));
             if (!retryable) return out;
-            const auto wait = detail::backoff_for(policy, attempt, out.error());
-            if (policy.on_retry) policy.on_retry(r, out.error(), attempt + 1, wait);
+            const auto why  = cut ? detail::truncated_answer(*out) : out.error();
+            const auto wait = detail::backoff_for(policy, attempt, why);
+            if (policy.on_retry) policy.on_retry(r, why, attempt + 1, wait);
             if (!pause(wait)) return std::unexpected(deadline_error(std::format("{} {}", r.method, sanitize::redact_url(r.url))));
         }
     }
@@ -635,11 +656,13 @@ backend::Result<backend::HttpResponseLike> send_authed(Transport& transport, con
             e.uncertain = maybe && !r.idempotent();
             out = std::unexpected(e);
         }
-        const bool retryable = !out && out.error().code != backend::ErrCode::Timeout && r.idempotent() && attempt < policy.retries &&
-                               (out.error().http == 0 || out.error().http == 408 || out.error().http == 429 || out.error().http >= 500);
+        const bool cut       = detail::read_again(policy, r, out, attempt);
+        const bool retryable = cut || (!out && out.error().code != backend::ErrCode::Timeout && r.idempotent() && attempt < policy.retries &&
+                                       (out.error().http == 0 || out.error().http == 408 || out.error().http == 429 || out.error().http >= 500));
         if (!retryable) return out;
-        const auto wait = detail::backoff_for(policy, attempt, out.error());
-        if (policy.on_retry) policy.on_retry(r, out.error(), attempt + 1, wait);
+        const auto why  = cut ? detail::truncated_answer(*out) : out.error();
+        const auto wait = detail::backoff_for(policy, attempt, why);
+        if (policy.on_retry) policy.on_retry(r, why, attempt + 1, wait);
         if (!pause(wait)) return std::unexpected(deadline_error(std::format("{} {}", r.method, sanitize::redact_url(r.url))));
     }
 }

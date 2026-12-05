@@ -23,9 +23,88 @@ struct FakeTransport final : gitany::net::Transport {
     }
 };
 
+// Answers in turn, the last one for every request after it.
+struct SeqTransport final : gitany::net::Transport {
+    std::vector<gitany::backend::Request>         sent;
+    std::deque<gitany::backend::HttpResponseLike> answers;
+
+    gitany::backend::Result<gitany::backend::HttpResponseLike>
+    send(const gitany::backend::Request& r) override {
+        sent.push_back(r);
+        auto a = answers.front();
+        if (answers.size() > 1) answers.pop_front();
+        return a;
+    }
+};
+
+// The policy of the thread for one case: a short backoff, and what each retry said.
+struct ShortBackoff {
+    gitany::net::RetryPolicy saved = gitany::net::retry_policy();
+    std::vector<std::string> said;
+    ShortBackoff() {
+        auto& p    = gitany::net::retry_policy();
+        p.backoff  = std::chrono::milliseconds{1};
+        p.on_retry = [this](const gitany::backend::Request&, const gitany::backend::Error& e, int, std::chrono::milliseconds) { said.push_back(e.message); };
+    }
+    ~ShortBackoff() { gitany::net::retry_policy() = saved; }
+};
+
 } // namespace
 
 UTest net_suite{"net", [] {
+    "an idempotent read that arrives cut short is read again, and the retry says how much arrived (gitany#25, #13)"_test = [] {
+        ShortBackoff policy;
+        SeqTransport t;
+        gitany::backend::HttpResponseLike cut{200, "{\"half\":", false};
+        cut.headers.emplace_back("Content-Length", "4096");
+        t.answers = {cut, gitany::backend::HttpResponseLike{200, "{\"whole\":true}", true}};
+        gitany::backend::Request plan;
+        plan.url = "https://api.example.com/x";
+        gitany::auth::ResolvedToken tok{"Authorization", "Bearer t"};
+        tok.allowed_hosts = {"api.example.com"};
+        auto r = gitany::net::send_authed(t, tok, plan);
+        expect(fatal(static_cast<bool>(r)));
+        expect(eq(r->body_complete, true));
+        expect(eq(r->body, std::string("{\"whole\":true}")));
+        expect(eq(t.sent.size(), std::size_t{2}));
+        expect(fatal(eq(policy.said.size(), std::size_t{1})));
+        expect(policy.said[0].find("truncated response") != std::string::npos) << policy.said[0];
+        expect(policy.said[0].find("8 bytes read of 4096 declared") != std::string::npos) << policy.said[0];
+        // the same without a credential (a public read)
+        SeqTransport u;
+        u.answers = {cut, gitany::backend::HttpResponseLike{200, "{}", true}};
+        gitany::auth::ResolvedToken anon{};
+        anon.anonymous = true;
+        auto again = gitany::net::send_authed(u, anon, plan);
+        expect(fatal(static_cast<bool>(again)));
+        expect(eq(again->body_complete, true));
+        expect(eq(u.sent.size(), std::size_t{2}));
+    };
+
+    "a write that arrives cut short is not sent again; a read that stays cut short is returned as it came, after the retries"_test = [] {
+        ShortBackoff policy;
+        gitany::auth::ResolvedToken tok{"Authorization", "Bearer t"};
+        tok.allowed_hosts = {"api.example.com"};
+        SeqTransport w;
+        w.answers = {gitany::backend::HttpResponseLike{200, "{\"half\":", false}};
+        gitany::backend::Request post;
+        post.method = "POST";
+        post.url    = "https://api.example.com/x";
+        auto once = gitany::net::send_authed(w, tok, post);
+        expect(fatal(static_cast<bool>(once)));
+        expect(eq(once->body_complete, false));
+        expect(eq(w.sent.size(), std::size_t{1})) << "a POST is never repeated: the first one may have been applied";
+
+        SeqTransport g;
+        g.answers = {gitany::backend::HttpResponseLike{200, "{\"half\":", false}};
+        gitany::backend::Request get;
+        get.url = "https://api.example.com/x";
+        auto spent = gitany::net::send_authed(g, tok, get);
+        expect(fatal(static_cast<bool>(spent)));
+        expect(eq(spent->body_complete, false)) << "the caller that needs the body says so, as before";
+        expect(eq(g.sent.size(), std::size_t{4})) << "one send and the policy's three retries";
+        expect(eq(policy.said.size(), std::size_t{3}));
+    };
     "a url carrying a credential parameter is refused before sending"_test = [] {
         FakeTransport t;
         gitany::backend::Request bad;
