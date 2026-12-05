@@ -119,6 +119,7 @@ def contents(handler, prefix, path, method, base):
                            {"content": {"path": name, "sha": None if prefix == "gitcode" else blob_id(data)},
                             "commit": {"sha": "c0ffee%034d" % len(FILES)}})
     return True
+PR_READS = {}  # github pull request number -> how many times it was read (a lazy verdict settles on a later read)
 RATE_LIMITED = set()  # tokens that got a 429, for a case to count them
 LINKS = []  # gitlab: the release links made in this run — the list starts empty
 GITCODE_UPLOADED = []  # gitcode: assets this run put on a release
@@ -271,6 +272,47 @@ class Handler(BaseHTTPRequestHandler):
                 "html_url": "https://127.0.0.1/o/r/pulls/" + str(number),
                 "head": {"ref": head, "sha": self.SHA_DEV if head == "dev" else self.SHA_MAIN},
                 "base": {"ref": base}, "user": {"login": "ada"}}
+
+    # github's pull requests by number, in the shape measured 2026-12-05 (gitany#25): a get names its
+    # base's commit, its head's repository, the maintainer flag and its mergeability. GitHub computes
+    # the verdict lazily — `unknown` until a later read — and says `unknown` of a merged one for ever.
+    GITHUB_PRS = {
+        12: {"state": "open", "mergeable": True, "mergeable_state": "clean"},
+        20: {"state": "open", "mergeable": True, "mergeable_state": "blocked"},
+        21: {"state": "open", "mergeable": True, "mergeable_state": "behind"},
+        22: {"state": "open", "lazy": 2},          # unknown for two reads
+        23: {"state": "closed", "merged": True, "mergeable": None, "mergeable_state": "unknown"},
+        24: {"state": "open", "draft": True, "mergeable": None, "mergeable_state": "draft", "fork": True},
+        25: {"state": "open", "mergeable": False, "mergeable_state": "dirty"},
+        26: {"state": "open", "lazy": 1},          # unknown for one read
+        27: {"state": "open", "lazy": 10 ** 6},    # never settles
+        28: {"state": "open", "lazy": 1},          # unknown for one read (a merge that does not wait meets it)
+    }
+
+    def github_pull(self, number):
+        spec = dict(self.GITHUB_PRS.get(number, {"state": "open", "mergeable": True, "mergeable_state": "clean"}))
+        with LOCK:
+            PR_READS[number] = PR_READS.get(number, 0) + 1
+            seen = PR_READS[number]
+        lazy = spec.pop("lazy", 0)
+        if lazy:
+            spec.update(mergeable=None, mergeable_state="unknown") if seen <= lazy else spec.update(mergeable=True, mergeable_state="clean")
+        fork = spec.pop("fork", False)
+        merged = spec.pop("merged", False)
+        pr = self.pull(number, "Add x", spec.pop("state"))
+        pr["head"] = {"ref": "dev", "sha": self.SHA_DEV, "repo": {"full_name": "fork/r" if fork else "o/r"}}
+        pr["base"] = {"ref": "main", "sha": self.SHA_MAIN, "repo": {"full_name": "o/r"}}
+        pr.update(draft=spec.pop("draft", False), maintainer_can_modify=fork, merged_at="2026-12-01T00:00:00Z" if merged else None, **spec)
+        return pr
+
+    def github_merge(self, number, h):
+        j = self.json_body or {}
+        if j.get("sha") and j["sha"] != self.SHA_DEV:  # the platform guards --expect-head too
+            self.json_reply(409, {"message": "Head branch was modified. Review and try the merge again."}, h)
+        elif self.GITHUB_PRS.get(number, {}).get("mergeable_state") in ("blocked", "behind") and not self.token().startswith("ADMIN"):
+            self.json_reply(405, {"message": "Required status check \"ci\" is expected."}, h)  # an administrator is let through
+        else:
+            self.json_reply(200, {"sha": "c0ffee" + "0" * 34, "merged": True, "message": "Pull Request successfully merged"}, h)
 
     def issue(self, number, title, state="open"):
         return {"number": number, "id": 700 + number, "title": title, "state": state,
@@ -696,9 +738,16 @@ class Handler(BaseHTTPRequestHandler):
             self.json_reply(200, {"total_count": 1, "incomplete_results": False, "items": [
                 {"name": "tool.cpp", "path": "src/tool.cpp",
                  "html_url": base + "/acme/my-tool/blob/main/src/tool.cpp"}]}, h)
+        elif re.search(r"/repos/o/r/pulls/\d+$", api) and method == "GET":
+            self.json_reply(200, self.github_pull(int(api.rsplit("/", 1)[1])), h)
+        elif re.search(r"/repos/o/r/pulls/\d+/merge$", api) and method == "PUT":
+            self.github_merge(int(api.split("/")[-2]), h)
         elif api.endswith("/pulls") and method == "GET":
             self.json_reply(200, [{"number": 12, "id": 912, "title": "Add x", "state": "open", "merged_at": None,
-                                   "user": {"login": "ada"}, "head": {"ref": "dev"}, "base": {"ref": "main"},
+                                   "user": {"login": "ada"},
+                                   # a list names the commits and the head's repository, and no mergeability or maintainer flag (measured 2026-12-05)
+                                   "head": {"ref": "dev", "sha": self.SHA_DEV, "repo": {"full_name": "o/r"}},
+                                   "base": {"ref": "main", "sha": self.SHA_MAIN},
                                    "html_url": base + "/o/r/pull/12"}], h)
         elif api.endswith("/issues") and method == "GET":
             # github's issues feed carries pull requests too, marked with a pull_request object

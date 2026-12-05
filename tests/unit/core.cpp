@@ -739,4 +739,96 @@ UTest core_suite{"core", [] {
         expect(eq(replaced->action, std::string("replaced")));
         fs::remove_all(dir);
     };
+
+    // The gate before a merge (gitany#25, #1 #6): what the platform's verdict, the head and the
+    // flags decide, as a table. Pure: nothing is read or sent.
+    "the merge gate: every verdict, with and without --admin — blocked and behind pass only for an administrator's request, nothing else does"_test = [] {
+        using gitany::core::MergeOptions;
+        const auto pr = [](std::string state, std::string merge_state, bool draft = false, bool merged = false) {
+            return nlohmann::json{{"state", state}, {"merge_state", merge_state}, {"draft", draft}, {"merged", merged}, {"head_sha", "aaa"}};
+        };
+        struct Row { std::string_view name; nlohmann::json pr; MergeOptions o; bool go; std::string_view says; std::string bypassed; };
+        MergeOptions plain{.platform = "github"};
+        MergeOptions admin{.admin = true, .platform = "github"};
+        const Row rows[]{
+            {"clean goes",                         pr("open", "clean"),    plain, true,  "",                      ""},
+            {"unstable is the platform's",         pr("open", "unstable"), plain, true,  "",                      ""},
+            {"other is the platform's",            pr("open", "other"),    plain, true,  "",                      ""},
+            {"blocked is refused",                 pr("open", "blocked"),  plain, false, "blocked by the platform's rules", ""},
+            {"blocked names the way through",      pr("open", "blocked"),  plain, false, "--admin",               ""},
+            {"blocked passes for --admin",         pr("open", "blocked"),  admin, true,  "",                      "blocked"},
+            {"behind is refused",                  pr("open", "behind"),   plain, false, "behind its base",       ""},
+            {"behind passes for --admin",          pr("open", "behind"),   admin, true,  "",                      "behind"},
+            {"a conflict is no one's to merge",    pr("open", "conflict"), admin, false, "conflicts with its base", ""},
+            {"a draft verdict is no one's",        pr("open", "draft"),    admin, false, "is a draft",            ""},
+            {"a draft is no one's",                pr("open", "clean", true), admin, false, "is a draft",          ""},
+            {"closed is no one's",                 pr("closed", "clean"),  admin, false, "is closed",             ""},
+            {"merged is no one's",                 pr("merged", "unknown", false, true), admin, false, "already merged", ""},
+            {"unknown is refused with the wait",   pr("open", "unknown"),  plain, false, "--wait-mergeable 10",   ""},
+            {"unknown is not --admin's to pass",   pr("open", "unknown"),  admin, false, "not computed yet",      ""},
+        };
+        for (const auto& r : rows) {
+            const auto v = gitany::core::merge_gate(r.pr, "7", r.o);
+            expect(eq(!v.refuse.has_value(), r.go)) << r.name;
+            if (!r.says.empty()) {
+                expect(fatal(v.refuse.has_value())) << r.name;
+                expect(v.refuse->message.find(r.says) != std::string::npos || v.refuse->remedy.find(r.says) != std::string::npos) << r.name << ": " << v.refuse->message << " / " << v.refuse->remedy;
+                expect(eq(v.refuse->code, ErrCode::Conflict)) << r.name;
+            }
+            expect(eq(v.bypassed, r.bypassed)) << r.name;
+        }
+    };
+
+    "the merge gate: a head that moved, a verdict being waited for, and a platform that states none"_test = [] {
+        using gitany::core::MergeOptions;
+        nlohmann::json open_unknown{{"state", "open"}, {"merge_state", "unknown"}, {"head_sha", "aaa"}};
+        // --expect-head: the head read must be the one named, whatever else holds
+        MergeOptions pinned{.expect_head = "bbb", .platform = "github"};
+        auto moved = gitany::core::merge_gate(nlohmann::json{{"state", "open"}, {"merge_state", "clean"}, {"head_sha", "aaa"}}, "7", pinned);
+        expect(fatal(moved.refuse.has_value()));
+        expect(moved.refuse->message.find("head is aaa, not bbb") != std::string::npos) << moved.refuse->message;
+        // unknown with a wait asks the caller to settle; once settled and still unknown it is final
+        MergeOptions waiting{.wait_s = 10, .platform = "github"};
+        auto settle = gitany::core::merge_gate(open_unknown, "7", waiting);
+        expect(eq(settle.settle, true));
+        expect(eq(settle.refuse.has_value(), false));
+        waiting.waited = true;
+        auto final_ = gitany::core::merge_gate(open_unknown, "7", waiting);
+        expect(fatal(final_.refuse.has_value()));
+        expect(final_.refuse->message.find("still unknown after 10s") != std::string::npos) << final_.refuse->message;
+        // a platform that states no mergeability: left to the merge's own answer — and a wait would change nothing
+        nlohmann::json silent{{"state", "open"}, {"head_sha", "aaa"}};
+        expect(eq(gitany::core::merge_gate(silent, "7", MergeOptions{.platform = "gitee"}).refuse.has_value(), false));
+        auto useless = gitany::core::merge_gate(silent, "7", MergeOptions{.wait_s = 5, .platform = "gitee"});
+        expect(fatal(useless.refuse.has_value()));
+        expect(eq(useless.refuse->code, ErrCode::Usage));
+        expect(useless.refuse->message.find("states no mergeability") != std::string::npos) << useless.refuse->message;
+    };
+
+    "settle_mergeable reads an open pull request again until its verdict is stated; a merged one is not waited for; the wait is bounded"_test = [] {
+        using gitany::core::settle_mergeable;
+        const auto pr = [](std::string state, std::string merge_state) { return nlohmann::json{{"state", state}, {"merge_state", merge_state}}; };
+        int reads = 0;
+        const auto becomes_clean_on_the_third = [&]() -> Result<nlohmann::json> { return pr("open", ++reads >= 2 ? "clean" : "unknown"); };
+        auto settled = settle_mergeable(pr("open", "unknown"), becomes_clean_on_the_third, 5, std::chrono::milliseconds{1});
+        expect(fatal(static_cast<bool>(settled))) << why(settled);
+        expect(eq(settled->settled, true));
+        expect(eq(settled->data["merge_state"], std::string("clean")));
+        expect(eq(reads, 2));
+        reads = 0;
+        const auto never = [&]() -> Result<nlohmann::json> { ++reads; return pr("open", "unknown"); };
+        auto spent = settle_mergeable(pr("open", "unknown"), never, 1, std::chrono::milliseconds{50});
+        expect(fatal(static_cast<bool>(spent))) << why(spent);
+        expect(eq(spent->settled, false)) << "not final, and said so";
+        expect(eq(spent->data["merge_state"], std::string("unknown"))) << "the last read is the answer";
+        expect(reads >= 1 && reads <= 25) << reads << " reads in a bounded second";
+        reads = 0;
+        auto merged = settle_mergeable(pr("merged", "unknown"), never, 30, std::chrono::milliseconds{1});
+        expect(fatal(static_cast<bool>(merged))) << why(merged);
+        expect(eq(merged->settled, true)) << "unknown is all a merged one ever says: there is nothing to wait for";
+        expect(eq(reads, 0));
+        auto failing = settle_mergeable(pr("open", "unknown"), []() -> Result<nlohmann::json> { return std::unexpected(Error{ErrCode::Remote, "boom", "retry"}); }, 5,
+                                        std::chrono::milliseconds{1});
+        expect(!failing) << "a failed read ends the wait with its error";
+    };
 }};

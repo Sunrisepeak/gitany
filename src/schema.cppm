@@ -117,6 +117,7 @@ inline constexpr Opt expect_sha_opt{"expect-sha", '\0', "sha", "replace the file
 inline constexpr Opt interval_opt{"interval", '\0', "SECONDS", "seconds between two reads of the run (default 10)", {}};
 inline constexpr Opt exit_status_flag{"exit-status", '\0', "", "a run that did not succeed exits 5 (the answer is the run either way)", {}, false, true};
 inline constexpr Opt wait_mergeable_opt{"wait-mergeable", '\0', "SECONDS", "wait this long for the platform to compute mergeability (0: one read, no wait)", {}};
+inline constexpr Opt admin_flag{"admin", '\0', "", "send the merge although the platform says blocked or behind: the platform decides for this account (an administrator a ruleset lets through); a draft, a conflict or a moved head is still refused", {}, false, true};
 
 // The options a verb cannot run without: refused before any request, named.
 inline constexpr Opt title_req_opt{"title", 't', "text", "the title", {}, true};
@@ -175,7 +176,8 @@ inline constexpr std::array issue_create_opts{title_req_opt, body_opt, body_file
 inline constexpr std::array edit_opts{title_opt, body_opt, body_file_opt};
 inline constexpr std::array comment_opts{body_opt, body_file_opt};
 inline constexpr std::array labels_opt_only{labels_opt};
-inline constexpr std::array pr_merge_opts{method_opt, expect_head_opt, subject_opt, body_opt, wait_mergeable_opt};
+inline constexpr std::array pr_merge_opts{method_opt, expect_head_opt, subject_opt, body_opt, wait_mergeable_opt, admin_flag};
+inline constexpr std::array pr_get_opts{wait_mergeable_opt};
 inline constexpr std::array label_create_opts{color_opt, description_opt};
 inline constexpr std::array max_pages_opt_only{max_pages_opt};
 inline constexpr std::array run_list_opts{workflow_opt, branch_opt, sha_opt, event_opt, limit_opt, page_opt};
@@ -239,7 +241,7 @@ inline constexpr std::array asset_verbs{
 
 inline constexpr std::array pr_verbs{
     Verb{"list", backend::Op::pr_list, "the pull requests", "pr[]", Flow::op, false, false, true, none_arg, state_list_opts},
-    Verb{"get", backend::Op::pr_get, "the pull request by its number", "pr", Flow::op, false, false, true, number_arg_only, none_opt},
+    Verb{"get", backend::Op::pr_get, "the pull request by its number (--wait-mergeable waits for a verdict the platform has not computed yet)", "pr", Flow::op, false, false, true, number_arg_only, pr_get_opts},
     Verb{"create", backend::Op::pr_create, "open a pull request --head → --base", "action", Flow::op, false, true, true, none_arg, pr_create_opts},
     Verb{"edit", backend::Op::pr_edit, "change the title or the text", "action", Flow::op, false, true, true, number_arg_only, edit_opts},
     Verb{"comment", backend::Op::pr_comment, "comment (--body or --body-file)", "action", Flow::op, false, true, true, number_arg_only, comment_opts},

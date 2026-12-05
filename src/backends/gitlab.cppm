@@ -293,6 +293,8 @@ private:
     // The words of --method this platform serves for a merge.
     static constexpr backend::ValuesDecl option_values_[] = {
         {backend::Op::pr_merge, "method", rows::merge_methods, "a merge request is merged or squashed into its target; a rebase onto it is another endpoint there"},
+        // a flag with no word it serves: refused by name until a ruleset's bypass is measured here (gitany#25, #1)
+        {backend::Op::pr_merge, "admin", {}, "no way past a blocked or behind verdict was measured on this platform: its merge answers for itself"},
     };
     static std::string project_id(std::string_view org, std::string_view repo) {
         return url_encode(std::format("{}/{}", org, repo));

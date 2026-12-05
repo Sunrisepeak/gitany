@@ -63,7 +63,10 @@ constexpr BodyField issue_create_fields[]{{"title", "title", "string", "", true}
 // Pull requests › Merge a pull request: `merge_method` is one of merge, squash,
 // rebase; given nothing, the repository's own allowed method is used. The commit
 // the merge lands is named by `--subject` and `--body` when they are given.
-constexpr BodyField merge_fields[]{{"merge_method", "method", "string"}, {"commit_title", "subject", "string"}, {"commit_message", "body", "string"}};
+// `sha` makes the platform the guard of --expect-head: it answers 409 to a head that moved after
+// the read (the Merge a pull request reference), where the read-then-write alone leaves a window.
+constexpr BodyField merge_fields[]{{"merge_method", "method", "string"}, {"commit_title", "subject", "string"}, {"commit_message", "body", "string"},
+                                   {"sha", "expect_head", "string"}};
 // Actions › Create a workflow dispatch event: `ref`, and `inputs` as the
 // workflow declares them (each a string).
 constexpr BodyField dispatch_fields[]{{"ref", "ref", "string", "", true}};

@@ -462,6 +462,8 @@ private:
     // states one. Not measured — a merge is final, none was spent on it.
     static constexpr backend::ValuesDecl option_values_[] = {
         {backend::Op::pr_merge, "method", rows::merge_methods, "the v5 merge endpoint states one way to merge, and none other was measured"},
+        // a flag with no word it serves: refused by name until a ruleset's bypass is measured here (gitany#25, #1)
+        {backend::Op::pr_merge, "admin", {}, "no way past a blocked or behind verdict was measured on this platform: its merge answers for itself"},
     };
 
     std::vector<OpSpec> rows_; // per instance: the plan closures build urls from base_

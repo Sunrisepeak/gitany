@@ -1811,6 +1811,128 @@ Result<OpResult> run_download(net::Transport& t, const backend::Backend& b, cons
     return out;
 }
 
+// --- pr merge: the gate before the write (design §4.4; gitany#25 #1 #6) --------------------------
+//
+// A merge is sent only after the pull request was read, so a draft, a closed or merged change, a
+// conflict or a head that moved is refused with the reason and nothing is sent. The platform's
+// word for "this will not merge" is a prediction for an ordinary caller, though: whether
+// `blocked` or `behind` stops *this* account (an administrator the ruleset lets through) is the
+// platform's to say. `--admin` lets exactly those two words through to the request.
+
+struct MergeOptions {
+    std::string expect_head; // "" = any head
+    long        wait_s = 0;  // --wait-mergeable: how long to wait for a verdict not yet computed
+    bool        waited = false; // the wait already ran: a verdict still unknown is final
+    bool        admin  = false; // --admin: `blocked` and `behind` are the platform's to decide
+    std::string platform;       // named in the messages
+};
+
+struct MergeVerdict {
+    std::optional<Error> refuse;   // set: the merge is not sent
+    bool                 settle = false; // the verdict is not computed yet and the caller asked to wait
+    std::string          bypassed; // the platform's word --admin let through ("blocked" | "behind"), "" = none
+};
+
+// Whether the platform says anything of mergeability: a pull request that does not is left to
+// the platform's own answer to the merge.
+bool states_mergeability(const nlohmann::json& pr) {
+    return (pr.contains("mergeable") && !pr["mergeable"].is_null()) || (pr.contains("merge_state") && pr["merge_state"].is_string());
+}
+
+// The verdict on a pull request as `pr get` shaped it. Pure: nothing is read or sent here.
+MergeVerdict merge_gate(const nlohmann::json& pr, std::string_view number, const MergeOptions& o) {
+    MergeVerdict v;
+    const auto conflict = [&](std::string message, std::string remedy) {
+        v.refuse = Error{ErrCode::Conflict, std::move(message), std::move(remedy)};
+        return v;
+    };
+    const auto flag = [&](std::string_view key) {
+        const auto it = pr.find(std::string(key));
+        return it != pr.end() && it->is_boolean() && it->get<bool>();
+    };
+    const std::string state = backend::jstr(pr, "state");
+    if (flag("merged") || state == "merged")
+        return conflict(std::format("pull request #{} is already merged", number), "read it with gitany pr get; nothing was merged");
+    if (state == "closed")
+        return conflict(std::format("pull request #{} is closed", number), "reopen it first, or open a new pull request; nothing was merged");
+    if (flag("draft"))
+        return conflict(std::format("pull request #{} is a draft", number),
+                        "mark it ready for review on the platform, then merge (github's REST API has no route for that: its web page, or the GraphQL mutation markPullRequestReadyForReview)");
+    const std::string head = backend::jstr(pr, "head_sha");
+    if (!o.expect_head.empty() && head != o.expect_head)
+        return conflict(std::format("pull request #{}'s head is {}, not {}", number, head.empty() ? "not stated" : head, o.expect_head),
+                        "the change moved since it was read: read it again, then merge the head you meant; nothing was merged");
+    if (!states_mergeability(pr)) {
+        if (o.wait_s > 0) {
+            v.refuse = Error{ErrCode::Usage, std::format("{} states no mergeability, so --wait-mergeable would change nothing", o.platform),
+                             "drop --wait-mergeable: the platform decides the merge"};
+            return v;
+        }
+        return v; // no mergeability at all: the platform decides, as before
+    }
+    std::string word = pr.contains("merge_state") && pr["merge_state"].is_string() ? pr["merge_state"].get<std::string>() : std::string{};
+    if (word.empty() && pr.contains("mergeable") && pr["mergeable"].is_boolean()) word = pr["mergeable"].get<bool>() ? "clean" : "conflict";
+    if (word == "conflict")
+        return conflict(std::format("pull request #{} conflicts with its base", number), "resolve the conflict (gitany pr get shows the branches), push, then merge");
+    if (word == "draft")
+        return conflict(std::format("pull request #{} is a draft", number), "mark it ready for review, then merge");
+    if (word == "blocked" || word == "behind") {
+        if (o.admin) {
+            v.bypassed = word;
+            return v;
+        }
+        return word == "blocked"
+                   ? conflict(std::format("pull request #{} is blocked by the platform's rules", number),
+                              "check the required reviews and checks (gitany pr get; gitany commit checks), then merge; an administrator the rules let through can pass --admin")
+                   : conflict(std::format("pull request #{} is behind its base", number),
+                              "update the branch from the base, then merge; an administrator the rules let through can pass --admin");
+    }
+    if (word == "unknown" || word.empty()) {
+        if (o.waited)
+            return conflict(std::format("pull request #{}'s mergeability was still unknown after {}s", number, o.wait_s),
+                            "read it with gitany pr get, or merge from the platform's web UI; nothing was merged");
+        if (o.wait_s <= 0)
+            return conflict(std::format("pull request #{}'s mergeability is not computed yet", number),
+                            "retry with --wait-mergeable 10, or read it with gitany pr get");
+        v.settle = true;
+        return v;
+    }
+    return v; // clean; unstable and other are the platform's to decide
+}
+
+struct Settled {
+    nlohmann::json data;
+    bool           settled = false; // the platform stated its verdict (or there is none to wait for)
+};
+
+// A pull request read again until the platform has computed its mergeability — GitHub does so
+// lazily, on a first read, and answers `unknown` meanwhile — or `wait_s` seconds have passed.
+// Only an open pull request is waited for: `unknown` is all GitHub ever says of a merged one
+// (measured 2026-12-05), and it never changes. The wait ends with the command's deadline.
+Result<Settled> settle_mergeable(nlohmann::json first, const std::function<Result<nlohmann::json>()>& read, long wait_s,
+                                 std::chrono::milliseconds step = std::chrono::seconds{2}) {
+    const auto unsettled = [](const nlohmann::json& pr) {
+        return backend::jstr(pr, "state") == "open" && backend::jstr(pr, "merge_state") == "unknown";
+    };
+    Settled out{std::move(first), false};
+    if (!unsettled(out.data)) {
+        out.settled = true;
+        return out;
+    }
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(wait_s);
+    while (std::chrono::steady_clock::now() < deadline) {
+        if (!net::pause(step)) return std::unexpected(net::deadline_error("waiting for the pull request's mergeability"));
+        auto again = read();
+        if (!again) return std::unexpected(again.error());
+        out.data = std::move(*again);
+        if (!unsettled(out.data)) {
+            out.settled = true;
+            return out;
+        }
+    }
+    return out;
+}
+
 // Waits for a run to finish (gitany#21, V5; design §7.7): the run is read every
 // `interval`, its jobs with it once it is done. The wait is bounded by the
 // command's deadline (--timeout), never by a limit of its own.

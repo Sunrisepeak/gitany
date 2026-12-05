@@ -647,6 +647,123 @@ E2E replay{"replay", [] {
         expect(eq(mentions(to_file, token), false));
     };
 
+    "pr get says where a push goes — the base's commit, the head's repository, whether maintainers may push — and a list says what it knows and nothing more (gitany#25 #5)"_test = [&] {
+        if (platform.base.empty()) skip(platform.why_not());
+        const auto dir = platform.dir("pr-shape");
+        auto own = platform.github({"pr", "get", "12", "-R", "o/r", "--json"}, dir);
+        expect(fatal(e2e::succeeded(own))) << show(own);
+        expect(eq(document(own)["data"]["base_sha"], std::string(40, 'b'))) << show(own);
+        expect(eq(document(own)["data"]["head_repo"], "o/r"));
+        expect(eq(document(own)["data"]["maintainer_can_modify"], false));
+        auto fork = platform.github({"pr", "get", "24", "-R", "o/r", "--json"}, dir);
+        expect(fatal(e2e::succeeded(fork))) << show(fork);
+        expect(eq(document(fork)["data"]["head_repo"], "fork/r")) << "a fork's, not the base's";
+        expect(eq(document(fork)["data"]["maintainer_can_modify"], true));
+        auto list = platform.github({"pr", "list", "-R", "o/r", "--json"}, dir);
+        expect(fatal(e2e::succeeded(list))) << show(list);
+        expect(eq(document(list)["data"][0]["base_sha"], std::string(40, 'b')));
+        expect(eq(document(list)["data"][0]["head_repo"], "o/r"));
+        expect(eq(document(list)["data"][0]["maintainer_can_modify"].is_null(), true)) << "a list does not state it: null, never false";
+        expect(eq(document(list)["data"][0]["merge_state"].is_null(), true)) << "nor its mergeability";
+    };
+
+    "pr get --wait-mergeable reads again until the platform has computed its verdict; a verdict that never comes is the last read and a degradation, not an error; a merged pull request is not waited for (gitany#25 #6)"_test = [&] {
+        if (platform.base.empty()) skip(platform.why_not());
+        const auto dir = platform.dir("pr-wait");
+        const auto reads = [&](std::string_view number) {
+            std::size_t n = 0;
+            for (const auto& r : platform.requests())
+                if (r["method"] == "GET" && r["path"].get<std::string>().ends_with(std::format("/pulls/{}", number))) ++n;
+            return n;
+        };
+        auto once = platform.github({"pr", "get", "26", "-R", "o/r", "--json"}, dir);
+        expect(fatal(e2e::succeeded(once))) << show(once);
+        expect(eq(document(once)["data"]["merge_state"], "unknown")) << "GitHub computes it on a first read and says unknown meanwhile";
+        const auto before = reads("22");
+        auto waited = platform.github({"pr", "get", "22", "-R", "o/r", "--wait-mergeable", "30", "--json"}, dir);
+        expect(fatal(e2e::succeeded(waited))) << show(waited);
+        expect(eq(document(waited)["data"]["merge_state"], "clean")) << show(waited);
+        expect(eq(reads("22") - before, std::size_t{3})) << "the first read and two more, until it settled";
+        expect(eq(mentions(waited, "still unknown"), false)) << show(waited);
+        auto never = platform.github({"pr", "get", "27", "-R", "o/r", "--wait-mergeable", "3", "--json"}, dir);
+        expect(fatal(e2e::succeeded(never))) << show(never);
+        expect(eq(document(never)["data"]["merge_state"], "unknown"));
+        expect(mentions(never, "still unknown after 3s")) << "the last read is the answer, and it says it is not final";
+        const auto merged_before = reads("23");
+        auto merged = platform.github({"pr", "get", "23", "-R", "o/r", "--wait-mergeable", "30", "--json"}, dir);
+        expect(fatal(e2e::succeeded(merged))) << show(merged);
+        expect(eq(reads("23") - merged_before, std::size_t{1})) << "unknown is all github says of a merged one: no wait";
+        auto bad = platform.github({"pr", "get", "12", "-R", "o/r", "--wait-mergeable", "soon", "--json"}, dir);
+        expect(fatal(e2e::exited(bad, 2))) << show(bad);
+        auto none = platform.gitcode({"pr", "get", "12", "-R", "o/r", "--wait-mergeable", "5", "--json"}, dir);
+        expect(fatal(e2e::exited(none, 2))) << show(none);
+        expect(mentions(none, "states no mergeability")) << show(none);
+    };
+
+    "pr merge: blocked and behind stop at the gate unless --admin lets the platform decide; a draft, a conflict and a moved head stay refused; --wait-mergeable works (gitany#25 #1 #6)"_test = [&] {
+        if (platform.base.empty()) skip(platform.why_not());
+        const auto dir = platform.dir("pr-admin");
+        const auto merged_ = [&](std::size_t from, std::string_view number) {
+            const auto log = platform.requests(); // by value: one copy, not a reference into a temporary
+            for (std::size_t i = from; i < log.size(); ++i) {
+                const auto& r = log[i];
+                if (r["method"] == "PUT" && r["path"].get<std::string>().ends_with(std::format("/pulls/{}/merge", number))) return true;
+            }
+            return false;
+        };
+        // without --admin: refused by the gate, nothing sent, and the remedy names the way through
+        auto from = platform.requests().size();
+        auto blocked = platform.github({"pr", "merge", "20", "-R", "o/r", "--yes", "--json"}, dir);
+        expect(fatal(e2e::exited(blocked, 8))) << show(blocked);
+        expect(mentions(blocked, "--admin")) << show(blocked);
+        expect(eq(merged_(from, "20"), false)) << "the merge was not sent";
+        // with --admin and an account the rules do not let through: the request goes, the platform refuses
+        from = platform.requests().size();
+        auto refused = platform.github({"pr", "merge", "20", "-R", "o/r", "--admin", "--yes", "--json"}, dir);
+        expect(fatal(e2e::exited(refused, 5))) << show(refused);
+        expect(eq(merged_(from, "20"), true)) << "the platform was asked, which is what --admin is for";
+        expect(mentions(refused, "admin: merging past the platform's 'blocked' verdict")) << "the bypass is a degradation";
+        // with an account it lets through: merged, and --expect-head is the platform's guard too
+        const std::string admin = "ADMIN" + std::string(27, 'A');
+        for (const std::string number : {"20", "21"}) {
+            auto done = platform.github({"pr", "merge", number, "-R", "o/r", "--admin", "--expect-head", std::string(40, 'c'), "--yes", "--json"}, dir,
+                                        {{"GITANY_TOKEN_GITHUB", admin}});
+            expect(fatal(e2e::succeeded(done))) << show(done);
+            expect(eq(document(done)["data"]["action"], "merged")) << show(done);
+        }
+        const auto log = platform.requests(); // a copy: requests() returns the log by value
+        nlohmann::json put;
+        for (const auto& r : log)
+            if (r["method"] == "PUT" && r["path"].get<std::string>().ends_with("/pulls/21/merge")) put = r;
+        expect(fatal(put.contains("json") && put["json"].is_object())) << "the merge's body was logged";
+        expect(eq(put["json"].value("sha", std::string{}), std::string(40, 'c'))) << "--expect-head reached the platform as `sha`: " << put.dump();
+        // what no account can merge stays refused, --admin or not
+        for (const auto& [number, why] : {std::pair<std::string, std::string>{"25", "conflicts"}, {"24", "is a draft"}, {"23", "already merged"}}) {
+            from = platform.requests().size();
+            auto no = platform.github({"pr", "merge", number, "-R", "o/r", "--admin", "--yes", "--json"}, dir, {{"GITANY_TOKEN_GITHUB", admin}});
+            expect(fatal(e2e::exited(no, 8))) << show(no);
+            expect(mentions(no, why)) << number << ": " << show(no);
+            expect(eq(merged_(from, number), false)) << number << ": nothing was sent";
+        }
+        from = platform.requests().size();
+        auto moved = platform.github({"pr", "merge", "20", "-R", "o/r", "--admin", "--expect-head", std::string(40, 'f'), "--yes", "--json"}, dir, {{"GITANY_TOKEN_GITHUB", admin}});
+        expect(fatal(e2e::exited(moved, 8))) << show(moved);
+        expect(eq(merged_(from, "20"), false)) << "a head that moved merges nothing";
+        // a platform it was not measured on refuses it by name, before any request
+        from = platform.requests().size();
+        auto gc = platform.gitcode({"pr", "merge", "12", "-R", "o/r", "--admin", "--yes", "--json"}, dir);
+        expect(fatal(e2e::exited(gc, 2))) << show(gc);
+        expect(mentions(gc, "carries no --admin for pr.merge")) << show(gc);
+        expect(eq(platform.requests().size(), from)) << "nothing was sent";
+        // --wait-mergeable: refused by name on every real run in 2026.12.4.1; it waits for the verdict now
+        auto waited = platform.github({"pr", "merge", "22", "-R", "o/r", "--wait-mergeable", "30", "--yes", "--json"}, dir);
+        expect(fatal(e2e::succeeded(waited))) << show(waited);
+        expect(eq(document(waited)["data"]["action"], "merged")) << show(waited);
+        auto fast = platform.github({"pr", "merge", "28", "-R", "o/r", "--yes", "--json"}, dir);
+        expect(fatal(e2e::exited(fast, 8))) << show(fast);
+        expect(mentions(fast, "--wait-mergeable 10")) << "an unknown verdict is refused with the way to wait";
+    };
+
     "api: a 2xx that carries no body succeeded — data is null in every format, not 'not JSON' (a dispatch answers 204; gitany#25 #12)"_test = [&] {
         if (platform.base.empty()) skip(platform.why_not());
         const auto dir = platform.dir("api-204");
@@ -1964,8 +2081,9 @@ fields = [{{ to = "id", from = "/id", conv = "id" }}, {{ to = "tag", from = "/ta
             return it != d.end() ? *it : nlohmann::json();
         };
         // the options that never shape a request: what a create does when the object exists;
-        // --expect-head is read by the merge's own flow (the pull request first), never sent
-        static const std::set<std::string, std::less<>> control{"on-exists", "expect-head"};
+        // --expect-head, --admin and --wait-mergeable are read by the merge's own flow (the pull request
+        // first): they change what is sent, not the request's fields — their own cases state how
+        static const std::set<std::string, std::less<>> control{"on-exists", "expect-head", "admin", "wait-mergeable"};
         // a value for each argument and option, by name
         const auto sample = [](std::string_view name) -> std::string {
             if (name == "tag") return "v9";
