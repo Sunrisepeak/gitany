@@ -1331,6 +1331,11 @@ public:
     // The values of an option a platform serves for a verb, where it serves
     // only some of them; nullptr when it states nothing (it serves them all).
     virtual std::span<const ValuesDecl> option_values() const { return {}; }
+    // What the platform's contents route does with a write its account may not make:
+    // github answers 404 (and ignores a pull request's allow-edits-from-maintainers).
+    // Said after a refused write whose repository reads, so the 404 is explained
+    // as a permission rather than as a missing path (gitany#25, #14). "" = nothing stated.
+    virtual std::string_view contents_write_note() const { return {}; }
     const ValuesDecl* values_of(Op op, std::string_view option) const {
         for (const auto& d : option_values())
             if (d.op == op && d.option == option) return &d;

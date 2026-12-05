@@ -25,6 +25,8 @@ using enum Conv;
 constexpr Header accept[]       = {{"Accept", "application/vnd.github+json"}, {"X-GitHub-Api-Version", "2022-11-28"}};
 constexpr Header accept_json[]   = {{"Accept", "application/vnd.github+json"}, {"X-GitHub-Api-Version", "2022-11-28"},
                                     {"Content-Type", "application/json"}};
+// The raw media type: the file's own bytes, not a JSON object about them.
+constexpr Header accept_raw[]    = {{"Accept", "application/vnd.github.raw+json"}, {"X-GitHub-Api-Version", "2022-11-28"}};
 constexpr std::string_view list_query = "per_page={#limit}&page={#page}";
 
 // the primitives (design §4.2): the shapes v0.2's plan closures stated in code.
@@ -325,6 +327,11 @@ public:
     // Not measured: the shapes are the reference's.
     std::span<const OpSpec> ops() const override { return rows_; }
     std::span<const backend::SupportDecl> support() const override { return unsupported_; }
+    // Reported on 2026-12-05 (gitany#25, #14) on a contributor's fork: the write answers 404
+    // although the repository reads and the pull request allows edits from maintainers.
+    std::string_view contents_write_note() const override {
+        return "someone else's fork is not written through the contents route, even when its pull request allows edits from maintainers: push with git";
+    }
     std::optional<Request> asset_content(const Vars& v) const override {
         Request r = request("GET", repo_path(v) + "/releases/assets/" + std::string(url_encode(var(v, "asset_id"))), false);
         r.headers[std::string(rows::asset_content_headers[0].name)] = std::string(rows::asset_content_headers[0].value);
@@ -407,7 +414,12 @@ private:
             // file's blob sha and base64 content; a write PUTs both create and update,
             // the update naming the sha it replaces (409 when stale, 422 when missing).
             {.op = Op::file_get, .method = "GET", .path = "repos/{owner}/{repo}/contents/{#path}", .query = "{?ref=ref}",
-             .headers = rows::accept},
+             .headers = rows::accept, .when = "!raw"},
+            // A file over 1 MB answers `encoding: none` and no content (measured 2026-12-05 on a
+            // 14.5 MB file); the raw media type answers its bytes (all 14,548,958 of them),
+            // up to the route's 100 MB.
+            {.op = Op::file_get, .method = "GET", .path = "repos/{owner}/{repo}/contents/{#path}", .query = "{?ref=ref}",
+             .headers = rows::accept_raw, .when = "raw"},
             {.op = Op::file_put, .method = "PUT", .path = "repos/{owner}/{repo}/contents/{#path}", .headers = rows::accept_json,
              .body_fields = rows::file_put_fields},
             // Releases › Get the latest release: the most recent that is neither a

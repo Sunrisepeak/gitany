@@ -561,6 +561,63 @@ E2E replay{"replay", [] {
         expect(eq(document(pushes)["data"][0]["head_repo"], "fork/r"));
     };
 
+    "file get of a file past the contents route's inline limit never answers an empty file: the size and sha are the platform's, text is null with a degradation, and -o writes the verified bytes (gitany#25 #8)"_test = [&] {
+        if (platform.base.empty()) skip(platform.why_not());
+        const auto dir = platform.dir("file-big");
+        std::string big;
+        while (big.size() < 1'200'000) big += "0123456789abcdef\n";
+        write_text(dir / "big.txt", big);
+        auto put = platform.github({"file", "put", "big/file.txt", "-R", "o/r", "--from", "big.txt", "-m", "big", "--json"}, dir);
+        expect(fatal(e2e::succeeded(put))) << show(put);
+        const auto sha = document(put)["data"]["sha"].get<std::string>();
+        // without -o: the file's identity, honestly — not size 0 and text ""
+        auto bare = platform.github({"file", "get", "big/file.txt", "-R", "o/r", "--json"}, dir);
+        expect(fatal(e2e::succeeded(bare))) << show(bare);
+        expect(eq(document(bare)["data"]["size"], static_cast<long long>(big.size()))) << show(bare);
+        expect(eq(document(bare)["data"]["sha"], sha)) << show(bare);
+        expect(eq(document(bare)["data"]["text"].is_null(), true)) << show(bare);
+        bool said = false; // the harness's own TLS note is a degradation too: look for ours among them
+        for (const auto& note : document(bare)["meta"]["degradations"])
+            said = said || note.get<std::string>().starts_with(std::to_string(big.size()) + " bytes: the platform does not return the file inline");
+        expect(said) << "a degradation names the size and what to do: " << show(bare);
+        // with -o: the bytes, read by the raw route and checked against the blob id
+        auto to_file = platform.github({"file", "get", "big/file.txt", "-R", "o/r", "-o", "big.out", "--json"}, dir);
+        expect(fatal(e2e::succeeded(to_file))) << show(to_file);
+        std::ifstream in(dir / "big.out", std::ios::binary);
+        const std::string got((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        expect(eq(got == big, true)) << "the file holds every byte";
+        expect(eq(document(to_file)["data"]["size"], static_cast<long long>(big.size())));
+        expect(eq(document(to_file)["data"]["text"].is_null(), true)) << "past the inline limit the document carries no text";
+    };
+
+    "file get refuses bytes that are not the blob the platform names: verify, exit 6 — never a file that is short or other than stated (gitany#25 #8)"_test = [&] {
+        if (platform.base.empty()) skip(platform.why_not());
+        const auto dir = platform.dir("file-blob");
+        write_text(dir / "one.json", "{\"v\":1}\n");
+        auto put = platform.github({"file", "put", "blob/a.json", "-R", "o/r", "--from", "one.json", "-m", "m", "--json"}, dir);
+        expect(fatal(e2e::succeeded(put))) << show(put);
+        auto bad = platform.github({"file", "get", "blob/a.json", "-R", "o/r", "--json"}, dir, {{"GITANY_TOKEN_GITHUB", std::string("BADBLOB") + std::string(25, 'A')}});
+        expect(fatal(e2e::exited(bad, 6))) << show(bad);
+        expect(mentions(bad, "not the " + std::string(40, '0') + " the platform states")) << show(bad);
+        auto good = platform.github({"file", "get", "blob/a.json", "-R", "o/r", "--json"}, dir);
+        expect(fatal(e2e::succeeded(good))) << show(good);
+    };
+
+    "file put to a repository the account reads but may not write says so: an auth error naming the route's limit, not 'check the owner/repo/tag' (gitany#25 #14)"_test = [&] {
+        if (platform.base.empty()) skip(platform.why_not());
+        const auto dir = platform.dir("file-fork");
+        write_text(dir / "one.json", "{\"v\":1}\n");
+        auto put = platform.github({"file", "put", "a.json", "-R", "fork/r", "--from", "one.json", "-m", "m", "--json"}, dir);
+        expect(fatal(e2e::exited(put, 3))) << show(put);
+        expect(mentions(put, "is readable, but this account cannot write")) << show(put);
+        expect(mentions(put, "push with git")) << show(put);
+        expect(eq(mentions(put, "check the owner/repo/tag"), false)) << show(put);
+        expect(eq(document(put)["error"]["http"], 404)) << "the platform's own status is kept";
+        // the same write to a repository that does not exist stays a 404 (exit 7)
+        auto gone = platform.github({"file", "put", "a.json", "-R", "nobody/nothing", "--from", "one.json", "-m", "m", "--json"}, dir);
+        expect(fatal(e2e::exited(gone, 7))) << show(gone);
+    };
+
     "api --input sends the file as the body: the plan counts its bytes, and the platform receives them"_test = [&] {
         if (platform.base.empty()) skip(platform.why_not());
         const auto dir = platform.dir("api-input");

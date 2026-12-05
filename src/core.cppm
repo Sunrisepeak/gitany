@@ -1863,7 +1863,26 @@ struct ContentState {
     bool        exists = false;
     std::string sha;
     std::string bytes;
+    // The size the platform states: all there is to know of a file it does not return
+    // inline (github, over 1 MB: `encoding: none` and an empty `content`). -1 = not stated.
+    long long   size           = -1;
+    bool        inline_missing = false; // the platform returned the file's description without its bytes
 };
+
+// A file's text goes into the document only up to the contents route's own inline
+// limit: past it the bytes are in the file `-o` names, the document states the size.
+inline constexpr std::size_t inline_text_limit = 1 << 20;
+
+// The bytes read must be the blob the platform names (git's blob id, SHA-1): a read that
+// ended empty or short is a verification failure, never a file of zero bytes (gitany#25, #8).
+Result<std::monostate> blob_matches(std::string_view shown, std::string_view bytes, std::string_view sha) {
+    if (sha.size() != 40) return std::monostate{}; // another hash (a SHA-256 repository) or none stated: nothing to compare with
+    if (const auto got = sha256::git_blob_id(bytes); got != sha)
+        return std::unexpected(Error{ErrCode::Verify,
+                                     std::format("the {} bytes read for '{}' are blob {}, not the {} the platform states", bytes.size(), shown, got, sha),
+                                     "retry; if it repeats, read the file through git"});
+    return std::monostate{};
+}
 
 Result<ContentState> content_state(net::Transport& t, const backend::Backend& b, const auth::ResolvedToken& token, const Vars& vars,
                                    std::vector<backend::Request>& requests) {
@@ -1883,13 +1902,22 @@ Result<ContentState> content_state(net::Transport& t, const backend::Backend& b,
                                      "name a file"});
     std::string b64 = backend::jstr(j, "content");
     std::erase_if(b64, [](char c) { return c == '\n' || c == '\r' || c == ' '; }); // GitHub wraps it at 60 columns
-    auto raw = vault::detail::unb64(b64);
-    if (!raw) return std::unexpected(Error{ErrCode::Remote, "the file's content is not base64 as the platform said", "read it through the web UI"});
     ContentState s;
     s.exists = true;
     s.sha    = backend::jstr(j, "sha");
+    if (const auto it = j.find("size"); it != j.end() && it->is_number_integer()) s.size = it->get<long long>();
+    // A file past the contents route's inline limit comes back described, not carried:
+    // `encoding: none`, an empty `content`, the real size and sha (measured 2026-12-05).
+    // Decoding that as the file would read it as empty.
+    if (backend::jstr(j, "encoding") == "none" || (b64.empty() && s.size > 0)) {
+        s.inline_missing = true;
+        return s;
+    }
+    auto raw = vault::detail::unb64(b64);
+    if (!raw) return std::unexpected(Error{ErrCode::Remote, "the file's content is not base64 as the platform said", "read it through the web UI"});
     s.bytes.assign(reinterpret_cast<const char*>(raw->data()), raw->size());
     if (s.sha.empty()) s.sha = sha256::git_blob_id(s.bytes);
+    else if (auto ok = blob_matches(backend::var(vars, "path"), s.bytes, s.sha); !ok) return std::unexpected(ok.error());
     return s;
 }
 
@@ -1915,12 +1943,43 @@ Result<OpResult> file_get(net::Transport& t, const backend::Backend& b, const au
         return std::unexpected(Error{ErrCode::NotFound, std::format("no file '{}' in {}/{}{}", shown, backend::var(vars, "owner"), backend::var(vars, "repo"),
                                                                     backend::var(vars, "ref").empty() ? "" : " at " + std::string(backend::var(vars, "ref"))),
                                      "check the path and --ref"});
-    const bool text = s->bytes.find('\0') == std::string::npos && detail::valid_utf8(s->bytes);
+    // A file the platform describes without carrying (over 1 MB on github): its bytes
+    // are read by the raw route, but only when `-o` asks for them — a document does not
+    // hold 14 MB of text. Without `-o` the answer is the file's identity, and it says so.
+    bool        shown_text = true;
+    std::string bytes      = std::move(s->bytes);
+    long long   size       = static_cast<long long>(bytes.size());
+    if (s->inline_missing) {
+        size = s->size;
+        if (out_file.empty()) {
+            shown_text = false;
+            out.degradations.push_back(std::format("{} bytes: the platform does not return the file inline, so there is no text here; pass -o PATH to write it", size));
+        } else {
+            Vars raw = vars;
+            raw["raw"] = "1";
+            const auto* row = b.row(backend::Op::file_get, raw);
+            if (!row || row->when != "raw")
+                return std::unexpected(Error{ErrCode::Remote,
+                                             std::format("{} returned '{}' without its bytes ({} bytes) and has no raw route for them here", b.id(), shown, size),
+                                             "read it through git"});
+            auto req = plan(b, backend::Op::file_get, raw);
+            if (!req) return std::unexpected(req.error());
+            out.requests.push_back(*req);
+            auto resp = detail::checked(net::send_authed(t, token, *req));
+            if (!resp) return std::unexpected(resp.error());
+            bytes = std::move(resp->body);
+            size  = static_cast<long long>(bytes.size());
+            if (auto ok = blob_matches(shown, bytes, s->sha); !ok) return std::unexpected(ok.error());
+        }
+    }
+    const bool text = shown_text && bytes.size() <= inline_text_limit && bytes.find('\0') == std::string::npos && detail::valid_utf8(bytes);
     out.data = {{"path", shown}, {"ref", backend::var(vars, "ref").empty() ? nlohmann::json(nullptr) : nlohmann::json(std::string(backend::var(vars, "ref")))},
-                {"sha", s->sha}, {"size", static_cast<long long>(s->bytes.size())}, {"text", text ? nlohmann::json(s->bytes) : nlohmann::json(nullptr)}};
-    if (!out_file.empty()) {
+                {"sha", s->sha}, {"size", size}, {"text", text ? nlohmann::json(bytes) : nlohmann::json(nullptr)}};
+    if (shown_text && !text && bytes.size() > inline_text_limit)
+        out.degradations.push_back(std::format("{} bytes: past the {} bytes a document carries as text; the bytes are in the -o file", bytes.size(), inline_text_limit));
+    if (!out_file.empty() && shown_text) {
         std::ofstream o(out_file, std::ios::binary | std::ios::trunc);
-        o.write(s->bytes.data(), static_cast<std::streamsize>(s->bytes.size()));
+        o.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
         if (!o) return std::unexpected(Error{ErrCode::Usage, std::format("cannot write {}", out_file.string()), "pass a writable -o path"});
         out.data["out"] = out_file.string();
     }
@@ -1994,6 +2053,23 @@ Result<OpResult> file_put(net::Transport& t, const backend::Backend& b, const au
         if (again && ((again->exists && again->sha != now->sha) || (again->exists != now->exists)))
             return conflict(std::format("'{}' changed while it was being written (now blob {})", shown, again->exists ? again->sha : "absent"),
                             "read it again (gitany file get), merge, and put with the sha you read");
+        // A 404 on a write is a missing path or a missing right, and the platform says
+        // the same words for both. The repository answers which: one that reads is one
+        // this account may not write through this route (gitany#25, #14).
+        if (resp.error().code == ErrCode::NotFound) {
+            Vars repo_vars;
+            for (const auto key : {"owner", "repo"}) repo_vars[key] = std::string(backend::var(vars, key));
+            if (auto readable = run_op(t, b, token, backend::Op::repo_get, repo_vars); readable) {
+                const auto note = b.contents_write_note();
+                Error e{ErrCode::Auth,
+                        std::format("{}/{} is readable, but this account cannot write '{}' there through the contents route (the platform answers 404)",
+                                    backend::var(vars, "owner"), backend::var(vars, "repo"), shown),
+                        note.empty() ? std::string("use an account with write access to the repository, or change the file through git")
+                                     : std::format("{}; gitany pr get <n> shows head_repo and maintainer_can_modify", note)};
+                e.http = resp.error().http;
+                return std::unexpected(std::move(e));
+            }
+        }
         return std::unexpected(resp.error());
     }
     out.http = resp->status;

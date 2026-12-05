@@ -67,10 +67,15 @@ def blob_id(data):
 
 def contents(handler, prefix, path, method, base):
     """The contents route of one platform shape; False when the path is not one."""
-    m = re.match(r"/repos/o/r/contents/(.+)$", path)
+    m = re.match(r"/repos/(o|fork)/r/contents/(.+)$", path)
     if not m:
         return False
-    name = m.group(1)
+    name = m.group(2)
+    if m.group(1) == "fork":
+        # someone else's fork (reported 2026-12-05, gitany#25 #14): github answers 404 to a read
+        # of a path it lacks and 404 to a write the account may not make; the repository reads
+        handler.json_reply(404, {"message": "Not Found"})
+        return True
     key = (prefix, name)
     with LOCK:
         current = FILES.get(key)
@@ -78,11 +83,22 @@ def contents(handler, prefix, path, method, base):
         if current is None:
             handler.json_reply(404, {"message": "Not Found"})
         else:
+            if prefix == "github" and len(current) > 1000000:
+                # past 1 MB the route describes the file and does not carry it (measured
+                # 2026-12-05 on a 14.5 MB file): `encoding: none`, an empty content, the real
+                # size and sha; the raw media type answers the bytes
+                if "vnd.github.raw" in (handler.headers.get("Accept") or ""):
+                    handler.reply(200, current, content_type="application/vnd.github.raw")
+                else:
+                    handler.json_reply(200, {"type": "file", "path": name, "name": name.rsplit("/", 1)[-1], "size": len(current),
+                                             "sha": blob_id(current), "encoding": "none", "content": ""})
+                return True
+            shown_sha = ("0" * 40) if handler.token().startswith("BADBLOB") else blob_id(current)  # a platform whose sha is not its bytes
             b64 = base64.b64encode(current).decode()
             if prefix == "github":  # github wraps the base64 at 60 columns
                 b64 = "\n".join(b64[i:i + 60] for i in range(0, len(b64), 60)) + "\n"
             handler.json_reply(200, {"type": "file", "path": name, "name": name.rsplit("/", 1)[-1], "size": len(current),
-                                     "sha": blob_id(current), "encoding": "base64", "content": b64})
+                                     "sha": shown_sha, "encoding": "base64", "content": b64})
         return True
     body = handler.json_body or {}
     data = base64.b64decode(body.get("content", ""))
@@ -528,6 +544,10 @@ class Handler(BaseHTTPRequestHandler):
         if api == "/user/repos":
             self.json_reply(200, [{"id": 5, "name": "r", "full_name": "o/r", "private": False, "owner": {"login": "o"},
                                    "html_url": base + "/o/r", "default_branch": "main"}], h)
+        elif re.search(r"/repos/fork/r$", api) and method == "GET":
+            self.json_reply(200, {"id": 6, "name": "r", "full_name": "fork/r", "private": False, "owner": {"login": "fork"},
+                                  "description": "someone else's fork", "default_branch": "main", "archived": False,
+                                  "html_url": base + "/fork/r"}, h)
         elif re.search(r"/repos/o/r$", api) and method == "GET":
             self.json_reply(200, {"id": 5, "name": "r", "full_name": "o/r", "private": True, "owner": {"login": "o"},
                                   "description": "the repository", "default_branch": "main", "archived": False,
