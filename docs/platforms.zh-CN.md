@@ -100,6 +100,7 @@ headers = ["Accept: application/json", "Content-Type: application/json"]
 | `query` | 查询模板;`{#limit}`、`{#page}` 是列表自己的变量;`{?key=name}` 是可选的参数 `&key=value`,变量给出了才发 |
 | `body` | JSON 模板:`{name}` 把值放成 JSON 字符串,`{=name}` 在你自己写的字符串里做转义 |
 | `page` | `none`、`link_next`、`next_header` 或 `page_param` |
+| `page_size` | 该路由能服务的最大页,`1` 到 `100`,低于 core 默认的 100 时才写(GitCode 的搜索是 50,51 起答 400);core 按这个大小整页读取,再裁剪 |
 | `items` | 指向答案里那个数组的 JSON 指针 |
 | `fields` | `[{ to, from, conv }]`:从 JSON 指针读出并转换 —— `text`、`id`、`number`、`boolean`、`first_line`、`state`、`rfc3339`、`epoch_ms`(平台的毫秒时间戳,0 读 null)、`size`、`present`、`base_name`、`dir_name`、`web_repo`、`names`(对象数组取其 `name`,字符串数组原样)、`result_word`(同时是阶段和结果的状态词 → `success | failure | cancelled | skipped | timed_out`)、`digest`(`sha256:<hex>` 或 `<hex>` → 小写的 hex;其他算法的摘要读作 null) |
 | `headers` | 固定的头,`Name: value` |

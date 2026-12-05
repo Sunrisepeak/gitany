@@ -90,7 +90,7 @@ shape job completed_at conclusion id name started_at status url
 shape label color description id name
 shape milestone due_on id number state title
 shape none
-shape pr base body commits commits[].author commits[].date commits[].sha commits[].summary commits[].url created_at draft files_changed head head_sha id labels merge_state mergeable merged number state title updated_at url user
+shape pr base base_sha body commits commits[].author commits[].date commits[].sha commits[].summary commits[].url created_at draft files_changed head head_repo head_sha id labels maintainer_can_modify merge_state mergeable merged number state title updated_at url user
 shape raw
 shape ref name protected sha
 shape release body created_at draft id name prerelease published_at tag url

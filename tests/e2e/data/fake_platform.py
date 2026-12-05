@@ -480,6 +480,11 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(204, b"")
         # (design §3.1): the search endpoints, probed with a credential: a bare
         # array both, paged like every v5 list; search/code is no route at all
+        elif (path in ("/api/v5/search/repositories", "/api/v5/search/issues") and (self.headers.get("Authorization") or "").startswith("Bearer ")
+              and int((parse_qs(self.path.partition("?")[2]).get("per_page") or ["30"])[0]) > 50):
+            # measured 2026-12-05 against api.gitcode.com (which authenticates with Bearer; gitee's
+            # "token" form reads a page of 100 there): a search page of 50 reads, 51 to 100 answer 400
+            self.json_reply(400, {"error_msg": "per_page must be between 1 and 50"}, h)
         elif path == "/api/v5/search/repositories":
             self.json_reply(200, [{"id": 5, "full_name": "acme/my-tool", "web_url": base + "/acme/my-tool",
                                    "pushed_at": "2026-02-03T04:05:06+08:00"}], h)
@@ -684,7 +689,7 @@ class Handler(BaseHTTPRequestHandler):
             pr = "+is:pr" in self.path or "%2Bis:pr" in self.path or "%2Bis%3Apr" in self.path
             self.json_reply(200, {"total_count": 1, "incomplete_results": False, "items": [
                 {"id": 17 if pr else 16, "title": "rebase main" if pr else "upload fails",
-                 "repository": {"full_name": "acme/my-tool"},
+                 "repository_url": base + "/api/v3/repos/acme/my-tool",  # github names no `repository` object (measured 2026-12-05)
                  "html_url": base + "/acme/my-tool/pull/17" if pr else base + "/acme/my-tool/issues/16",
                  "updated_at": "2026-02-04T05:06:07Z"}]}, h)
         elif api == "/search/code":

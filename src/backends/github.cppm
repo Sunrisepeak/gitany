@@ -153,6 +153,11 @@ constexpr FieldMap pr_fields[] = {
     {"head", "/head/ref", text},
     {"base", "/base/ref", text},
     {"head_sha", "/head/sha", text},
+    // where a push goes and whether it is allowed (measured 2026-12-05): the base's commit
+    // and the head's repository come with a list too; `maintainer_can_modify` only with a get
+    {"base_sha", "/base/sha", text},
+    {"head_repo", "/head/repo/full_name", text},
+    {"maintainer_can_modify", "/maintainer_can_modify", boolean},
     {"merged", "/merged_at", present},
     {"draft", "/draft", boolean},
     {"mergeable", "/mergeable", boolean},
@@ -231,7 +236,9 @@ constexpr FieldMap search_repo_fields[] = {
 constexpr FieldMap search_discussion_fields[] = {
     {"id", "/id", id},
     {"title", "/title", text},
-    {"repo", "/repository/full_name", text},
+    // an issue or pull request hit carries `repository_url` (the API's) and `html_url`, and
+    // no `repository` object (measured 2026-12-05): its repository is the web url's
+    {"repo", "/html_url", web_repo},
     {"url", "/html_url", text},
     {"updated_at", "/updated_at|/created_at", rfc3339},
 };

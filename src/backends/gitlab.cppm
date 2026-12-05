@@ -132,6 +132,10 @@ constexpr FieldMap pr_fields[] = {
     {"head", "/source_branch", text},
     {"base", "/target_branch", text},
     {"head_sha", "/sha", text},
+    // `diff_refs` is null once a merge request is merged and for a list's items (measured
+    // 2026-12-05), and the source is a project id, not a name: `head_repo` stays null
+    {"base_sha", "/diff_refs/base_sha", text},
+    {"maintainer_can_modify", "/allow_collaboration", boolean},
     {"merged", "/merged_at", present},
     {"draft", "/draft", boolean},
     {"merge_state", "/detailed_merge_status", merge_state},

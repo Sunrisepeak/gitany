@@ -428,6 +428,7 @@ inline constexpr std::pair<backend::Op, std::string_view> flow_vars[] = {
     {backend::Op::job_retry, "job"},                                            // the id of a job the flow read (run retry --failed)
     {backend::Op::run_retry, "failed_jobs"},                                    // the ids of the jobs that did not pass, a JSON array
     {backend::Op::artifact_download, "artifact_id"},                            // each artifact's id, read from the run's list
+    {backend::Op::file_get, "raw"},                                             // the flow's second read of a file the platform described without carrying (gitany#25, #8)
     {backend::Op::file_put, "content"},                                         // the file's bytes, base64
     {backend::Op::file_put, "sha"},                                             // the blob sha the file is at, read first
     {backend::Op::file_put, "ref"},                                             // the read before the write is at --branch

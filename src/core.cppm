@@ -417,7 +417,8 @@ Result<OpResult> run_op(net::Transport& t, const backend::Backend& b, const auth
     // A page-param list reads fixed-size pages (the platform's maximum) and
     // trims locally: a short page would otherwise be misread as the end when
     // the platform caps per_page below what was asked.
-    const long per_page = list ? (row && row->page == backend::PageStyle::page_param ? 100 : std::clamp<long>(page.limit <= 0 ? 100 : page.limit, 1L, 100L)) : 0;
+    const long cap      = row && row->page_size > 0 ? row->page_size : 100L; // the largest page the route serves
+    const long per_page = list ? (row && row->page == backend::PageStyle::page_param ? cap : std::clamp<long>(page.limit <= 0 ? cap : page.limit, 1L, cap)) : 0;
     long       n        = page.page;
     std::string next_url;
     for (long pages = 0; pages < std::max<long>(page.max_pages, 1L); ++pages, ++n) {

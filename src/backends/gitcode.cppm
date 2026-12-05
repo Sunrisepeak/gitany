@@ -112,6 +112,27 @@ constexpr FieldMap discussion_fields[] = {
     {"updated_at", "/updated_at", rfc3339},
     {"body", "/body", text},
 };
+// A pull request: the discussion shape plus where a push goes. Measured 2026-12-05 on gitee.com
+// and on api.gitcode.com with a credential: both carry `base.sha` and `head.repo.full_name` in a list
+// and in a get, and neither states a maintainer-edits flag (`maintainer_can_modify` reads null).
+constexpr FieldMap pr_fields[] = {
+    {"id", "/id", id},
+    {"number", "/number", id},
+    {"title", "/title", text},
+    {"state", "/state", state},
+    {"user", "/user/login", text},
+    {"head", "/head/ref", text},
+    {"base", "/base/ref", text},
+    {"head_sha", "/head/sha", text},
+    {"base_sha", "/base/sha", text},
+    {"head_repo", "/head/repo/full_name", text},
+    {"merged", "/merged_at", present},
+    {"labels", "/labels", names},
+    {"url", "/html_url", text},
+    {"created_at", "/created_at", rfc3339},
+    {"updated_at", "/updated_at", rfc3339},
+    {"body", "/body", text},
+};
 constexpr FieldMap repo_fields[] = {
     {"id", "/id", id},
     {"name", "/full_name|/name", base_name},
@@ -310,11 +331,11 @@ private:
             {.op = Op::asset_upload, .steps = rows::upload_steps},
             // 获取仓库 Pull Requests: `state` is open | closed | all.
             {.op = Op::pr_list, .method = "GET", .path = "repos/{owner}/{repo}/pulls",
-             .query = "per_page={#limit}&page={#page}&state={state}", .page = page_param, .fields = rows::discussion_fields,
+             .query = "per_page={#limit}&page={#page}&state={state}", .page = page_param, .fields = rows::pr_fields,
              .post = Post::pr_state, .headers = rows::accept},
             // 获取单个 Pull Request.
             {.op = Op::pr_get, .method = "GET", .path = "repos/{owner}/{repo}/pulls/{number}",
-             .fields = rows::discussion_fields, .post = Post::pr_state, .headers = rows::accept},
+             .fields = rows::pr_fields, .post = Post::pr_state, .headers = rows::accept},
             // 创建 Pull Request.
             {.op = Op::pr_create, .method = "POST", .path = "repos/{owner}/{repo}/pulls",
              .body = R"({{"title":{title},"head":{head},"base":{base},"body":{body}}})",
@@ -405,10 +426,12 @@ private:
             // page and per_page as every v5 list is.
             {.op = Op::search_repos, .method = "GET", .path = "search/repositories",
              .query = "q={query}&per_page={#limit}&page={#page}", .page = page_param,
-             .fields = rows::search_repo_fields, .headers = rows::accept, .stamp = "repo"},
+             .fields = rows::search_repo_fields, .headers = rows::accept, .stamp = "repo", .page_size = 50},
+            // GitCode's search answers 400 to a page over 50 (measured 2026-12-05: 50 reads,
+            // 51 to 100 do not), where its other lists take 100.
             {.op = Op::search_issues, .method = "GET", .path = "search/issues",
              .query = "q={query}&per_page={#limit}&page={#page}", .page = page_param,
-             .fields = rows::search_discussion_fields, .headers = rows::accept, .stamp = "issue"},
+             .fields = rows::search_discussion_fields, .headers = rows::accept, .stamp = "issue", .page_size = 50},
             // (design §3.1): the actions API lives under /api/v8, beside the v5
             // base — these paths start with `//`, which reads from the host's
             // root. Measured with a credential (2026-12-03): the runs list, a run

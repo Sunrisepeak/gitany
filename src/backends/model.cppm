@@ -1281,6 +1281,10 @@ struct OpSpec {
     // a search row stamps this value into every item's "kind" — one
     // shape across kinds, the item carries which it is (design §3.1).
     std::string_view          stamp;
+    // The largest page this row's route serves, where it is smaller than the core's 100:
+    // GitCode's search answers 400 to per_page=51 and over (measured 2026-12-05, gitany#25).
+    // 0 = the core's default. The core reads whole pages of this size and trims.
+    long                      page_size = 0;
 };
 
 // The interface the core drives. Plans are pure: they build requests and

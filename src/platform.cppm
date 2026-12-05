@@ -276,6 +276,7 @@ inline std::string serialize(const bp::BackendDesc& desc, std::span<const bp::Op
         }
         if (!r.uploaded_url_pointer.empty()) out += std::format("uploaded_url_pointer = {}\n", detail::quoted(r.uploaded_url_pointer));
         if (!r.stamp.empty()) out += std::format("stamp = {}\n", detail::quoted(r.stamp));
+        if (r.page_size > 0) out += std::format("page_size = {}\n", r.page_size);
         if (!r.body_arrays.empty()) {
             out += "body_arrays = [";
             for (std::size_t i = 0; i < r.body_arrays.size(); ++i)
@@ -621,6 +622,7 @@ public:
                 bad(where + "the first step cannot read an answer: give it a path");
             if (!pointer(r.uploaded_url_pointer)) bad(where + "uploaded_url_pointer is a JSON pointer");
         if (!r.stamp.empty() && r.stamp.find_first_of("\" #\t\n") != std::string_view::npos) bad(where + "stamp is one word");
+        if (r.page_size < 0 || r.page_size > 100) bad(where + "page_size is a page the route serves: 1 to 100");
         }
         return out;
     }
@@ -802,6 +804,7 @@ private:
         }
         if (const auto* s2 = t.get_as<std::string>("uploaded_url_pointer")) r.uploaded_url_pointer = str(*s2);
         if (const auto* s2 = t.get_as<std::string>("stamp")) r.stamp = str(*s2);
+        if (const auto* n = t.get_as<std::int64_t>("page_size")) r.page_size = static_cast<long>(n->get());
         if (const auto* arr = t.get_as<toml::array>("body_arrays")) {
             std::vector<bp::BodyArray> as;
             for (const auto& e : *arr) {
@@ -885,7 +888,7 @@ inline bool same_row(const bp::OpSpec& a, const bp::OpSpec& b) {
                               [](const bp::BodyField& l, const bp::BodyField& r) { return l.name == r.name && l.from == r.from && l.type == r.type && l.truth == r.truth && l.required == r.required; }) &&
            std::ranges::equal(a.body_arrays, b.body_arrays, [](const bp::BodyArray& l, const bp::BodyArray& r) { return l.name == r.name && l.from == r.from && l.split == r.split; }) &&
            std::ranges::equal(a.body_pairs, b.body_pairs, [](const bp::BodyPair& l, const bp::BodyPair& r) { return l.name == r.name && l.from == r.from && l.item_sep == r.item_sep && l.kv_sep == r.kv_sep; }) &&
-           a.uploaded_url_pointer == b.uploaded_url_pointer && a.stamp == b.stamp &&
+           a.uploaded_url_pointer == b.uploaded_url_pointer && a.stamp == b.stamp && a.page_size == b.page_size &&
            std::ranges::equal(a.steps, b.steps, [](const bp::Step& l, const bp::Step& r) {
                return l.name == r.name && l.method == r.method && l.path == r.path && l.query == r.query && l.body == r.body && l.content_type == r.content_type &&
                       l.url_from == r.url_from && l.url_cut == r.url_cut && l.headers_from == r.headers_from && l.authed == r.authed &&
@@ -989,6 +992,7 @@ inline nlohmann::json row_json(const bp::OpSpec& r) {
     }
     if (!r.uploaded_url_pointer.empty()) j["uploaded_url_pointer"] = r.uploaded_url_pointer;
     if (!r.stamp.empty()) j["stamp"] = r.stamp;
+    if (r.page_size > 0) j["page_size"] = r.page_size;
     return j;
 }
 

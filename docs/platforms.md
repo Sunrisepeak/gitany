@@ -103,6 +103,7 @@ headers = ["Accept: application/json", "Content-Type: application/json"]
 | `query` | a query template; `{#limit}`, `{#page}` are the list's own variables; `{?key=name}` is an extra parameter, `&key=value`, sent only when the variable is given |
 | `body` | a JSON template: `{name}` puts the value as a JSON string, `{=name}` escapes it inside a string of yours |
 | `page` | `none`, `link_next`, `next_header` or `page_param` |
+| `page_size` | the largest page the route serves, `1` to `100`, where it is below the core's 100 (GitCode's search: 50, and 51 and over answer 400); the core reads whole pages of this size and trims |
 | `items` | a JSON pointer to the array inside an answer |
 | `fields` | `[{ to, from, conv }]`: an answer field read from a JSON pointer and converted — `text`, `id`, `number`, `boolean`, `first_line`, `state`, `rfc3339`, `epoch_ms` (a platform's milliseconds; 0 reads null), `size`, `present`, `base_name`, `dir_name`, `web_repo`, `names` (an array of objects → their `name`, an array of strings as is), `result_word` (a status word that is the phase and the outcome both → `success | failure | cancelled | skipped | timed_out`), `digest` (`sha256:<hex>` or `<hex>` → the lowercase hex; another algorithm's digest reads null) |
 | `headers` | fixed headers, `Name: value` |
