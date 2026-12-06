@@ -1,0 +1,66 @@
+name: probe doctor (temporary)
+
+# A measurement, not a check: where `gitany self doctor` spends its time on a
+# Windows runner, for gitany 2026.12.5.1 and 2026.12.6.1 on okrun 0.7.3 and 0.7.4
+# (verify-install run 47632724851: ~9 min on Windows, seconds elsewhere).
+# The pull request carrying it is closed unmerged.
+
+on:
+  pull_request:
+    paths: ['.github/workflows/probe-doctor.yml']
+
+permissions:
+  contents: read
+
+env:
+  XLINGS_NON_INTERACTIVE: 1
+
+jobs:
+  probe:
+    name: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2025, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Install Xlings (Linux)
+        if: runner.os != 'Windows'
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/openxlings/xlings/refs/heads/main/tools/other/quick_install.sh | bash
+          echo "$HOME/.xlings/subos/current/bin" >> "$GITHUB_PATH"
+      - name: Install Xlings (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          irm https://raw.githubusercontent.com/openxlings/xlings/main/tools/other/quick_install.ps1 | iex
+          "$env:USERPROFILE\.xlings\subos\current\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+      - name: The hosts, without gitany
+        run: |
+          for h in api.github.com gitlab.com gitee.com api.gitcode.com; do
+            printf '%s ' "$h"; curl -s -o /dev/null -w 'curl %{http_code} dns %{time_namelookup}s connect %{time_connect}s total %{time_total}s ip %{remote_ip}\n' --max-time 60 "https://$h/" || echo "curl failed"
+          done
+          if [ "$RUNNER_OS" = Windows ]; then for h in api.github.com gitlab.com gitee.com api.gitcode.com; do powershell -NoProfile -Command "Resolve-DnsName $h | Select-Object Name,Type,IPAddress | Format-Table -HideTableHeaders" 2>&1 | grep -v '^\s*$' | head -4; done; fi
+      - name: doctor, each gitany on each okrun
+        run: |
+          py=python3; command -v python3 > /dev/null 2>&1 && python3 -c '' 2> /dev/null || py=python
+          xlings update > /dev/null 2>&1 || true
+          for g in 2026.12.5.1 2026.12.6.1; do xlings install "gitany@$g" -y > /dev/null; done
+          for r in 0.7.3 0.7.4; do xlings install "okrun@$r" -y > /dev/null; done
+          for r in 0.7.3 0.7.4; do
+            xlings use okrun "$r" > /dev/null
+            for g in 2026.12.5.1 2026.12.6.1; do
+              xlings use gitany "$g" > /dev/null
+              for retries in default 0; do
+                export GITANY_HOME="$RUNNER_TEMP/h-$g-$r-$retries" GITANY_CONFIG="$RUNNER_TEMP/h-$g-$r-$retries/config.toml"; mkdir -p "$GITANY_HOME"
+                if [ "$retries" = 0 ]; then export GITANY_HTTP_RETRIES=0; else unset GITANY_HTTP_RETRIES; fi
+                s=$(date +%s); gitany self doctor --json > d.json 2> d.err || true; e=$(date +%s)
+                echo "== gitany $g on okrun $r, retries $retries: $((e - s)) s"
+                $py -c 'import json; d=json.load(open("d.json"))["data"]; [print("  ", x["platform"], x["status"], x["ms"], "ms", x.get("error") or "") for x in d["reach"]]' || tail -3 d.err
+              done
+            done
+          done
