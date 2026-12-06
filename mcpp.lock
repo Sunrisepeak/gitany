@@ -21,6 +21,11 @@ provider = "openkal"
 identity = "x86_64-windows-msvc"
 provider = "msvc"
 
+[package."mcpplibs.os"]
+version = "keyring-0.4.10"
+source  = "git+https://github.com/mcpplibs/os.git#branch=keyring-0.4.10@d7d48a0ee79b599b0b1630a4a209ff59b9346652"
+hash    = "fnv1a:75a7b3a57ef8e1d8"
+
 [package."compat.mbedtls"]
 namespace = "compat"
 version = "3.6.8"
@@ -68,11 +73,10 @@ targets = ["aarch64-macos", "aarch64-openkal", "x86_64-linux-gnu", "x86_64-linux
 
 [package."mcpplibs.openkal"]
 namespace = "mcpplibs"
-version = "0.26.0"
-source  = "index+mcpplibs@0.26.0"
-hash    = "fnv1a:c3fee37e68789129"
+version = "0.26.2"
+source  = "index+mcpplibs@0.26.2"
+hash    = "fnv1a:c3fee17e68788dc3"
 override = true
-targets = ["aarch64-macos", "aarch64-openkal", "x86_64-linux-gnu", "x86_64-linux-musl", "x86_64-openkal", "x86_64-windows-msvc"]
 
 [package."openkal-ld"]
 namespace = "mcpplibs"
@@ -84,10 +88,9 @@ targets = ["aarch64-openkal", "x86_64-openkal"]
 
 [package."openkal-linux"]
 namespace = "mcpplibs"
-version = "0.27.3"
-source  = "index+mcpplibs@0.27.3"
-hash    = "fnv1a:4694793324a90732"
-targets = ["x86_64-linux-gnu", "x86_64-linux-musl", "x86_64-openkal"]
+version = "0.27.4"
+source  = "index+mcpplibs@0.27.4"
+hash    = "fnv1a:4694743324a8feb3"
 
 [package."openkal-llvm-runtime"]
 namespace = "mcpplibs"
@@ -133,7 +136,7 @@ namespace = "mcpplibs"
 version = "0.4.8"
 source  = "index+mcpplibs@0.4.8"
 hash    = "fnv1a:c06e42a4f73f118f"
-targets = ["aarch64-macos", "x86_64-linux-gnu", "x86_64-linux-musl", "x86_64-openkal", "x86_64-windows-msvc"]
+targets = ["aarch64-macos", "x86_64-linux-musl", "x86_64-openkal", "x86_64-windows-msvc"]
 
 [package."mcpplibs.os+b9ed3017f06f7"]
 namespace = "mcpplibs"

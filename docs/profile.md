@@ -28,6 +28,10 @@ record `tests/unit/data/gitany.v1.txt`, which names every field, shape and close
   that platform, with `GITANY_HOST_<PLATFORM>` for a self-hosted instance. No configuration file
   is needed. A set `CI` variable is `--ci`: a token on argv and `--debug-tokens` are refused.
 - A variable scoped to one step keeps a token out of the steps that do not use it.
+- `GITANY_KEYRING=off` keeps a token given on stdin out of the system's keyring: it is a vault
+  record, and `meta.degradations` says so. A runner with no desktop session has no keyring anyway
+  (`auth add` then says why); an account whose token is in a keyring the job cannot read stops
+  with exit 3 and names `GITANY_TOKEN_<PLATFORM>` as the way around.
 - `--anonymous` reads a public repository with no credential. It is recorded in
   `meta.degradations` with the platform's unauthenticated budget (GitHub: 60 requests an hour
   per address). A write is refused by the platform (exit 3).

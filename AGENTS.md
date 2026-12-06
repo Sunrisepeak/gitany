@@ -53,7 +53,9 @@ Structural — a change that weakens one needs a change to the design (§8.1) an
    and forbidden where the output may reach a public surface.
 2. **Every byte of output passes `gitany.sanitize`**, fail-closed: credential-shaped residue refuses
    the output unless `--debug-tokens` is given — which CI rejects.
-3. **Tokens never on argv** (`ps` sees it): named accounts, keychain references, env injection.
+3. **Tokens never on argv** (`ps` sees it): named accounts, keyring references (`token-keyring`: the
+   system's keyring, gitany#26), env injection. A token gitany keeps goes to the keyring by default
+   (`--storage auto`) and is a vault record only where there is none, said in `meta.degradations`.
 4. **Provider error bodies are hostile input:** an exit class and a message, never the body; URLs
    printed truncated at `?`.
 5. **A platform file is guarded like a token** ([the grammar](docs/platforms.md)): read only from

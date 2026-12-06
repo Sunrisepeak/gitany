@@ -65,7 +65,7 @@ each description, ends this skill.
 
 | When | Ask |
 |---|---|
-| a first command fails on a new machine | `gitany self doctor`: the version, the home, the accounts, the proxy, the roots, and how fast each platform answers |
+| a first command fails on a new machine | `gitany self doctor`: the version, the home, the accounts, the proxy, the roots, the keyring, and how fast each platform answers |
 | a token is refused, or "no account" | `gitany auth list` (each token as `***last4`), then `gitany auth test <name>` |
 | what would be sent | the command with `--dry-run`: method, URL, header names — never a credential |
 | what a command answers, or an exit code | `gitany schema <noun.verb>`; the classes in the contract |

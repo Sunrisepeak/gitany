@@ -20,7 +20,7 @@ share one implementation, so their output is byte for byte the same.
 | print a completion script | `gitany self completion bash` | `gitany completion --agent-skill-doc` |
 | see what a run did | `gitany self history --last 10` | `gitany history --agent-skill-doc` |
 | print the version | `gitany self version` | `gitany version --agent-skill-doc` |
-| see what this machine gives gitany | `gitany self doctor` | the version, home, config, accounts, proxy, roots, and each platform's time to answer |
+| see what this machine gives gitany | `gitany self doctor` | the version, home, config, accounts, proxy, roots, the keyring (which, usable or why not, each account's entry), and each platform's time to answer |
 
 ## Rules
 

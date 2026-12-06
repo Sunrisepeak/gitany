@@ -1,0 +1,120 @@
+name: Verify an install
+
+# What a user gets, after a release reaches the index (design
+# 2026-12-06-issue-26-keyring §8, the real verification): xlings installed by its
+# script on a clean runner, gitany and okrun from xim-pkgindex, and the token
+# kept in the system's keyring through the runner's own store --- a machine that
+# exists for the run; on Linux a private session bus with a scratch
+# gnome-keyring, as the e2e cases make. Nothing here builds gitany. Run by hand:
+#
+#     gh workflow run verify-install.yml -f version=2026.12.6.1
+#
+# The actions are pinned to the commit their major tag names, the version beside it.
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "the gitany version to install (empty: the index's latest)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+env:
+  XLINGS_NON_INTERACTIVE: 1
+
+jobs:
+  verify:
+    name: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Install Xlings (Linux/macOS)
+        if: runner.os != 'Windows'
+        run: |
+          set -o pipefail
+          for attempt in 1 2 3 4 5 6; do
+            if curl -fsSL https://raw.githubusercontent.com/openxlings/xlings/refs/heads/main/tools/other/quick_install.sh | bash; then break; fi
+            [ "$attempt" = 6 ] && exit 1
+            sleep 45
+          done
+          echo "$HOME/.xlings/subos/current/bin" >> "$GITHUB_PATH"
+
+      - name: Install Xlings (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          foreach ($attempt in 1..6) {
+            try { irm https://raw.githubusercontent.com/openxlings/xlings/main/tools/other/quick_install.ps1 | iex; break }
+            catch { if ($attempt -eq 6) { throw }; Start-Sleep -Seconds 45 }
+          }
+          "$env:USERPROFILE\.xlings\subos\current\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: gitany and its runner, from the index
+        run: |
+          want=gitany
+          [ -n "${{ inputs.version }}" ] && want="gitany@${{ inputs.version }}"
+          for attempt in 1 2 3 4 5 6; do
+            xlings update > /dev/null 2>&1 || true
+            if xlings install "$want" -y; then break; fi
+            [ "$attempt" = 6 ] && exit 1
+            sleep 45
+          done
+          gitany --version
+          [ -z "${{ inputs.version }}" ] || gitany --version | grep -q "${{ inputs.version }}"
+
+      - name: A store for the run (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq > /dev/null
+          sudo apt-get install -y -qq dbus-daemon gnome-keyring > /dev/null
+          bash tests/e2e/data/scratch-secret-service.sh start "$RUNNER_TEMP/secret-service" \
+            | sed -E "s/^export ([A-Z_]+)='?([^']*)'?$/\1=\2/" >> "$GITHUB_ENV"
+
+      # A token that is no platform's: nothing is sent anywhere, and the
+      # round trip is the keyring's alone.
+      - name: A token kept in the keyring, read, moved and removed
+        run: |
+          set -euo pipefail
+          export GITANY_HOME="$RUNNER_TEMP/gitany-home" GITANY_CONFIG="$RUNNER_TEMP/gitany-home/config.toml"
+          mkdir -p "$GITANY_HOME"
+          token="ghp_verify$(date +%s)00000000000000000000AAAA"
+          echo "::add-mask::$token"
+          printf '%s\n' "$token" | gitany auth add verify --platform github --token-stdin 2>&1 | tee add.log
+          grep -q "the token in the" add.log || { echo "::error::the token was not kept in the keyring"; exit 1; }
+          grep -q "^token-keyring = 'verify\." "$GITANY_CONFIG" || { echo "::error::the config names no entry"; exit 1; }
+          if grep -q "$token" "$GITANY_CONFIG"; then echo "::error::the token's bytes are in the config"; exit 1; fi
+          test "$(gitany auth token verify)" = "$token" || { echo "::error::the token was not read back"; exit 1; }
+          py=python3; command -v python3 > /dev/null 2>&1 && python3 -c '' 2> /dev/null || py=python
+          gitany auth list --json > list.json
+          $py -c 'import json,sys; d=json.load(open("list.json"))["data"][0]; assert d["storage"] == "keyring", d; print("list:", d["storage"], d["store"], d["keyring"])'
+          gitany self doctor --json > doctor.json
+          $py -c 'import json; k=json.load(open("doctor.json"))["data"]["keyring"]; assert k["available"] and k["entries"][0]["present"], k; print("doctor:", k["store"], "available, entry present")'
+          gitany auth migrate --to vault
+          grep -q "^token = 'ga1\." "$GITANY_CONFIG" || { echo "::error::migrate --to vault wrote no record"; exit 1; }
+          test "$(gitany auth token verify)" = "$token"
+          gitany auth migrate --to keyring
+          grep -q "^token-keyring = " "$GITANY_CONFIG" || { echo "::error::migrate --to keyring named no entry"; exit 1; }
+          test "$(gitany auth token verify)" = "$token"
+          gitany auth remove verify --yes 2>&1 | tee remove.log
+          grep -q "and its keyring entry" remove.log || { echo "::error::the entry did not go with the account"; exit 1; }
+
+      - name: GITANY_KEYRING=off keeps a vault record and says why
+        run: |
+          set -euo pipefail
+          export GITANY_HOME="$RUNNER_TEMP/gitany-off" GITANY_CONFIG="$RUNNER_TEMP/gitany-off/config.toml" GITANY_KEYRING=off
+          mkdir -p "$GITANY_HOME"
+          printf '%s\n' "ghp_verifyoff0000000000000000000000000AAAA" | gitany auth add off --platform github --token-stdin 2>&1 | tee off.log
+          grep -q "GITANY_KEYRING=off" off.log || { echo "::error::the fallback said no reason"; exit 1; }
+          grep -q "^token = 'ga1\." "$GITANY_CONFIG" || { echo "::error::no vault record"; exit 1; }

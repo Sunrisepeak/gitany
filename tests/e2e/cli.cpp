@@ -48,7 +48,10 @@ std::vector<env_entry> clean_env() {
                                {"CI", std::nullopt}, {"NO_COLOR", std::nullopt}, {"GITANY_TIMEOUT", std::nullopt},
                                {"GITANY_HTTP_TIMEOUT", std::nullopt}, {"GITANY_HTTP_RETRIES", std::nullopt},
                                {"HTTPS_PROXY", std::nullopt}, {"https_proxy", std::nullopt}, {"ALL_PROXY", std::nullopt},
-                               {"all_proxy", std::nullopt}, {"NO_PROXY", std::nullopt}, {"no_proxy", std::nullopt}};
+                               {"all_proxy", std::nullopt}, {"NO_PROXY", std::nullopt}, {"no_proxy", std::nullopt},
+                               // a token given on stdin is a vault record here: no case reaches a user's
+                               // own keyring, and on Linux not even its bus (tests/e2e/keyring.cpp makes its own)
+                               {"GITANY_KEYRING", "off"}, {"DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent/gitany-e2e-bus"}};
     for (const std::string_view platform : {"GITHUB", "GITLAB", "GITEE", "GITCODE"}) {
         env.push_back({"GITANY_TOKEN_" + std::string(platform), std::nullopt});
         env.push_back({"GITANY_HOST_" + std::string(platform), std::nullopt});

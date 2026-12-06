@@ -21,7 +21,9 @@ std::vector<env_entry> home_env(const std::filesystem::path& home) {
                                {"GITANY_TLS_VERIFY", std::nullopt}, {"CI", std::nullopt},
                                {"NO_COLOR", std::nullopt},       {"GITANY_CONFIG", (home / "config.toml").string()},
                                {"GITANY_HOME", std::nullopt},    {"GITANY_NO_HISTORY", std::nullopt},
-                               {"HOME", home.string()},          {"USERPROFILE", home.string()}};
+                               {"HOME", home.string()},          {"USERPROFILE", home.string()},
+                               // a sheet's `auth add` keeps its token a vault record: no user's keyring is reached
+                               {"GITANY_KEYRING", "off"},        {"DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent/gitany-e2e-bus"}};
     for (const std::string_view platform : {"GITHUB", "GITLAB", "GITEE", "GITCODE"})
         env.push_back({std::format("GITANY_TOKEN_{}", platform), std::nullopt});
     return env;

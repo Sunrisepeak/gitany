@@ -17,7 +17,9 @@ export module gitany.cli;
 import std;
 import mcpplibs.cmdline;
 import mcpplibs.os.env;
+import mcpplibs.os.error;
 import mcpplibs.os.fs;
+import mcpplibs.os.platform;
 import mcpplibs.os.terminal;
 import nlohmann.json;
 import gitany.agent_skills;
@@ -43,7 +45,7 @@ export namespace gitany::cli {
 
 // The one copy of the version beside mcpp.toml's: tests/e2e/cli.cpp holds the
 // two together (the program states what the manifest declares).
-inline constexpr std::string_view version = "2026.12.5.1";
+inline constexpr std::string_view version = "2026.12.6.1";
 
 // --- the invocation ----------------------------------------------------------------------
 
@@ -218,7 +220,17 @@ struct Context {
     std::vector<config::Pool>      pools;
     std::vector<config::Account>  accounts;
     std::vector<config::Alias>   aliases;
+    // The system's keyring (gitany#26), through the seam a unit test replaces.
+    vault::Keyring                 keyring = vault::system_keyring();
 };
+
+// GITANY_KEYRING=off: the user's word that gitany keeps no token in the keyring
+// (gitany#26). It governs where a token is written; an account that already
+// names a keyring entry is still read from it.
+bool keyring_off(const Context& ctx) {
+    const auto it = ctx.env.find("GITANY_KEYRING");
+    return it != ctx.env.end() && it->second == "off";
+}
 
 // The platforms gitany knows, as a remedy names them: the built-ins, then the files.
 std::string platform_ids() {
@@ -381,7 +393,7 @@ backend::Result<Resolved> resolve_account(Invocation& inv, Context& ctx, const S
                 if (auto it = ctx.env.find(k); it != ctx.env.end() && !it->second.empty()) return it->second;
                 return process(k); // a token-env names any variable of the process
             },
-        p.is_flag_set("allow-query-auth") && !inv.ci); // CI is the variable or --ci
+        p.is_flag_set("allow-query-auth") && !inv.ci, ctx.keyring); // CI is the variable or --ci
     if (!tok) return std::unexpected(tok.error());
     // the host's own roots win over GITANY_CA_FILE for a self-managed instance (design §8.5)
     for (const auto& h : ctx.hosts)
@@ -1222,7 +1234,7 @@ std::vector<std::string> human_lines(Invocation& inv) {
     if (shape == "steps") {
         for (const auto& s : inv.data["steps"])
             out.push_back(std::format("[{}] {} {}/{}@{}{}: {}", s.value("status", ""), s.value("platform", ""), s.value("target", nlohmann::json::object()).value("owner", ""),
-                                      s.value("target", nlohmann::json::object()).value("repo", ""), s.value("tag", ""),
+                                      s.value("target", nlohmann::json::object()).value("repo", ""), s.value("target", nlohmann::json::object()).value("tag", ""),
                                       s.value("file", "").empty() ? "" : " " + s.value("file", ""), s.value("detail", "")));
         return out;
     }
@@ -1447,13 +1459,25 @@ bool begin(Invocation& inv, const Context& ctx, const cl::ParsedArgs& p, bool ra
 std::string token_state(const config::Account& a) {
     if (!a.token_env.empty()) return "env";
     if (!a.token_file.empty()) return "file";
+    if (a.store == config::TokenStore::ambiguous) return "ambiguous";
+    if (!a.token_keyring.empty()) return "keyring";
     switch (a.store) {
     case config::TokenStore::plain:      return "plaintext";
     case config::TokenStore::record:     return std::format("ga{}", vault::generation);
     case config::TokenStore::key_missing: return "key missing";
     case config::TokenStore::unreadable: return "unreadable";
+    case config::TokenStore::ambiguous:  return "ambiguous";
     }
     return "plaintext";
+}
+
+// Where an account's token lives (gitany#26): `keyring', `vault', `env',
+// `file' or `plain' --- what `auth list' and `self doctor' say, never the token.
+std::string token_storage(const config::Account& a) {
+    if (a.source == config::Source::env || !a.token_env.empty()) return "env";
+    if (!a.token_file.empty()) return "file";
+    if (!a.token_keyring.empty()) return "keyring";
+    return a.store == config::TokenStore::plain ? "plain" : "vault";
 }
 
 nlohmann::json account_json(const config::Account& a) {
@@ -1465,6 +1489,10 @@ nlohmann::json account_json(const config::Account& a) {
     x["source"]  = a.source == config::Source::env ? "env" : "config";
     x["default"] = a.is_default;
     x["token"]   = token_state(a);
+    x["storage"] = token_storage(a);
+    // the keyring's own name for a token kept there, and its reference
+    x["store"]   = a.token_keyring.empty() ? nlohmann::json(nullptr) : nlohmann::json(std::string(vault::keyring_name()));
+    x["keyring"] = a.token_keyring.empty() ? nlohmann::json(nullptr) : nlohmann::json(std::format("{}/{}", vault::keyring_service, a.token_keyring));
     x["user"]    = a.user.empty() ? nlohmann::json(nullptr) : nlohmann::json(a.user);
     return x;
 }
@@ -1638,8 +1666,10 @@ void flow_auth_list(Invocation& inv, Context& ctx) {
     }
 }
 
-// `auth add <name> --platform B (--token-env VAR | --token-file PATH | --token-stdin) [--host H] [--default] [--verify]`
-// — a terminal that names no source is asked for the token (read_token); a pipe must name one.
+// `auth add <name> --platform B (--token-env VAR | --token-file PATH | --token-stdin) [--storage auto|keyring|vault]
+// [--host H] [--default] [--verify]` — a terminal that names no source is asked for the token (read_token); a pipe must
+// name one. A token gitany is given is kept where --storage says (gitany#26): by default in the system's keyring when it
+// is there, else as a vault record, with the reason said.
 void flow_auth_add(Invocation& inv, Context& ctx, const cl::ParsedArgs& p) {
     const auto name        = p.positional(0);
     const auto backend_id  = p.value("platform").value_or("");
@@ -1654,6 +1684,14 @@ void flow_auth_add(Invocation& inv, Context& ctx, const cl::ParsedArgs& p) {
     if (token_env.empty() && token_file.empty() && !stdin_token)
         return report(inv, backend::Error{backend::ErrCode::Usage, "no token source",
                                           "pass --token-env <VAR>, --token-file <PATH> or --token-stdin; a token on the command line is never accepted"});
+    const auto storage_word = p.value("storage");
+    const auto storage      = auth::storage_of(storage_word.value_or("auto"));
+    if (!storage)
+        return report(inv, backend::Error{backend::ErrCode::Usage, std::format("--storage '{}' is not auto, keyring or vault", *storage_word),
+                                          "pass --storage auto (the keyring when it is there), keyring or vault"});
+    if (storage_word && !stdin_token)
+        return report(inv, backend::Error{backend::ErrCode::Usage, "--storage says where gitany keeps a token it is given; --token-env and --token-file name where the token already is",
+                                          "drop --storage, or give the token with --token-stdin"});
     config::Account a;
     a.name       = name;
     a.backend    = backend_id;
@@ -1667,45 +1705,78 @@ void flow_auth_add(Invocation& inv, Context& ctx, const cl::ParsedArgs& p) {
         if (a.token.empty())
             return report(inv, backend::Error{backend::ErrCode::Usage, "stdin gave no token",
                                               output::stdin_is_tty() ? "paste the token after the prompt, then Enter" : "pipe the token into stdin"});
+        inv.secrets.push_back(a.token);
     } else if (!token_env.empty()) a.token_env = token_env;
     else a.token_file = token_file;
     std::optional<std::string> text;
     if (!load_config_text(inv, ctx, text)) return;
-    vault::Key key{};
-    if (stdin_token) {
-        std::string problem;
-        auto        made = ensure_key(config::key_path(ctx.env), problem);
-        if (!made) return report(inv, backend::Error{backend::ErrCode::Config, problem, "check the config directory's permissions"});
-        key = *made;
-    }
+    for (const auto& existing : config::parse(text.value_or("")).accounts)
+        if (existing.name == name)
+            return report(inv, backend::Error{backend::ErrCode::Config, std::format("account '{}' exists", name), "another name, or `gitany auth remove <name>`"});
     // --verify: who the token is, now; the login is remembered on the account
     std::string user;
     if (p.is_flag_set("verify")) {
         const auto* desc = backend::find(backend_id);
-        inv.secrets.push_back(a.token);
         auto header = auth::resolve_header(*desc, a, [&, process = auth::process_env()](std::string_view k) -> std::optional<std::string> {
             if (auto it = ctx.env.find(k); it != ctx.env.end() && !it->second.empty()) return it->second;
             return process(k); // a token-env names any variable of the process
-        }, false);
+        }, false, ctx.keyring);
         if (!header) return report(inv, header.error());
         auto pr = probe(inv, ctx.transport, *desc, *header, a);
         if (!pr.error.empty()) return report(inv, backend::Error{backend::ErrCode::Auth, std::format("the platform refused the token: {}", pr.error), "check the token, then run gitany auth add again"});
         user = pr.login;
         a.user = user;
     }
+    // Where the token is kept: the keyring is written first, the config after,
+    // and the entry is removed again if the config is not written.
+    vault::Key  key{};
+    auth::Placement placed;
+    if (stdin_token) {
+        auto where = auth::place_token(name, a.token, *storage, keyring_off(ctx), ctx.keyring);
+        if (!where) return report(inv, where.error());
+        placed = std::move(*where);
+        if (placed.in_keyring) {
+            a.token_keyring = placed.ref;
+        } else {
+            std::string problem;
+            auto        made = ensure_key(config::key_path(ctx.env), problem);
+            if (!made) return report(inv, backend::Error{backend::ErrCode::Config, problem, "check the config directory's permissions"});
+            key = *made;
+        }
+        if (!placed.why_not.empty()) {
+            const auto note = std::format("keyring: the token of '{}' is a vault record, not in the keyring — {} (`gitany auth migrate --to keyring` moves it there later)",
+                                          name, placed.why_not);
+            inv.meta.degradations.push_back(note);
+            warn(inv, note);
+        }
+    }
+    const auto forget = [&] {
+        if (placed.in_keyring) (void)ctx.keyring.remove(placed.ref);
+    };
     std::string problem;
     auto        updated = config::add_account(text.value_or(""), a, problem, key);
-    if (!problem.empty()) return report(inv, backend::Error{backend::ErrCode::Config, problem, "another name, or `gitany auth remove <name>`"});
+    if (!problem.empty()) {
+        forget();
+        return report(inv, backend::Error{backend::ErrCode::Config, problem, "another name, or `gitany auth remove <name>`"});
+    }
     if (a.is_default) {
         const auto* desc = backend::find(backend_id);
         updated = config::set_default_account(updated, name, a.backend, a.host.empty() ? std::string(desc->web_host) : a.host, problem);
-        if (!problem.empty()) return report(inv, backend::Error{backend::ErrCode::Config, problem, "run `gitany auth list`"});
+        if (!problem.empty()) {
+            forget();
+            return report(inv, backend::Error{backend::ErrCode::Config, problem, "run `gitany auth list`"});
+        }
     }
-    if (!write_config_text(inv, ctx, updated)) return;
+    if (!write_config_text(inv, ctx, updated)) return forget();
+    const std::string storage_now = !stdin_token ? (token_env.empty() ? "file" : "env") : placed.in_keyring ? "keyring" : "vault";
     set_data(inv, "raw", {{"name", name}, {"platform", backend_id}, {"host", a.host.empty() ? std::string(backend::find(backend_id)->web_host) : a.host},
-                          {"user", user.empty() ? nlohmann::json(nullptr) : nlohmann::json(user)}, {"token", stdin_token ? "ga1" : token_env.empty() ? "file" : "env"}});
+                          {"user", user.empty() ? nlohmann::json(nullptr) : nlohmann::json(user)},
+                          {"token", !stdin_token ? (token_env.empty() ? "file" : "env") : placed.in_keyring ? "keyring" : std::format("ga{}", vault::generation)},
+                          {"storage", storage_now},
+                          {"store", placed.in_keyring ? nlohmann::json(placed.store) : nlohmann::json(nullptr)}});
     inv.human_override = std::format("added account '{}' ({}){}{} — the token goes to https://{}/ with header '{}'", name, backend_id,
-                                     stdin_token ? std::format(", the token as a vault record{}", shown_hint(a.token)) : "",
+                                     !stdin_token ? "" : placed.in_keyring ? std::format(", the token in the {}{}", placed.store, shown_hint(a.token))
+                                                                           : std::format(", the token as a vault record{}", shown_hint(a.token)),
                                      user.empty() ? "" : std::format(" — {}", user),
                                      auth::api_host(*backend::find(backend_id), a), auth::header_name_of(*backend::find(backend_id)));
 }
@@ -1730,7 +1801,7 @@ void flow_auth_test(Invocation& inv, Context& ctx, const cl::ParsedArgs& p) {
         auto tok = auth::resolve_header(*desc, *a, [&, process = auth::process_env()](std::string_view k) -> std::optional<std::string> {
             if (auto it = ctx.env.find(k); it != ctx.env.end() && !it->second.empty()) return it->second;
             return process(k); // a token-env names any variable of the process
-        }, p.is_flag_set("allow-query-auth") && !inv.ci); // CI is the variable or --ci
+        }, p.is_flag_set("allow-query-auth") && !inv.ci, ctx.keyring); // CI is the variable or --ci
         nlohmann::json x = account_json(*a);
         x["header"] = auth::header_name_of(*desc);
         if (!tok) {
@@ -1801,17 +1872,43 @@ void flow_auth_use(Invocation& inv, Context& ctx, const std::string& name) {
     inv.human_override = std::format("default account for {} is now '{}' ({})", host, name, found->backend);
 }
 
+// The command a person runs to remove a keyring entry gitany could not: the
+// system's own tool, for the system gitany runs upon (an image knows it when
+// it is loaded).
+std::string keyring_cleanup(std::string_view ref) {
+    switch (os::host()) {
+    case os::platform::windows: return std::format("cmdkey /delete:{}:{}", vault::keyring_service, ref);
+    case os::platform::macos:   return std::format("security delete-generic-password -s {} -a {}", vault::keyring_service, ref);
+    default:                    return std::format("secret-tool clear service {} username {}", vault::keyring_service, ref);
+    }
+}
+
 void flow_auth_remove(Invocation& inv, Context& ctx, const cl::ParsedArgs& p) {
     const auto name = p.positional(0);
     if (!confirm(inv, p, std::format("remove account '{}'", name))) return;
     std::optional<std::string> text;
     if (!load_config_text(inv, ctx, text)) return;
+    // the keyring's entry goes with the account (gitany#26)
+    std::string ref;
+    for (const auto& a : config::parse(text.value_or("")).accounts)
+        if (a.name == name) ref = a.token_keyring;
     std::string problem;
     auto updated = config::remove_account(text.value_or(""), name, problem);
     if (!problem.empty()) return report(inv, backend::Error{backend::ErrCode::Config, problem, "run `gitany auth list`"});
     if (!write_config_text(inv, ctx, updated)) return;
-    set_data(inv, "raw", {{"name", name}, {"removed", true}});
-    inv.human_override = std::format("removed account '{}'", name);
+    bool left = false;
+    if (!ref.empty()) {
+        if (const auto gone = ctx.keyring.remove(ref); !gone && gone.error().code != os::errc::not_found) {
+            left = true;
+            const auto note = std::format("keyring: the {} still holds {}/{} ({}); remove it with `{}`", vault::keyring_name(), vault::keyring_service, ref,
+                                          gone.error().message(), keyring_cleanup(ref));
+            inv.meta.degradations.push_back(note);
+            warn(inv, note);
+        }
+    }
+    set_data(inv, "raw", {{"name", name}, {"removed", true},
+                          {"keyring", ref.empty() ? nlohmann::json(nullptr) : nlohmann::json({{"entry", std::format("{}/{}", vault::keyring_service, ref)}, {"removed", !left}})}});
+    inv.human_override = std::format("removed account '{}'{}", name, ref.empty() ? "" : left ? " (its keyring entry is still there, see above)" : " and its keyring entry");
 }
 
 void flow_auth_rename(Invocation& inv, Context& ctx, const std::string& from, const std::string& to) {
@@ -1843,10 +1940,17 @@ void flow_auth_rotate(Invocation& inv, Context& ctx, const cl::ParsedArgs& p) {
     std::optional<std::string> text;
     if (!load_config_text(inv, ctx, text)) return;
     std::string problem;
-    auto        key = ensure_key(config::key_path(ctx.env), problem);
-    if (!key) return report(inv, backend::Error{backend::ErrCode::Config, problem, "check the config directory's permissions"});
-    auto record = vault::encode(token, *key);
-    if (!record) return report(inv, backend::Error{backend::ErrCode::Config, record.error().message, "check the key file"});
+    // A token kept in the keyring is written back there, under its reference;
+    // any other becomes a vault record (gitany#26).
+    const bool in_keyring = !found->token_keyring.empty();
+    std::string record;
+    if (!in_keyring) {
+        auto key = ensure_key(config::key_path(ctx.env), problem);
+        if (!key) return report(inv, backend::Error{backend::ErrCode::Config, problem, "check the config directory's permissions"});
+        auto made = vault::encode(token, *key);
+        if (!made) return report(inv, backend::Error{backend::ErrCode::Config, made.error().message, "check the key file"});
+        record = std::move(*made);
+    }
     // who the new token is, before it replaces the old one
     const auto*      desc = backend::find(found->backend);
     config::Account  fresh = *found;
@@ -1860,30 +1964,131 @@ void flow_auth_rotate(Invocation& inv, Context& ctx, const cl::ParsedArgs& p) {
     auto pr = probe(inv, ctx.transport, *desc, *header, fresh);
     if (!pr.error.empty()) return report(inv, backend::Error{backend::ErrCode::Auth, std::format("the platform refused the new token: {}", pr.error), "check the token, then rotate again"});
     user = pr.login;
-    auto updated = config::replace_token(text.value_or(""), name, *record, user, problem, config::token_hint_of(token));
+    if (in_keyring)
+        if (const auto put = ctx.keyring.put(found->token_keyring, token); !put)
+            return report(inv, backend::Error{backend::ErrCode::Auth,
+                                              std::format("the {} did not keep the new token of '{}': {}", vault::keyring_name(), name, auth::why_no_keyring(put.error())),
+                                              auth::keyring_remedy(put.error()) + "; the old token is still the account's"});
+    auto updated = in_keyring ? config::set_token_keyring(text.value_or(""), name, found->token_keyring, user, problem, config::token_hint_of(token))
+                              : config::replace_token(text.value_or(""), name, record, user, problem, config::token_hint_of(token));
     if (!problem.empty()) return report(inv, backend::Error{backend::ErrCode::Config, problem, "run `gitany auth list`"});
     if (!write_config_text(inv, ctx, updated)) return;
     set_data(inv, "raw", {{"name", name}, {"user", user.empty() ? nlohmann::json(nullptr) : nlohmann::json(user)}});
     inv.human_override = std::format("rotated the token of '{}'{}{}", name, shown_hint(token), user.empty() ? "" : std::format(" ({})", user));
 }
 
-void flow_auth_migrate(Invocation& inv, Context& ctx) {
+// `auth migrate` rewrites every plaintext token as a vault record (design §6.4).
+// `auth migrate --to keyring|vault` moves the tokens gitany keeps, one account
+// at a time (gitany#26): the new place is written first, the config after, and
+// the old place is removed last; an account whose step fails stays as it was
+// and is reported, and the others move. A token named by a variable or a file
+// is not gitany's to move.
+void flow_auth_migrate(Invocation& inv, Context& ctx, const cl::ParsedArgs& p) {
     std::optional<std::string> text;
     if (!load_config_text(inv, ctx, text)) return;
     if (!text) return report(inv, backend::Error{backend::ErrCode::Config, "no config file", "run `gitany auth add <name>` first"});
     std::string problem;
-    auto key = ensure_key(config::key_path(ctx.env), problem);
-    if (!key) return report(inv, backend::Error{backend::ErrCode::Config, problem, "check the config directory's permissions"});
-    const auto [updated, moved] = config::migrate_tokens(*text, *key, problem);
-    if (!problem.empty()) return report(inv, backend::Error{backend::ErrCode::Config, problem, "the file was left as it was"});
-    if (moved == 0) {
-        set_data(inv, "raw", {{"moved", 0}});
-        inv.human_override = "nothing to migrate: no plaintext token in the file";
+    const auto  to = p.value("to");
+    if (!to) {
+        auto key = ensure_key(config::key_path(ctx.env), problem);
+        if (!key) return report(inv, backend::Error{backend::ErrCode::Config, problem, "check the config directory's permissions"});
+        const auto [updated, moved] = config::migrate_tokens(*text, *key, problem);
+        if (!problem.empty()) return report(inv, backend::Error{backend::ErrCode::Config, problem, "the file was left as it was"});
+        if (moved == 0) {
+            set_data(inv, "raw", {{"moved", 0}});
+            inv.human_override = "nothing to migrate: no plaintext token in the file";
+            return;
+        }
+        if (!write_config_text(inv, ctx, updated)) return;
+        set_data(inv, "raw", {{"moved", static_cast<long>(moved)}});
+        inv.human_override = std::format("{} token(s) rewritten as vault records", moved);
         return;
     }
-    if (!write_config_text(inv, ctx, updated)) return;
-    set_data(inv, "raw", {{"moved", static_cast<long>(moved)}});
-    inv.human_override = std::format("{} token(s) rewritten as vault records", moved);
+    if (*to != "keyring" && *to != "vault")
+        return report(inv, backend::Error{backend::ErrCode::Usage, std::format("--to '{}' is not keyring or vault", *to), "pass --to keyring or --to vault"});
+    const bool to_keyring = *to == "keyring";
+    std::optional<vault::Key> key;
+    if (!to_keyring) {
+        key = ensure_key(config::key_path(ctx.env), problem);
+        if (!key) return report(inv, backend::Error{backend::ErrCode::Config, problem, "check the config directory's permissions"});
+    }
+    std::string updated = *text;
+    nlohmann::json rows = nlohmann::json::array();
+    std::vector<std::string> written;   // keyring entries this run wrote: removed again if the config is not written
+    std::vector<std::string> leaving;   // keyring entries to remove once the config no longer names them
+    std::vector<std::string> failed;
+    for (const auto& a : ctx.accounts) {
+        if (a.source != config::Source::file || !a.token_env.empty() || !a.token_file.empty()) continue;
+        const bool there = !a.token_keyring.empty();
+        if (there == to_keyring) continue;   // already where it is asked to be
+        nlohmann::json row{{"name", a.name}, {"from", token_storage(a)}, {"to", *to}};
+        std::string step_problem;
+        if (to_keyring) {
+            if (a.token.empty()) {
+                row["moved"] = false;
+                row["error"] = a.problem.empty() ? "no token to move" : a.problem;
+                failed.push_back(a.name);
+                rows.push_back(std::move(row));
+                continue;
+            }
+            auto placed = auth::place_token(a.name, a.token, auth::Storage::keyring, keyring_off(ctx), ctx.keyring);
+            if (!placed) {
+                row["moved"] = false;
+                row["error"] = placed.error().message;
+                failed.push_back(a.name);
+                rows.push_back(std::move(row));
+                continue;
+            }
+            written.push_back(placed->ref);
+            updated = config::set_token_keyring(updated, a.name, placed->ref, "", step_problem, config::token_hint_of(a.token));
+        } else {
+            auto secret = ctx.keyring.get(a.token_keyring);
+            if (!secret) {
+                row["moved"] = false;
+                row["error"] = auth::keyring_unreadable(a, secret.error(), ctx.keyring).message;
+                failed.push_back(a.name);
+                rows.push_back(std::move(row));
+                continue;
+            }
+            const std::string token(secret->view());
+            inv.secrets.push_back(token);
+            auto record = vault::encode(token, *key);
+            if (!record) return report(inv, backend::Error{backend::ErrCode::Config, record.error().message, "check the key file"});
+            leaving.push_back(a.token_keyring);
+            updated = config::replace_token(updated, a.name, *record, "", step_problem, config::token_hint_of(token));
+        }
+        if (!step_problem.empty()) {
+            for (const auto& ref : written) (void)ctx.keyring.remove(ref);
+            return report(inv, backend::Error{backend::ErrCode::Config, step_problem, "the file was left as it was"});
+        }
+        row["moved"] = true;
+        rows.push_back(std::move(row));
+    }
+    long moved = 0;
+    for (const auto& r : rows) moved += r.value("moved", false) ? 1 : 0;
+    if (moved > 0 && !write_config_text(inv, ctx, updated)) {
+        for (const auto& ref : written) (void)ctx.keyring.remove(ref);
+        return;
+    }
+    // the old places, once the config no longer names them
+    for (const auto& ref : leaving)
+        if (const auto gone = ctx.keyring.remove(ref); !gone && gone.error().code != os::errc::not_found) {
+            const auto note = std::format("keyring: the {} still holds {}/{} ({}); remove it with `{}`", vault::keyring_name(), vault::keyring_service, ref,
+                                          gone.error().message(), keyring_cleanup(ref));
+            inv.meta.degradations.push_back(note);
+            warn(inv, note);
+        }
+    set_data(inv, "raw", {{"to", *to}, {"moved", moved}, {"accounts", rows}});
+    if (!failed.empty()) {
+        std::string names;
+        for (const auto& n : failed) names += (names.empty() ? "" : ", ") + n;
+        const bool off = to_keyring && keyring_off(ctx);
+        return report(inv, backend::Error{backend::ErrCode::Auth,
+                                          std::format("{} account(s) stayed where they were: {} ({} moved)", failed.size(), names, moved),
+                                          off ? "unset GITANY_KEYRING to use the keyring" : "the error of each is in the data (--output-format json); fix it and run the command again"});
+    }
+    inv.human_override = moved == 0 ? std::format("nothing to migrate: every token gitany keeps is in the {} already", to_keyring ? "keyring" : "vault")
+                                    : std::format("{} token(s) moved to the {}", moved, to_keyring ? vault::keyring_name() : "vault");
 }
 
 // `auth token [--account A] [--show-token]`: the token itself, for a credential
@@ -1898,7 +2103,7 @@ void flow_auth_token(Invocation& inv, Context& ctx, const cl::ParsedArgs& p) {
     auto tok = auth::resolve_token(**acc, [&, process = auth::process_env()](std::string_view k) -> std::optional<std::string> {
         if (auto it = ctx.env.find(k); it != ctx.env.end() && !it->second.empty()) return it->second;
         return process(k); // a token-env names any variable of the process
-    });
+    }, ctx.keyring);
     if (!tok) return report(inv, tok.error());
     if (inv.jq) return report(inv, backend::Error{backend::ErrCode::Usage, "--jq filters a document, and the token is not one", "drop --jq: the token is the answer"});
     output::write_stdout(*tok + "\n");
@@ -2716,7 +2921,8 @@ void flow_mirror(Invocation& inv, Context& ctx, const cl::ParsedArgs& p) {
 // What a first diagnosis needs, on any system: the version, the home and its
 // config (and whether a reader other than the owner can open it), the accounts
 // by name and source (never a token), the proxy as it is displayed, the roots,
-// and a timed credential-free GET of each built-in platform's API.
+// the system's keyring (gitany#26), and a timed credential-free GET of each
+// built-in platform's API.
 void flow_doctor(Invocation& inv, Context& ctx) {
     nlohmann::json d;
     d["version"] = std::string(version);
@@ -2763,6 +2969,29 @@ void flow_doctor(Invocation& inv, Context& ctx) {
                          {"error", got || status != 0 ? nlohmann::json(nullptr) : nlohmann::json(got.error().message)}});
     }
     d["reach"] = std::move(reach);
+    // The system's keyring (gitany#26): which, whether gitany can use it now and
+    // why not, and whether each account that keeps its token there has its
+    // entry --- its length asked, never its bytes.
+    {
+        nlohmann::json k{{"store", std::string(vault::keyring_name())}, {"switched_off", keyring_off(ctx)}};
+        const auto there = ctx.keyring.available();
+        k["available"] = there.has_value();
+        k["why"]       = there ? nlohmann::json(nullptr) : nlohmann::json(auth::why_no_keyring(there.error()));
+        nlohmann::json entries = nlohmann::json::array();
+        for (const auto& a : ctx.accounts) {
+            if (a.token_keyring.empty()) continue;
+            nlohmann::json e{{"account", a.name}, {"entry", std::format("{}/{}", vault::keyring_service, a.token_keyring)}};
+            if (!there) e["present"] = nullptr;
+            else if (const auto n = ctx.keyring.length(a.token_keyring)) e["present"] = true;
+            else {
+                e["present"] = n.error().code == os::errc::not_found ? nlohmann::json(false) : nlohmann::json(nullptr);
+                if (n.error().code != os::errc::not_found) e["error"] = n.error().message();
+            }
+            entries.push_back(std::move(e));
+        }
+        k["entries"] = std::move(entries);
+        d["keyring"] = std::move(k);
+    }
     set_data(inv, "raw", d);
     if (inv.format == output::Format::human) {
         inv.human_rendered = true;
@@ -2773,6 +3002,13 @@ void flow_doctor(Invocation& inv, Context& ctx) {
                                                                d["config"].value("private", true) ? "" : " — readable by others: chmod 600 it")));
         inv.out_lines.push_back(sink_line(inv, std::format("accounts {}  proxy {}  roots {}", d["accounts"].size(),
                                                            proxy.empty() ? "none" : proxy, d["roots"].get<std::string>())));
+        const auto& k = d["keyring"];
+        inv.out_lines.push_back(sink_line(inv, std::format("keyring {} {}{}", k["store"].get<std::string>(),
+                                                           k["available"].get<bool>() ? "available" : "unavailable: " + k["why"].get<std::string>(),
+                                                           k["switched_off"].get<bool>() ? " (GITANY_KEYRING=off: new tokens go to the vault)" : "")));
+        for (const auto& e : k["entries"])
+            inv.out_lines.push_back(sink_line(inv, std::format("  {} {} {}", e["account"].get<std::string>(), e["entry"].get<std::string>(),
+                                                               e["present"].is_null() ? "unknown" : e["present"].get<bool>() ? "present" : "ABSENT")));
         for (const auto& x : d["reach"])
             inv.out_lines.push_back(sink_line(inv, std::format("{:<8} {}  {} ms{}", x["platform"].get<std::string>(),
                                                                x["reached"].get<bool>() ? "reached" : "UNREACHED", x["ms"].get<long>(),
@@ -2906,12 +3142,13 @@ cl::App build_app(Invocation& inv, Context& ctx) {
         flow_auth_list(inv, ctx);
     });
     auth_cmd.subcommand("add")
-        .description("add an account: <name> --platform B [--token-env VAR | --token-file PATH | --token-stdin] [--host H] [--default] [--verify]; a terminal that names no source is asked for the token")
+        .description("add an account: <name> --platform B [--token-env VAR | --token-file PATH | --token-stdin [--storage auto|keyring|vault]] [--host H] [--default] [--verify]; a terminal that names no source is asked for the token")
         .arg(cl::Arg("name").required())
         .option(takes("platform", "B", "github | gitcode | gitee | gitlab | a file's id"))
         .option(takes("token-env", "VAR", "the env var holding the token (preferred for CI)"))
         .option(takes("token-file", "PATH", "a 0600 file holding the token (a mounted secret)"))
-        .option(cl::Option("token-stdin").help("read the token from stdin (a terminal asks, unechoed); it is stored as a vault record"))
+        .option(cl::Option("token-stdin").help("read the token from stdin (a terminal asks, unechoed); it is kept where --storage says"))
+        .option(takes("storage", "WHERE", "auto (the keyring when it is there, else a vault record, said), keyring, or vault; for a token on stdin"))
         .option(takes("host", "HOST", "a self-managed instance's host"))
         .option(cl::Option("default").help("the default for its platform and host"))
         .option(cl::Option("verify").help("ask the platform who the token is, now; the login is remembered"))
@@ -2952,10 +3189,12 @@ cl::App build_app(Invocation& inv, Context& ctx) {
             Scoped h(ctx.log, inv, "auth.rotate");
             flow_auth_rotate(inv, ctx, p);
         });
-    auth_cmd.subcommand("migrate").description("rewrite every plaintext token as a vault record").action([&](const cl::ParsedArgs& p) {
+    auth_cmd.subcommand("migrate").description("rewrite every plaintext token as a vault record; --to keyring|vault moves the tokens gitany keeps, one account at a time")
+        .option(takes("to", "WHERE", "keyring (the system's) or vault (a record in the config)"))
+        .action([&](const cl::ParsedArgs& p) {
                 if (!begin(inv, ctx, p)) return;
         Scoped h(ctx.log, inv, "auth.migrate");
-        flow_auth_migrate(inv, ctx);
+        flow_auth_migrate(inv, ctx, p);
     });
     auth_cmd.subcommand("token").description("print an account's token for a credential helper: [<name> | --account NAME] (a terminal needs --show-token)")
         .arg(cl::Arg("name"))
@@ -3218,7 +3457,7 @@ cl::App build_app(Invocation& inv, Context& ctx) {
     root.subcommand(completion_cmd.hidden());
 
     cl::App doctor_cmd("doctor");
-    doctor_cmd.description("what this gitany sees: its version, home, config, accounts, proxy and roots, and how fast each platform answers").action(
+    doctor_cmd.description("what this gitany sees: its version, home, config, accounts, proxy and roots, the keyring and each entry, and how fast each platform answers").action(
         [&](const cl::ParsedArgs& p) {
             if (!begin(inv, ctx, p)) return;
             Scoped h(ctx.log, inv, "doctor");
@@ -3357,7 +3596,7 @@ int run(int argc, char* argv[]) {
     // platform and by number, a bounded set (design §6.6)
     std::vector<std::string> keys{"GITANY_TOKEN", "GITANY_PLATFORM", "GITANY_HOST", "GITANY_CONFIG", "GITANY_HOME", "HOME", "USERPROFILE", "CI",
                                   "GITANY_TLS_VERIFY", "GITANY_CA_FILE", "GITANY_NO_HISTORY", "GITANY_REPO", "GITANY_OUTPUT_FORMAT", "GITANY_PARALLEL", "NO_COLOR",
-                                  "GITANY_TIMEOUT", "GITANY_HTTP_TIMEOUT", "GITANY_HTTP_RETRIES",
+                                  "GITANY_TIMEOUT", "GITANY_HTTP_TIMEOUT", "GITANY_HTTP_RETRIES", "GITANY_KEYRING",
                                   "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy", "NO_PROXY", "no_proxy"};
     for (const auto& key : keys)
         if (auto v = os::env::get(key); v && (!v->empty() || key == "CI")) env[key] = *v; // CI= (empty) is a CI too: the variable is what a runner sets

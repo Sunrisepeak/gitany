@@ -23,6 +23,9 @@ schema 版本中移除。
 - CI 中,`GITANY_TOKEN_<PLATFORM>`(`GITHUB`、`GITLAB`、`GITEE`、`GITCODE`)即该平台的一个账号;自建实例另设
   `GITANY_HOST_<PLATFORM>`。无需配置文件。设置了 `CI` 变量即 `--ci`:argv 上的令牌与 `--debug-tokens` 被拒绝。
 - 只在一个 step 上设置的变量,使令牌不进入不使用它的 step。
+- `GITANY_KEYRING=off` 使从 stdin 交给的令牌不进系统的密钥环:存成 vault 记录,并记入 `meta.degradations`。没有桌面
+  会话的 runner 本就没有密钥环(`auth add` 会说明);令牌在 job 读不了的密钥环里的账号以退出码 3 停下,并指出
+  `GITANY_TOKEN_<PLATFORM>` 这条路。
 - `--anonymous` 不带凭据读取公开仓库,记入 `meta.degradations`,附平台对未认证客户端的限额(GitHub:每个地址
   每小时 60 次)。写操作由平台拒绝(退出码 3)。
 

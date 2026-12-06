@@ -22,6 +22,8 @@ export module gitany.vault;
 
 import std;
 import mcpplibs.mwrap.xxhash;
+import mcpplibs.os.keyring;
+import mcpplibs.os.platform;
 import mcpplibs.os.random;
 import gitany.backend;
 namespace os = mcpplibs::os;
@@ -307,6 +309,74 @@ backend::Result<std::string> decode(std::string_view record, std::span<const std
                                               "record does not decode with this key (the key file is missing or changed)",
                                               "run `gitany auth add <name> --token-stdin` again"});
     return std::string(text);
+}
+
+// --- the system's keyring (gitany#26) ------------------------------------------------
+//
+// A token gitany is given to keep is kept, where the system has one, by the
+// system's store of secrets --- the Keychain, Credential Manager, the Secret
+// Service --- encrypted at rest and opened with the user's session, which a
+// record in the config file is not (a record is obfuscation, above). The config
+// then holds a reference, `token-keyring = "<ref>"`: the account part of the
+// secret's name under the service "gitany", made of the account's name and
+// eight random hexadecimal digits, so that two homes of one user (GITANY_HOME,
+// a test's, an agent's) never write over each other's tokens, and a rename
+// keeps the reference.
+//
+// The calls go through this seam: the program's are mcpplibs.os.keyring's
+// (openkal.secret beneath: nothing waits for a person), and a unit test gives a
+// store of its own in memory. No test reads or writes a real store.
+
+inline constexpr std::string_view keyring_service = "gitany";
+
+struct Keyring {
+    std::function<os::result<os::keyring::store>()>                                available;
+    std::function<os::result<void>(std::string_view ref, std::string_view token)> put;
+    std::function<os::result<os::keyring::secret>(std::string_view ref)>           get;
+    std::function<os::result<std::size_t>(std::string_view ref)>                   length;
+    std::function<os::result<void>(std::string_view ref)>                          remove;
+};
+
+inline Keyring system_keyring() {
+    namespace kr = os::keyring;
+    return Keyring{
+        [] { return kr::available(); },
+        [](std::string_view ref, std::string_view token) { return kr::put({keyring_service, ref}, token); },
+        [](std::string_view ref) { return kr::get({keyring_service, ref}); },
+        [](std::string_view ref) { return kr::length({keyring_service, ref}); },
+        [](std::string_view ref) { return kr::remove({keyring_service, ref}); },
+    };
+}
+
+// The store this system keeps, by its system's name, whether or not it is
+// there now: what a sentence about it names.
+inline std::string_view keyring_name() {
+    switch (os::host()) {
+    case os::platform::macos:   return os::keyring::name(os::keyring::store::keychain);
+    case os::platform::windows: return os::keyring::name(os::keyring::store::credential_manager);
+    case os::platform::linux:   return os::keyring::name(os::keyring::store::secret_service);
+    default:                    return "the system's keyring";
+    }
+}
+
+// A new reference for an account: its name (cut at 200 bytes, on a character's
+// boundary), a dot, eight random hexadecimal digits. Empty when the system gave
+// no random bytes.
+inline std::string new_keyring_ref(std::string_view account) {
+    std::array<std::byte, 4> r{};
+    if (!random_bytes(r)) return {};
+    std::size_t cut = std::min<std::size_t>(account.size(), 200);
+    while (cut > 0 && cut < account.size() && (static_cast<unsigned char>(account[cut]) & 0xC0) == 0x80) --cut;
+    std::string ref(account.substr(0, cut));
+    if (ref.empty()) ref = "account";
+    ref += '.';
+    constexpr char hex[] = "0123456789abcdef";
+    for (auto b : r) {
+        const auto v = std::to_integer<unsigned>(b);
+        ref += hex[v >> 4];
+        ref += hex[v & 15];
+    }
+    return ref;
 }
 
 } // namespace gitany::vault

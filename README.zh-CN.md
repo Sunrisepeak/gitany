@@ -65,7 +65,8 @@ gitany auth test my-github                              # status 200 · 214 ms �
 gitany release list -R github.com/owner/repo
 ```
 
-账号保存在 `~/.gitany/config.toml`,`gitany auth list` 仅显示各 token 的末四位,形如 `***7KxQ`。在脚本或 CI 中须显式指定
+账号保存在 `~/.gitany/config.toml`,`gitany auth list` 仅显示各 token 的末四位,形如 `***7KxQ`。粘贴的 token 存进系统的密钥环
+(钥匙串、Credential Manager、Secret Service),没有密钥环时存成 vault 记录,gitany 会说明存在哪里。在脚本或 CI 中须显式指定
 token 来源:`--token-stdin`、`--token-env GITHUB_TOKEN` 或 `--token-file PATH`。
 
 <details open>

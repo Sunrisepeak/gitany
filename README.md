@@ -66,8 +66,9 @@ gitany auth test my-github                              # status 200 · 214 ms �
 gitany release list -R github.com/owner/repo
 ```
 
-Accounts live in `~/.gitany/config.toml`, and `gitany auth list` shows a token as `***7KxQ`. In a script or CI, name the
-source: `--token-stdin`, `--token-env GITHUB_TOKEN` or `--token-file PATH`.
+Accounts live in `~/.gitany/config.toml`, and `gitany auth list` shows a token as `***7KxQ`. A token you paste is kept in
+the system's keyring (Keychain, Credential Manager, the Secret Service) where there is one, else as a vault record, and
+gitany says which. In a script or CI, name the source: `--token-stdin`, `--token-env GITHUB_TOKEN` or `--token-file PATH`.
 
 <details open>
 <summary>GitLab — a personal access token, made at <a href="https://gitlab.com/-/user_settings/personal_access_tokens">gitlab-tokens</a>.</summary>

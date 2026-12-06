@@ -112,6 +112,21 @@ jobs:
           set -o pipefail
           mcpp build $TARGET 2>&1 | tee ci-build.log
 
+      # THE KEYRING OF THE RUN'S OWN (gitany#26): tests/e2e/keyring.cpp makes a
+      # session bus and a scratch gnome-keyring on Linux, and must
+      # (GITANY_TEST_KEYRING=private: a leg that cannot make one fails); the
+      # macOS and Windows runners lend their own store, which exists for the run
+      # (GITANY_TEST_KEYRING=system). No other case reaches a keyring.
+      - name: A keyring for the run
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then
+            sudo apt-get update -qq > /dev/null
+            sudo apt-get install -y -qq dbus-daemon gnome-keyring > /dev/null
+            echo "GITANY_TEST_KEYRING=private" >> "$GITHUB_ENV"
+          else
+            echo "GITANY_TEST_KEYRING=system" >> "$GITHUB_ENV"
+          fi
+
       - name: Test (unit, cli e2e, TLS threat replay against the fake platform)
         run: |
           set -o pipefail

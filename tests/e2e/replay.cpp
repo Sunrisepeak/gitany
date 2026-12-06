@@ -99,7 +99,9 @@ struct Platform {
                                    {"CI", std::nullopt},
                                    {"GITANY_REPO", std::nullopt},
                                    {"HTTPS_PROXY", std::nullopt}, {"https_proxy", std::nullopt}, {"ALL_PROXY", std::nullopt},
-                                   {"all_proxy", std::nullopt}, {"NO_PROXY", std::nullopt}, {"no_proxy", std::nullopt}};
+                                   {"all_proxy", std::nullopt}, {"NO_PROXY", std::nullopt}, {"no_proxy", std::nullopt},
+                                   // no user's keyring is reached (tests/e2e/keyring.cpp makes its own)
+                                   {"GITANY_KEYRING", "off"}, {"DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent/gitany-e2e-bus"}};
         for (const std::string_view k : {"GITANY_TOKEN", "GITANY_PLATFORM", "GITANY_HOST", "GITANY_TOKEN_GITHUB", "GITANY_HOST_GITHUB", "GITANY_TOKEN_GITLAB",
                                          "GITANY_HOST_GITLAB", "GITANY_TOKEN_GITEE", "GITANY_HOST_GITEE", "GITANY_TOKEN_GITCODE", "GITANY_HOST_GITCODE"})
             env.push_back({std::string(k), std::nullopt});
@@ -1592,6 +1594,7 @@ E2E replay{"replay", [] {
         auto human = platform.run({"mirror", "--plan", "plan.json"}, dir, {{"GITANY_CONFIG", cfg.string()}, {"TIRED_TOKEN", tired}, {"FRESH_TOKEN", fresh}});
         expect(fatal(e2e::succeeded(human))) << show(human);
         expect(mentions(human, "ok"));
+        expect(mentions(human, "o/r@v1 mirror.tar.gz")) << show(human) << "each line names the step's tag";
     };
 
     "--fields selects and orders the columns; --jq filters the envelope; every json answer validates against its schema"_test = [&] {

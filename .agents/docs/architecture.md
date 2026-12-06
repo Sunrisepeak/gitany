@@ -424,14 +424,15 @@ schema 表,`[output]`、`[defaults]`、`[http]`、`[history]`、`[host.<host>]`�
 
 ### 6.3 token 来源
 
-账号内的优先级:`token-env` > `token-file`(0600 的文件)> vault 的记录。
+账号内的优先级:`token-env` > `token-file`(0600 的文件)> `token-keyring`(系统的密钥环,§6.4)> vault 的记录。
 
 - token 不上 argv:`--token` 在解析之前被拒绝;`--i-know-argv-is-visible` 显式接受暴露时,它作为环境账号的 token;
   CI 中无论如何都拒绝。
 - 0600 的规则只在程序能把文件改成私有的系统上执行:改不了的系统上,它自己写出的每个配置都会被拒。
 - 不读取其它工具的凭据文件:格式耦合,且"token 不离开它的存储"的边界会模糊。
+- `token-keyring` 与 `token` 同时出现时两者都不读:账号以 remedy 拒绝("删掉其中一行"),读取从不猜。
 
-### 6.4 vault
+### 6.4 vault 与系统的密钥环
 
 配置里的 token 以混淆的记录存储:文件里没有 token 的字节,也没有 token 形状的字符串,抗 grep 与扫描器;不是加密,
 不替代 0600。
@@ -444,11 +445,34 @@ schema 表,`[output]`、`[defaults]`、`[http]`、`[history]`、`[host.<host>]`�
   `auth add`;记录有标记而密钥缺失时,该账号以 remedy 拒绝。
 - 遗留的明文记录照常可读,`auth migrate` 重编码,读取时不改写文件。解码是微秒级。
 
+gitany 被交给保管的 token(`--token-stdin`、终端提示)优先存进系统的密钥环(gitany#26):macOS 的钥匙串、Windows 的
+Credential Manager、Linux 会话的 Secret Service——静态加密、随用户的会话解锁,与程序写的文件分开;vault 的记录是没有
+密钥环时的回落。
+
+- 分层:gitany → `mcpplibs.os.keyring`(按宿主说出存储的名字;镜像里弱导入)→ openkal 0.26.2 的 `openkal.secret` →
+  各实现(openkal-linux 自写的 D-Bus 客户端、openkal-macos 经 `/usr/bin/security`、openkal-windows 的 advapi32)。
+  任何操作都不等人:要人的情形(锁住、弹窗)报 `again`,不改动;无法判断时以时间上限为界。
+- 存在哪里:`auth add --storage auto|keyring|vault`,缺省 `auto`。`auto` 在密钥环可用时存进去,否则写 vault 记录,
+  `meta.degradations` 一条、stderr 一行说出为什么(锁着 / 此会话没有 / 运行器 okrun 早于 0.7.4 / `GITANY_KEYRING=off`);
+  `keyring` 严格,存不进即退出 3、什么都不写;`vault` 不问密钥环。`--storage` 只用于 gitany 被交给的 token,与
+  `--token-env`、`--token-file` 同用是用法错误。
+- 配置里是引用 `token-keyring = "<名>.<8 位随机十六进制>"`:密钥环里 service `gitany`、account 该引用。随机后缀使同一用户的
+  两个 gitany 家(`GITANY_HOME`、测试、agent 的隔离家)不会互相覆盖;改名保留引用;`token-hint` 照常写。
+- 读时不可用(锁着、没有会话总线、运行器太旧)是 `auth` 错误(退出 3),remedy:解锁、注入 `GITANY_TOKEN_<PLATFORM>`,
+  或在能读的地方 `auth migrate --to vault`;条目不在是条目的问题,remedy 是 `auth rotate`。从不回落到别处的 token。
+- `GITANY_KEYRING=off` 是用户的开关,管写不管读:`auto` 直接用 vault 并说明,`keyring` 报错;已有的 `token-keyring` 照常读。
+- 测试不碰真实的密钥环:单元测试经 `vault::Keyring` 的缝注入内存里的存储;e2e 在 Linux 上起私有的会话总线与临时
+  gnome-keyring(`tests/e2e/data/scratch-secret-service.sh`),其余处以 `GITANY_KEYRING=off` 或不存在的总线隔开;CI 的
+  macOS、Windows 腿以 `GITANY_TEST_KEYRING=system` 借用 runner 自己的存储。
+
 ### 6.5 auth 的生命周期
 
-`auth add` 写账号(来源三选一:`--token-stdin`、`--token-env`、`--token-file`),`auth list`、`auth test`、`auth use`
-(设为其作用域的默认)、`auth remove`、`auth rename`、`auth rotate`、`auth migrate`、`auth token [<name> | --account NAME]`
-(给凭据的助手;stdout 是 TTY 时必须 `--show-token`)。
+`auth add` 写账号(来源三选一:`--token-stdin`、`--token-env`、`--token-file`;前者按 `--storage` 存放,§6.4),`auth list`、
+`auth test`、`auth use`(设为其作用域的默认)、`auth remove`(连同密钥环的条目;删不了时配置照删,降级记录说出遗留的条目与
+清理的命令)、`auth rename`(引用不变)、`auth rotate`(写回原处)、`auth migrate`(明文改写成 vault 记录;`--to keyring|vault`
+逐个账号搬:先写新处、再存配置、最后删旧处,一个账号失败则它保持原样并报告)、`auth token [<name> | --account NAME]`
+(给凭据的助手;stdout 是 TTY 时必须 `--show-token`)。`auth list` 与 `self doctor` 说出每个 token 存在哪里
+(`keyring`、`vault`、`env`、`file`、`plain`)与密钥环是哪个、是否可用;doctor 以长度查询条目在不在,秘密不进 gitany。
 
 - 终端的提示:stdin 是终端且没写来源时等价于 `--token-stdin`:提示走 stderr,按键不回显,Enter 结束,Ctrl-C 退出码 2。
   非终端不写来源则报错。回显的控制走 `mcpplibs.os.terminal`。提示语的下一行是令牌的影子:从第一个字符起 `***`,满 12 位起
@@ -581,7 +605,8 @@ GitCode、Gitee 的读返回同一形状(`sha` 是 git 的 blob id,`content` 是
    `Authorization: token`(`GET /api/v5/user` 答 200,Bearer 同样被接受,匿名答 401);`--allow-query-auth` 只对声明
    `header_auth = false` 的平台文件才有意义。
 2. 用户可见的每个字节都经 `gitany.sanitize`,fail-closed。
-3. token 不上 argv。
+3. token 不上 argv:命令行不接受 token(§6.3);密钥环的实现也不把秘密放上它启动的程序的命令行(openkal-macos 经
+   `security -i` 的标准输入)。
 4. 平台的错误体是敌意的输入:只取状态码与净化后的 `message`;打印的 URL 在 `?` 处截断。
 5. 平台文件按 token 的规格保管(§8.4)。
 6. 支持是数据:一个平台通过行提供一个操作,或带着理由拒绝。
@@ -730,6 +755,9 @@ xim-pkgindex 当前的版本,账号是只在该 step 上设置的 `GITANY_TOKEN_
 | `create` 是 ensure 或 always,永不顺带更新 | 创建却改了东西是意外的副作用 |
 | 默认的账号按 (platform, host) 作用域 | 多平台并存的核心 |
 | 不读取其它工具的凭据文件 | 格式耦合;"token 不离开它的存储"的边界会模糊 |
+| gitany 保管的 token 缺省存系统的密钥环,不可用时回落 vault 并说明 | 密钥环是加密的去处,vault 只是混淆;不可用时的静默回落会让人以为 token 加密了 |
+| 密钥环的引用带随机后缀,不是账号名 | 同一用户的多个 gitany 家共用一个密钥环;改名不必搬条目 |
+| 密钥环经 openkal 的接口,不在 gitany 里写各系统的代码 | 镜像只能导入 `kal_*`;同一个 gitany 镜像在三个系统上得到同一行为 |
 | 非 TTY 的破坏性动词必须 `--yes`;写动词一律 `--dry-run` | 面向脚本、CI 与 agent;可预演比可确认更有用 |
 | 请求体含 token 的值即拒绝发送 | 出口的净化挡不住请求已经到达平台的事实 |
 | `api` 只做 REST;单平台的特性进 `api` | GraphQL 只有两家提供;平台的列表不被"都说不做"淹没 |

@@ -8,7 +8,9 @@ license: Apache-2.0
 
 An account names a platform, a host (for a self-managed instance) and a token's source. Tokens
 come from stdin, an environment variable or a 0600 file — never argv, never a URL. One added
-from stdin is a vault record in `~/.gitany/config.toml` (0600), decoded with the key beside it.
+from stdin is kept in the system's keyring (Keychain, Credential Manager, the Secret Service) and
+the config names its entry; where there is no keyring it is a vault record in
+`~/.gitany/config.toml` (0600), and `meta.degradations` says why.
 
 ## Start here
 
@@ -29,6 +31,7 @@ A person at a terminal names no source and is asked for the token, unechoed:
 | a self-managed instance | `--host gitlab.example.com` | the platform's own host |
 | the account that wins when several match | `--default` | the scope's default, else the first |
 | to know the token is right before it is kept | `--verify` | no request at add time |
+| where a token from stdin is kept | `--storage keyring` (strict: exit 3 if there is none) or `vault` | `auto`: the keyring, else a vault record |
 
 ## Heuristics
 
@@ -42,6 +45,9 @@ A person at a terminal names no source and is asked for the token, unechoed:
   it probes the new token before it replaces the old one.
 - `auth token NAME` prints the token for a credential helper; a terminal needs `--show-token`.
 - `GITANY_TOKEN_<PLATFORM>` in the environment is an account named `env:<platform>` with no file.
+- Exit 3, "its token is in the keyring, which cannot be read now": unlock it, set
+  `GITANY_TOKEN_<PLATFORM>` for the run, or `auth migrate --to vault` where it can be read.
+  `GITANY_KEYRING=off` keeps new tokens out of the keyring; `self doctor` says which keyring and why not.
 
 ## Scenarios
 
@@ -54,8 +60,10 @@ A person at a terminal names no source and is asked for the token, unechoed:
 
 ## Reference
 
-- Verbs: `list`, `add`, `test [--all]`, `use`, `rename`, `rotate`, `remove` (`--yes` off a
-  terminal), `migrate` (plaintext tokens become vault records), `token`.
+- Verbs: `list`, `add`, `test [--all]`, `use`, `rename`, `rotate` (written back where it is), `remove`
+  (`--yes` off a terminal; the keyring entry goes too), `migrate` (plaintext tokens become vault
+  records; `--to keyring|vault` moves them, one account at a time), `token`.
+- `auth list --json` states each token's `storage` (`keyring`, `vault`, `env`, `file`, `plain`).
 - `auth test` answers status, latency, the login and the remaining budget.
 - Exit codes: 2 usage or config, 3 the token was refused or never resolved, 4 the budget answered.
 - Flags: `gitany auth <verb> --help`.
