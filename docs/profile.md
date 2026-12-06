@@ -31,7 +31,8 @@ record `tests/unit/data/gitany.v1.txt`, which names every field, shape and close
 - `GITANY_KEYRING=off` keeps a token given on stdin out of the system's keyring: it is a vault
   record, and `meta.degradations` says so. A runner with no desktop session has no keyring anyway
   (`auth add` then says why); an account whose token is in a keyring the job cannot read stops
-  with exit 3 and names `GITANY_TOKEN_<PLATFORM>` as the way around.
+  with exit 3 and names `GITANY_TOKEN_<PLATFORM>` as the way around. On macOS the keychain is
+  the one the user's home names: a job that runs gitany with another `HOME` finds none.
 - `--anonymous` reads a public repository with no credential. It is recorded in
   `meta.degradations` with the platform's unauthenticated budget (GitHub: 60 requests an hour
   per address). A write is refused by the platform (exit 3).

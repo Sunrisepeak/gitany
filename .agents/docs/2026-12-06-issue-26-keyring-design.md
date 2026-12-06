@@ -306,3 +306,4 @@ GitCode(`xlings-res/okrun`、`xlings-res-1/gitany`)→ xim-pkgindex 一个 PR �
    的 `malloc` 跑在一个它从未启动的线程上。以 0.32.2 构建的 okrun 0.7.4 macOS 二进制同样导出 `__Znwm`(258 个名字),镜像一用
    密钥环就会这样结束。修在 C 库的链接行(openkal-musl 0.30.6 加 `-no_exported_symbols`,探针实测:导出 0 个,带写入的测试通过),
    平台 0.32.3 收入;okrun 的二进制以 0.32.3 重新构建(资产修订 `platform-0.32.3`),索引只指向新的。
+9. **macOS 的默认钥匙串经用户的家找到。** gitany 的 e2e 在 macOS 上第一次运行时,借用 runner 存储的两个用例得到"没有默认钥匙串":用例为隔离把 `HOME` 换成了自己的目录,而会话的默认钥匙串由用户家里的偏好设置指明。程序的回答是对的(`not_found`,回落 vault 并说明);用例改为在 macOS 借用存储时保留 runner 的 `HOME`,gitany 自己的文件仍经 `GITANY_HOME` 与`GITANY_CONFIG` 在用例的目录里。Windows 的 Credential Manager 属于登录会话,与 `USERPROFILE` 无关。

@@ -116,6 +116,13 @@ std::vector<env_entry> with_store(const std::filesystem::path& dir) {
         break;
     case store_kind::system:
         env.push_back({"GITANY_KEYRING", std::nullopt});
+        // macOS finds a session's default keychain through the user's home
+        // (its preferences name it): with the case's home there is none, and
+        // the program says so. The lent store's cases keep the runner's HOME;
+        // gitany's own files stay the case's, through GITANY_HOME and
+        // GITANY_CONFIG.
+        if (os::host() == os::platform::macos)
+            std::erase_if(env, [](const env_entry& e) { return e.first == "HOME"; });
         break;
     case store_kind::none:
         if (os::host() == os::platform::linux) env.push_back({"GITANY_KEYRING", std::nullopt});
