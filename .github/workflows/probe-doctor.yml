@@ -64,7 +64,8 @@ jobs:
           mkdir -p /d/etc; : > /d/etc/resolv.conf; for n in $ns; do echo "nameserver $n" >> /d/etc/resolv.conf; done; cat /d/etc/resolv.conf
           run_doctor "D:/etc/resolv.conf, cwd on D:"
           ( cd /c/Users && run_doctor "D:/etc/resolv.conf, cwd on C:" )
-          bundle="C:/Program Files/Git/mingw64/etc/ssl/certs/ca-bundle.crt"; ls -la "$bundle"
+          powershell -NoProfile -Command "\$out = foreach (\$c in Get-ChildItem Cert:\\LocalMachine\\Root) { '-----BEGIN CERTIFICATE-----'; [Convert]::ToBase64String(\$c.RawData, 'InsertLineBreaks'); '-----END CERTIFICATE-----' }; Set-Content -Path (Join-Path \$env:RUNNER_TEMP 'roots.pem') -Value \$out -Encoding ascii"
+          bundle="$(cygpath -m "$RUNNER_TEMP")/roots.pem"; ls -la "$bundle"; grep -c BEGIN "$bundle"
           SSL_CERT_FILE="$bundle" run_doctor "D:/etc/resolv.conf and SSL_CERT_FILE, cwd on D:"
           mkdir -p /d/etc/ssl; cp "$bundle" /d/etc/ssl/cert.pem
           run_doctor "D:/etc/resolv.conf and D:/etc/ssl/cert.pem, cwd on D:"
