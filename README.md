@@ -12,8 +12,8 @@
 
 **English** | [简体中文](README.zh-CN.md) · [Docs](docs/README.md) · [mcpp](https://github.com/mcpp-community/mcpp) · [xlings](https://github.com/openxlings/xlings) · [xim-pkgindex](https://index.xlings.org/packages/gitany/) · [OpenKal](https://github.com/mcpplibs/openkal) · [Releases](https://github.com/Sunrisepeak/gitany/releases)
 
-One command surface over git hosting platforms: releases and assets, issues, pull requests and CI runs are typed
-verbs — same names, same `--json` envelope, same exit codes on every platform. Four platforms are built in; a fifth
+One command surface over git hosting platforms: releases and assets, issues, pull requests, CI runs and members are
+typed verbs — same names, same `--json` envelope, same exit codes on every platform. Four platforms are built in; a fifth
 is a TOML file. A token travels in a header, never in a URL or on the command line. C++23 modules, built with
 [mcpp](https://github.com/mcpp-community/mcpp), shipped as one static binary through [OpenKal](https://github.com/mcpplibs/openkal).
 
@@ -66,8 +66,9 @@ gitany auth test my-github                              # status 200 · 214 ms �
 gitany release list -R github.com/owner/repo
 ```
 
-Accounts live in `~/.gitany/config.toml`, and `gitany auth list` shows a token as `***7KxQ`. In a script or CI, name the
-source: `--token-stdin`, `--token-env GITHUB_TOKEN` or `--token-file PATH`.
+Accounts live in `~/.gitany/config.toml`, and `gitany auth list` shows a token as `***7KxQ`. A token you paste is kept in
+the system's keyring (Keychain, Credential Manager, the Secret Service) where there is one, else as a vault record, and
+gitany says which. In a script or CI, name the source: `--token-stdin`, `--token-env GITHUB_TOKEN` or `--token-file PATH`.
 
 <details open>
 <summary>GitLab — a personal access token, made at <a href="https://gitlab.com/-/user_settings/personal_access_tokens">gitlab-tokens</a>.</summary>

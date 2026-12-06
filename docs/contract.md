@@ -63,7 +63,7 @@ becomes a class.
 | 5 | remote / timeout | the platform errored, the connection failed, or a time bound fired (`kind: "timeout"`: the idle bound of `[http] timeout`, or the command's `--timeout`) |
 | 6 | verify | the bytes read for an asset do not match its digest, or a file's bytes are not the blob the platform named; a download that fails is 5 or 7, never 6 |
 | 7 | not found | |
-| 8 | conflict | the exists-refusal of an ensured create; an asset with the same name and different bytes (add `--replace`); a pull request that is a draft, moved its head, or cannot merge (`blocked` and `behind` pass with `--admin`, and the platform decides); a stale `--expect-sha` |
+| 8 | conflict | the exists-refusal of an ensured create; a member with another role under `member add --on-exists fail`; an asset with the same name and different bytes (add `--replace`); a pull request that is a draft, moved its head, or cannot merge (`blocked` and `behind` pass with `--admin`, and the platform decides); a stale `--expect-sha` |
 
 ## The security boundary
 
@@ -72,6 +72,12 @@ becomes a class.
   artifact's archive, a run's log, `api --output-file`) is read without the credential.
 - `--anonymous` sends no credential at all, and says so in `meta.degradations`.
 - A token is never accepted on the command line: stdin, an env var or a 0600 file.
+- A token given on stdin is kept in the system's keyring (`auth add --storage auto`, the default)
+  and the config names its entry (`token-keyring`); where there is no keyring it is a vault record
+  and `meta.degradations` says why. `--storage keyring` without a keyring is exit 3 and writes
+  nothing. `auth list --json` states each token's `storage` (`keyring`, `vault`, `env`, `file`,
+  `plain`) and, for the keyring, `store` and the entry; a keyring that cannot be read when a token
+  is needed is exit 3 with the way around, never another token.
 - A token's last four characters are the most a person is shown — `***7KxQ` in `auth list` and
   in the line `auth add` answers; never in the JSON envelope, never for a token under 12 characters.
 - Every byte of output passes one fail-closed sanitizer: the token is masked by value,

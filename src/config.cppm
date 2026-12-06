@@ -37,6 +37,7 @@ enum class TokenStore {
     record,       // a vault record, decoded with the key file
     key_missing,  // a vault record whose key file is not there: no token until `auth add` again
     unreadable,   // a vault record the key does not decode
+    ambiguous,    // both `token' and `token-keyring': no token until one of the two lines goes (gitany#26)
 };
 
 // Where the account came from.
@@ -52,6 +53,7 @@ struct Account {
     TokenStore   store      = TokenStore::plain;
     std::string  problem;   // why `token` is empty: set for key_missing / unreadable
     std::string  token_file;   // a 0600 file holding the token (a mounted secret)
+    std::string  token_keyring; // the token is in the system's keyring under service "gitany", this account (gitany#26)
     std::string  user;         // the login the platform stated at the last verify ("" = unverified)
     std::string  token_hint;   // the token's last four characters, for a person to tell tokens apart; written only for 12+ characters
     Source       source = Source::file;
@@ -135,8 +137,8 @@ struct ParsedConfig {
     std::vector<Alias>       aliases;
 };
 
-inline constexpr std::array<std::string_view, 9> account_keys{"name", "platform", "host", "token", "token-env",
-                                                                  "token-file", "user", "default", "token-hint"};
+inline constexpr std::array<std::string_view, 10> account_keys{"name", "platform", "host", "token", "token-env",
+                                                                   "token-file", "token-keyring", "user", "default", "token-hint"};
 inline constexpr std::array<std::string_view, 3> history_keys{"enabled", "level", "max-entries"};
 
 // One row per setting key: what `config list` prints, what `config set`
@@ -444,9 +446,17 @@ ParsedConfig parse(std::string_view text) {
                 }
                 else if (key == "token-env") a.token_env = s->get();
                 else if (key == "token-file") a.token_file = s->get();
+                else if (key == "token-keyring") {
+                    a.token_keyring = s->get();
+                    if (a.token_keyring.empty()) problems.push_back("'token-keyring' is empty");
+                }
                 else if (key == "user") a.user = s->get();
                 else if (key == "token-hint") a.token_hint = s->get();
             }
+            // One place for a token gitany keeps: a reader never guesses
+            // which of two it meant (gitany#26).
+            if (!a.token_keyring.empty() && !a.token.empty())
+                problems.push_back("'token' and 'token-keyring' both name its token; an account keeps it in one place");
             for (const auto& p : problems)
                 out.errors.push_back(std::format("account '{}': {}", a.name, p));
             if (a.name.empty() || a.backend.empty())
@@ -469,8 +479,12 @@ inline toml::table account_table(const Account& a, std::span<const std::byte> ke
     if (!a.host.empty()) t.insert_or_assign("host", a.host);
     if (!a.token_env.empty()) t.insert_or_assign("token-env", a.token_env);
     if (!a.token_file.empty()) t.insert_or_assign("token-file", a.token_file);
+    if (!a.token_keyring.empty()) t.insert_or_assign("token-keyring", a.token_keyring);
     if (!a.user.empty()) t.insert_or_assign("user", a.user);
-    if (!a.token.empty()) {
+    if (!a.token_keyring.empty()) {
+        // the token is the keyring's; the file names where, and its hint
+        if (const auto hint = token_hint_of(a.token); !hint.empty()) t.insert_or_assign("token-hint", hint);
+    } else if (!a.token.empty()) {
         if (a.store != TokenStore::record) {
             t.insert_or_assign("token", a.token);
         } else {
@@ -619,6 +633,27 @@ inline std::string replace_token(std::string_view text, std::string_view name, s
     else t->insert_or_assign("token-hint", std::string(hint));
     t->erase("token-env");
     t->erase("token-file");
+    t->erase("token-keyring");
+    if (!user.empty()) t->insert_or_assign("user", std::string(user));
+    return detail::serialize(*tbl);
+}
+
+// Names the keyring's entry as the account's token (gitany#26): `ref' under
+// the service "gitany". Whatever named its token before --- a record, a
+// variable, a file --- is removed with it, so the file names one place; the
+// login and the default stay.
+inline std::string set_token_keyring(std::string_view text, std::string_view name, std::string_view ref, std::string_view user,
+                                     std::string& error, std::string_view hint = {}) {
+    auto tbl = detail::parse_or_report(text, error);
+    if (!tbl) return std::string(text);
+    auto* t = detail::find_account(*tbl, name, error);
+    if (!t) return std::string(text);
+    t->insert_or_assign("token-keyring", std::string(ref));
+    t->erase("token");
+    t->erase("token-env");
+    t->erase("token-file");
+    if (hint.empty()) t->erase("token-hint");
+    else t->insert_or_assign("token-hint", std::string(hint));
     if (!user.empty()) t->insert_or_assign("user", std::string(user));
     return detail::serialize(*tbl);
 }
@@ -984,6 +1019,12 @@ inline std::vector<Account> load(std::optional<std::string_view> config_text, co
     std::string key_problem;
     auto        key = read_key(key_path(env), &key_problem);
     for (auto& a : parsed.accounts) {
+        if (!a.token_keyring.empty() && !a.token.empty()) {
+            a.store = TokenStore::ambiguous;
+            a.token.clear();
+            a.problem = std::format("account '{}': 'token' and 'token-keyring' both name its token", a.name);
+            continue;
+        }
         if (a.store != TokenStore::record) continue;
         if (!key) {
             a.store  = TokenStore::key_missing;

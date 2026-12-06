@@ -131,6 +131,7 @@ flowchart LR
 | `pr` | list · get(`--wait-mergeable`)· create · edit · comment · comments · labels · merge(`--expect-head` · `--wait-mergeable` · `--admin`)· update-branch(`--expect-head`)· close · reopen · files · reviews |
 | `issue` | list(`--label`)· get · create · edit · comment · comments · close · reopen |
 | `label` · `milestone` | list;`label` 另有 create · delete |
+| `member` | list · get · add(`--role` · `--native-role` · `--on-exists`)· remove · invitations · cancel-invitation;范围 `-R` · `--org` · `--team org/slug`(Flow,§7.10) |
 | `run` | list(`--workflow` · `--branch` · `--sha` · `--event`)· view · watch(§7.7)· jobs · cancel · retry(`--failed`)· logs · job-logs · artifacts · download(`-n` · `-D`) |
 | `workflow` | list · start |
 | `search` | repo · issue · pr · code |
@@ -138,11 +139,11 @@ flowchart LR
 | `api` | 透传(§3.4) |
 | `auth` · `config` · `platforms` · `schema` | 工具命令,根上可见;`self doctor` 给出首次诊断所需的全部事实 |
 | `self` | `alias` · `auth` · `completion` · `config` · `history` · `platforms` · `schema` · `version`;根只列 `self` 一节 |
-| 根 help | 两组、无二级:`SUBCOMMANDS`(19)与 `SELF MANAGEMENT`(`self`);`alias`/`completion`/`history`/`version` 是根的隐藏别名 |
+| 根 help | 两组、无二级:`SUBCOMMANDS`(21)与 `SELF MANAGEMENT`(`self`);`alias`/`completion`/`history`/`version` 是根的隐藏别名 |
 
 **三层模型。** 类型化名词:目录的 `noun.verb` 加每个平台一行与支持声明。编排动词(Flow):core 中的过程逻辑,单独
 设计,如 `mirror`、`run watch`(§7.7)。长尾透传:`gitany api`,同一凭据与净化边界,承接单平台的特性(讨论、CI 变量、
-组织与成员)。多步不等于 Flow:没有过程逻辑的多步动词是 `steps` 行(§4.4)。
+组织的设置;成员 2026-12-06 晋升为 `member`,§7.10)。多步不等于 Flow:没有过程逻辑的多步动词是 `steps` 行(§4.4)。
 
 **动词语义,跨平台不变。**
 
@@ -153,6 +154,7 @@ flowchart LR
 | create | `ensure`(repo、release、tag、branch):已存在则不修改,`action: found`,退出 0;`--on-exists fail` 收紧为 8。`always`:pr、issue、comment | 是 | — |
 | update · edit | 只写显式给出的字段;`create` 永不修改已存在的对象 | 是 | — |
 | delete · merge · close · reopen | 先取后删;状态迁移 | 是 | 是 |
+| add · remove(`member`) | 先读:同角色 `unchanged` 不发送,另一个角色按 `--on-exists`(默认 `update`);remove 只移除本人的授权,不是成员 `absent`、继承来的 `inherited`,都不发送 | 是 | remove 是 |
 | upload · verify · download | upload 先列资产:同名同 digest = `unchanged`、不同 = 8、`--replace` 才备份→删→传→验;verify 有平台 digest 时不下载,否则计算比对;download 草稿走 authed 302 + 无凭据跳转 | upload 是 | — |
 
 一个被声明的选项,要么改变请求,要么命令按名拒绝它;守卫是遍历目录的表驱动单测。
@@ -303,7 +305,9 @@ alias 只展开为 gitany 的参数,不经过 shell。补全由命令树生成�
 
 - 四个内置平台的资产上传都是 `steps`:GitHub 取 `upload_url` 后向 `uploads.github.com` 带凭据 PUT;GitLab 以
   multipart 上传到 `uploads` 后建 asset link;Gitee 是 `attach_files` 的 multipart;GitCode 取预签名的 URL 后不带凭据 PUT。
-- `delete` 一律先取后删,不存在的对象被报告。`tag` 与 `branch` 的 `create` 先把 `--ref` 解析成 commit id。
+  前一步应答给出的头原样发送;其中的 `Content-Type` 胜过行的缺省:预签名的 URL 按它签名(GitCode 对 `.zip` 给
+  `application/zip`、`.txt` 给 `text/plain`),换成别的类型,存储以 401 拒收(#32)。计划(`--dry-run`)在原处说明这一点。
+- `delete` 一律先取后删,不存在的对象被报告;删除用平台在列表里给出的标识(GitCode 的附件是 `id`,名字会得到 400,#32)。`tag` 与 `branch` 的 `create` 先把 `--ref` 解析成 commit id。
 - `pr merge` 先读后写,读之后的门是 `core::merge_gate`(纯函数,表驱动测试):已合并、已关闭、草稿、冲突、`--expect-head`
   不符都以 8 退出,只留下一次读,什么都不合并。`blocked`、`behind` 是平台对普通调用者的预测(原则 8):`--admin` 让这两个结论通过,
   请求照发,由平台对这个账号裁决,越过记入 `meta.degradations`;草稿、冲突、已关闭或已合并、头已移动仍被拒——没有任何账号能合并它们。
@@ -424,14 +428,15 @@ schema 表,`[output]`、`[defaults]`、`[http]`、`[history]`、`[host.<host>]`�
 
 ### 6.3 token 来源
 
-账号内的优先级:`token-env` > `token-file`(0600 的文件)> vault 的记录。
+账号内的优先级:`token-env` > `token-file`(0600 的文件)> `token-keyring`(系统的密钥环,§6.4)> vault 的记录。
 
 - token 不上 argv:`--token` 在解析之前被拒绝;`--i-know-argv-is-visible` 显式接受暴露时,它作为环境账号的 token;
   CI 中无论如何都拒绝。
 - 0600 的规则只在程序能把文件改成私有的系统上执行:改不了的系统上,它自己写出的每个配置都会被拒。
 - 不读取其它工具的凭据文件:格式耦合,且"token 不离开它的存储"的边界会模糊。
+- `token-keyring` 与 `token` 同时出现时两者都不读:账号以 remedy 拒绝("删掉其中一行"),读取从不猜。
 
-### 6.4 vault
+### 6.4 vault 与系统的密钥环
 
 配置里的 token 以混淆的记录存储:文件里没有 token 的字节,也没有 token 形状的字符串,抗 grep 与扫描器;不是加密,
 不替代 0600。
@@ -444,11 +449,34 @@ schema 表,`[output]`、`[defaults]`、`[http]`、`[history]`、`[host.<host>]`�
   `auth add`;记录有标记而密钥缺失时,该账号以 remedy 拒绝。
 - 遗留的明文记录照常可读,`auth migrate` 重编码,读取时不改写文件。解码是微秒级。
 
+gitany 被交给保管的 token(`--token-stdin`、终端提示)优先存进系统的密钥环(gitany#26):macOS 的钥匙串、Windows 的
+Credential Manager、Linux 会话的 Secret Service——静态加密、随用户的会话解锁,与程序写的文件分开;vault 的记录是没有
+密钥环时的回落。
+
+- 分层:gitany → `mcpplibs.os.keyring`(按宿主说出存储的名字;镜像里弱导入)→ openkal 0.26.2 的 `openkal.secret` →
+  各实现(openkal-linux 自写的 D-Bus 客户端、openkal-macos 经 `/usr/bin/security`、openkal-windows 的 advapi32)。
+  任何操作都不等人:要人的情形(锁住、弹窗)报 `again`,不改动;无法判断时以时间上限为界。
+- 存在哪里:`auth add --storage auto|keyring|vault`,缺省 `auto`。`auto` 在密钥环可用时存进去,否则写 vault 记录,
+  `meta.degradations` 一条、stderr 一行说出为什么(锁着 / 此会话没有 / 运行器 okrun 早于 0.7.4 / `GITANY_KEYRING=off`);
+  `keyring` 严格,存不进即退出 3、什么都不写;`vault` 不问密钥环。`--storage` 只用于 gitany 被交给的 token,与
+  `--token-env`、`--token-file` 同用是用法错误。
+- 配置里是引用 `token-keyring = "<名>.<8 位随机十六进制>"`:密钥环里 service `gitany`、account 该引用。随机后缀使同一用户的
+  两个 gitany 家(`GITANY_HOME`、测试、agent 的隔离家)不会互相覆盖;改名保留引用;`token-hint` 照常写。
+- 读时不可用(锁着、没有会话总线、运行器太旧)是 `auth` 错误(退出 3),remedy:解锁、注入 `GITANY_TOKEN_<PLATFORM>`,
+  或在能读的地方 `auth migrate --to vault`;条目不在是条目的问题,remedy 是 `auth rotate`。从不回落到别处的 token。
+- `GITANY_KEYRING=off` 是用户的开关,管写不管读:`auto` 直接用 vault 并说明,`keyring` 报错;已有的 `token-keyring` 照常读。
+- 测试不碰真实的密钥环:单元测试经 `vault::Keyring` 的缝注入内存里的存储;e2e 在 Linux 上起私有的会话总线与临时
+  gnome-keyring(`tests/e2e/data/scratch-secret-service.sh`),其余处以 `GITANY_KEYRING=off` 或不存在的总线隔开;CI 的
+  macOS、Windows 腿以 `GITANY_TEST_KEYRING=system` 借用 runner 自己的存储。
+
 ### 6.5 auth 的生命周期
 
-`auth add` 写账号(来源三选一:`--token-stdin`、`--token-env`、`--token-file`),`auth list`、`auth test`、`auth use`
-(设为其作用域的默认)、`auth remove`、`auth rename`、`auth rotate`、`auth migrate`、`auth token [<name> | --account NAME]`
-(给凭据的助手;stdout 是 TTY 时必须 `--show-token`)。
+`auth add` 写账号(来源三选一:`--token-stdin`、`--token-env`、`--token-file`;前者按 `--storage` 存放,§6.4),`auth list`、
+`auth test`、`auth use`(设为其作用域的默认)、`auth remove`(连同密钥环的条目;删不了时配置照删,降级记录说出遗留的条目与
+清理的命令)、`auth rename`(引用不变)、`auth rotate`(写回原处)、`auth migrate`(明文改写成 vault 记录;`--to keyring|vault`
+逐个账号搬:先写新处、再存配置、最后删旧处,一个账号失败则它保持原样并报告)、`auth token [<name> | --account NAME]`
+(给凭据的助手;stdout 是 TTY 时必须 `--show-token`)。`auth list` 与 `self doctor` 说出每个 token 存在哪里
+(`keyring`、`vault`、`env`、`file`、`plain`)与密钥环是哪个、是否可用;doctor 以长度查询条目在不在,秘密不进 gitany。
 
 - 终端的提示:stdin 是终端且没写来源时等价于 `--token-stdin`:提示走 stderr,按键不回显,Enter 结束,Ctrl-C 退出码 2。
   非终端不写来源则报错。回显的控制走 `mcpplibs.os.terminal`。提示语的下一行是令牌的影子:从第一个字符起 `***`,满 12 位起
@@ -570,6 +598,38 @@ GitCode、Gitee 的读返回同一形状(`sha` 是 git 的 blob id,`content` 是
 - 路径按段编码,`..`、`.`、开头的 `/`、反斜杠与控制字符在发送之前拒绝。
 - GitLab 的 `repository/files/:path` 是另一种形状,尚未在实例上测量,声明为 planned。
 
+### 7.10 Flow:`member`
+
+一个人在一个范围里的角色:仓库(`-R`)、组织(`--org`)、团队(`--team org/slug`)。一套角色词:仓库
+read < triage < write < maintain < admin,组织 member · owner,团队 member · maintainer;行的 `vars` 把它映射成平台的词
+(GitHub:pull、push),平台自己的词原样进 `native_role`,`--native-role` 原样发送(自定义角色)。一个平台没有的角色按名拒绝并
+列出平台有的,不就近取整。行按变量 `team`、`org` 选:团队的行、组织的行,仓库的行是 `!org`,第一条成立的生效;core 不带平台词。
+
+2026-12-06 实测(GitHub:一个账号的临时仓库、一个组织的临时仓库与临时团队,读取另在 mcpplibs/mwrap):
+- 协作者的 `role_name` 是确切的角色,`permission` 是旧词(maintain 折成 write、triage 折成 read):行读 `role_name`。
+- `collaborators/{u}/permission` 对公开仓库的任何人答 `read`,邀请未答复时答 `none`:先查 `collaborators/{u}`(204 或 404)再读。
+- PUT 对没有权限的人答 201 与一个邀请,对协作者答 204(角色改不改都是);邀请未答复时再 PUT 原样答同一个邀请,角色经
+  `PATCH invitations/{id}` 的 `permissions` 改。账号自己的仓库只有一个协作者角色 write(其他 422);DELETE 不论人在不在都答 204。
+- 组织的写入要 admin:org(组织 owner 的 token 也一样,否则 403)。团队的 PUT 对组织外的人答 `state: pending` 并建一个组织邀请
+  (`team_count` 1);从团队移除后组织邀请仍在。
+- 组织的成员列表不带角色(一次只列一种,`role=admin` 是 owner);团队的成员列表带 `role=all` 时给出每人的角色;列协作者要 push 权限。
+- GitCode:协作者带 `permission`(admin · push · pull)、`role_name`、`join_way`(`inherit` 是从组继承)与 `source_name`;组织成员带
+  `member_role`,`memberships` 路由答 405。Gitee:协作者带布尔的 `permissions` 对象,`orgs/{o}/memberships/{u}` 给 `role`。两者的检查都答 204。
+
+所以:
+- 写之前先读。`add` 同角色是 `unchanged`,不发送;另一个角色按 `--on-exists`,默认 `update`——调用方给出的就是角色,意图是"这个人应当
+  是这个角色",平台自己的写也是设置角色的 PUT;`skip` 保留原角色,`fail` 退出 8。没有权限的人是 `invited`(201 或 `pending`)或 `added`;
+  未答复的邀请就地改(PATCH),不发第二个。
+- `remove` 只移除这个人自己的授权:不是成员是 `absent`(退出 0,未答复的邀请写进降级);仓库里来自团队或组织的角色是 `inherited`,
+  不发送,降级写明在哪里移除。团队里未答复的成员移除是 `uninvited`;接着读组织的邀请(GitHub 的团队邀请就是组织的,移除后仍在),
+  在就给出它的 id,读不到就说明去哪里看。仓库的写入答 422 时由平台说明原因(`Backend::member_write_note`,GitHub:账号的仓库只有 write)。
+- `source`:`direct`;`team:<slug>`,只在这个团队授予的角色不弱于这个人的角色时(否则组织 owner 会被说成团队的);`org`(组织的
+  owner 与基础权限);`group:<name>`(GitCode 继承的组)。GitHub 上由三次读得出:直接授权(`affiliation=direct`)、仓库的团队(按授权
+  强弱)与每个团队的成员;读不到时 `source` 为 null 并记降级。`state` 是 `active`,邀请未答复时 `pending`。
+- 写入目前是 GitHub 的;GitCode 与 Gitee 读得到仓库与组织的成员,写入声明为 planned;GitLab 全部 planned(access level 是数字,另行测量)。
+  `--team` 只有 GitHub 的行,其他平台按名拒绝;团队的邀请是组织的,`cancel-invitation --team` 按名拒绝并指向 `--org`。
+- `--dry-run` 列出每一次读与它的用途,写入带上它在什么时候发送(§5.4)。
+
 ## 8. 安全设计
 
 ### 8.1 不变量
@@ -581,7 +641,8 @@ GitCode、Gitee 的读返回同一形状(`sha` 是 git 的 blob id,`content` 是
    `Authorization: token`(`GET /api/v5/user` 答 200,Bearer 同样被接受,匿名答 401);`--allow-query-auth` 只对声明
    `header_auth = false` 的平台文件才有意义。
 2. 用户可见的每个字节都经 `gitany.sanitize`,fail-closed。
-3. token 不上 argv。
+3. token 不上 argv:命令行不接受 token(§6.3);密钥环的实现也不把秘密放上它启动的程序的命令行(openkal-macos 经
+   `security -i` 的标准输入)。
 4. 平台的错误体是敌意的输入:只取状态码与净化后的 `message`;打印的 URL 在 `?` 处截断。
 5. 平台文件按 token 的规格保管(§8.4)。
 6. 支持是数据:一个平台通过行提供一个操作,或带着理由拒绝。
@@ -730,6 +791,9 @@ xim-pkgindex 当前的版本,账号是只在该 step 上设置的 `GITANY_TOKEN_
 | `create` 是 ensure 或 always,永不顺带更新 | 创建却改了东西是意外的副作用 |
 | 默认的账号按 (platform, host) 作用域 | 多平台并存的核心 |
 | 不读取其它工具的凭据文件 | 格式耦合;"token 不离开它的存储"的边界会模糊 |
+| gitany 保管的 token 缺省存系统的密钥环,不可用时回落 vault 并说明 | 密钥环是加密的去处,vault 只是混淆;不可用时的静默回落会让人以为 token 加密了 |
+| 密钥环的引用带随机后缀,不是账号名 | 同一用户的多个 gitany 家共用一个密钥环;改名不必搬条目 |
+| 密钥环经 openkal 的接口,不在 gitany 里写各系统的代码 | 镜像只能导入 `kal_*`;同一个 gitany 镜像在三个系统上得到同一行为 |
 | 非 TTY 的破坏性动词必须 `--yes`;写动词一律 `--dry-run` | 面向脚本、CI 与 agent;可预演比可确认更有用 |
 | 请求体含 token 的值即拒绝发送 | 出口的净化挡不住请求已经到达平台的事实 |
 | `api` 只做 REST;单平台的特性进 `api` | GraphQL 只有两家提供;平台的列表不被"都说不做"淹没 |

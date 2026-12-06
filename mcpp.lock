@@ -27,7 +27,7 @@ version = "3.6.8"
 source  = "index+compat@3.6.8"
 hash    = "fnv1a:bb701769e973dc1b"
 override = true
-targets = ["aarch64-macos", "x86_64-linux-gnu", "x86_64-linux-musl", "x86_64-openkal", "x86_64-windows-msvc"]
+targets = ["aarch64-macos", "aarch64-openkal", "x86_64-linux-gnu", "x86_64-linux-musl", "x86_64-openkal", "x86_64-windows-msvc"]
 
 [package."compat.mimalloc"]
 namespace = "compat"
@@ -57,7 +57,7 @@ version = "0.26.1"
 source  = "index+mcpp@0.26.1"
 hash    = "fnv1a:a63cc83cc8de541e"
 origin  = "platform"
-targets = ["x86_64-openkal"]
+targets = ["aarch64-openkal", "x86_64-openkal"]
 
 [package."cmdline"]
 namespace = "mcpplibs"
@@ -68,26 +68,26 @@ targets = ["aarch64-macos", "aarch64-openkal", "x86_64-linux-gnu", "x86_64-linux
 
 [package."mcpplibs.openkal"]
 namespace = "mcpplibs"
-version = "0.26.0"
-source  = "index+mcpplibs@0.26.0"
-hash    = "fnv1a:c3fee37e68789129"
+version = "0.26.2"
+source  = "index+mcpplibs@0.26.2"
+hash    = "fnv1a:c3fee17e68788dc3"
 override = true
 targets = ["aarch64-macos", "aarch64-openkal", "x86_64-linux-gnu", "x86_64-linux-musl", "x86_64-openkal", "x86_64-windows-msvc"]
 
 [package."openkal-ld"]
 namespace = "mcpplibs"
-version = "0.7.3"
-source  = "index+mcpplibs@0.7.3"
-hash    = "fnv1a:f76d95728920da8e"
+version = "0.7.4"
+source  = "index+mcpplibs@0.7.4"
+hash    = "fnv1a:f76d98728920dfa7"
 origin  = "platform"
 targets = ["aarch64-openkal", "x86_64-openkal"]
 
 [package."openkal-linux"]
 namespace = "mcpplibs"
-version = "0.27.3"
-source  = "index+mcpplibs@0.27.3"
-hash    = "fnv1a:4694793324a90732"
-targets = ["x86_64-linux-gnu", "x86_64-linux-musl", "x86_64-openkal"]
+version = "0.27.4"
+source  = "index+mcpplibs@0.27.4"
+hash    = "fnv1a:4694743324a8feb3"
+targets = ["aarch64-openkal", "x86_64-linux-gnu", "x86_64-linux-musl", "x86_64-openkal"]
 
 [package."openkal-llvm-runtime"]
 namespace = "mcpplibs"
@@ -99,63 +99,63 @@ targets = ["aarch64-openkal", "x86_64-openkal"]
 
 [package."openkal-musl"]
 namespace = "mcpplibs"
-version = "0.30.3"
-source  = "index+mcpplibs@0.30.3"
-hash    = "fnv1a:8e4773d90e91ef47"
+version = "0.30.6"
+source  = "index+mcpplibs@0.30.6"
+hash    = "fnv1a:8e476ed90e91e6c8"
 origin  = "platform"
 targets = ["aarch64-openkal", "x86_64-openkal"]
 
 [package."openkal-platform"]
 namespace = "mcpplibs"
-version = "0.32.1"
-source  = "index+mcpplibs@0.32.1"
-hash    = "fnv1a:9bdbeb21667157b5"
+version = "0.32.3"
+source  = "index+mcpplibs@0.32.3"
+hash    = "fnv1a:9bdbe9216671544f"
 origin  = "platform"
 targets = ["aarch64-openkal", "x86_64-openkal"]
 
 [package."openkal-tools"]
 namespace = "mcpplibs"
-version = "0.7.3"
-source  = "index+mcpplibs@0.7.3"
-hash    = "fnv1a:29b9da73d7e5c1f1"
+version = "0.7.4"
+source  = "index+mcpplibs@0.7.4"
+hash    = "fnv1a:29b9db73d7e5c3a4"
 origin  = "platform"
 targets = ["aarch64-openkal", "x86_64-openkal"]
 
 [package."openkal-windows"]
 namespace = "mcpplibs"
-version = "0.23.2"
-source  = "index+mcpplibs@0.23.2"
-hash    = "fnv1a:af8c422396aff18c"
+version = "0.23.3"
+source  = "index+mcpplibs@0.23.3"
+hash    = "fnv1a:af8c432396aff33f"
 targets = ["aarch64-openkal", "x86_64-windows-msvc"]
 
 [package."mcpplibs.os"]
 namespace = "mcpplibs"
-version = "0.4.8"
-source  = "index+mcpplibs@0.4.8"
-hash    = "fnv1a:c06e42a4f73f118f"
-targets = ["aarch64-macos", "x86_64-linux-gnu", "x86_64-linux-musl", "x86_64-openkal", "x86_64-windows-msvc"]
+version = "0.4.10"
+source  = "index+mcpplibs@0.4.10"
+hash    = "fnv1a:3a846750203eba8c"
+targets = ["aarch64-macos", "aarch64-openkal", "x86_64-linux-gnu", "x86_64-linux-musl", "x86_64-openkal", "x86_64-windows-msvc"]
 
-[package."mcpplibs.os+b9ed3017f06f7"]
+[package."mcpplibs.os+b9ed9c17f06fd"]
 namespace = "mcpplibs"
 version = "0.4.5"
 source  = "index+mcpplibs@0.4.5"
 hash    = "fnv1a:c06e45a4f73f16a8"
-targets = ["x86_64-openkal"]
-programs = ["build:mcpplibs.openkal-platform@0.32.1"]
+targets = ["aarch64-openkal", "x86_64-openkal"]
+programs = ["build:mcpplibs.openkal-platform@0.32.3"]
 
 [package."tinyhttps"]
 namespace = "mcpplibs"
 version = "0.3.7"
 source  = "index+mcpplibs@0.3.7"
 hash    = "fnv1a:a8acdd8936400a54"
-targets = ["aarch64-macos", "x86_64-linux-gnu", "x86_64-linux-musl", "x86_64-openkal", "x86_64-windows-msvc"]
+targets = ["aarch64-macos", "aarch64-openkal", "x86_64-linux-gnu", "x86_64-linux-musl", "x86_64-openkal", "x86_64-windows-msvc"]
 
 [package."mcpplibs.mwrap.mbedtls"]
 namespace = "mcpplibs.mwrap"
 version = "3.6.8.1"
 source  = "index+mcpplibs.mwrap@3.6.8.1"
 hash    = "fnv1a:9478cb7ce5344ec8"
-targets = ["aarch64-macos", "x86_64-linux-gnu", "x86_64-linux-musl", "x86_64-openkal", "x86_64-windows-msvc"]
+targets = ["aarch64-macos", "aarch64-openkal", "x86_64-linux-gnu", "x86_64-linux-musl", "x86_64-openkal", "x86_64-windows-msvc"]
 
 [package."mcpplibs.mwrap.xxhash"]
 namespace = "mcpplibs.mwrap"

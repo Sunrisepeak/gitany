@@ -14,8 +14,11 @@ export module gitany.auth;
 
 import std;
 import mcpplibs.os.env;
+import mcpplibs.os.error;
+import mcpplibs.os.keyring;
 import gitany.backend;
 import gitany.config;
+import gitany.vault;
 namespace os = mcpplibs::os;
 
 export namespace gitany::auth {
@@ -80,14 +83,127 @@ inline std::string effective_host(const backend::BackendDesc& desc, const config
     return backend::web_host(desc, a.host);
 }
 
+// --- the keyring (gitany#26) ---------------------------------------------------------
+
+inline std::string upper(std::string_view s) {
+    return std::string(s) | std::views::transform([](char c) { return static_cast<char>(std::toupper(static_cast<unsigned char>(c))); })
+         | std::ranges::to<std::string>();
+}
+
+// Why the system's keyring is not there for gitany now, as a clause after its
+// name ("the Secret Service: …"). os::keyring's conditions (openkal.secret):
+// nothing here waited for a person to find out.
+inline std::string why_no_keyring(const os::error& e) {
+    switch (e.code) {
+    case os::errc::not_found:
+        return "this session keeps none (no session bus or no Secret Service on Linux, no default keychain on macOS, a logon that keeps no credentials on Windows)";
+    case os::errc::again:         return "it is locked, or needs a person before it can keep anything";
+    case os::errc::not_supported: return "this program reaches none: its runner (okrun) predates openkal 0.26.2";
+    case os::errc::permission:    return "it refused gitany";
+    default:                      return e.message();
+    }
+}
+
+// What a person does about it.
+inline std::string keyring_remedy(const os::error& e) {
+    switch (e.code) {
+    case os::errc::again:         return "unlock it (log in to the desktop session) and run the command again";
+    case os::errc::not_supported: return "install okrun 0.7.4 or later (`xlings install okrun`)";
+    case os::errc::not_found:     return "run gitany in the session whose keyring holds it";
+    default:                      return "check the system's keyring";
+    }
+}
+
+// Why a token kept in the keyring cannot be had now: never a token from
+// anywhere else. A store that is there and has no entry for the reference is
+// the entry's problem; a store that cannot be read is the session's.
+inline backend::Error keyring_unreadable(const config::Account& a, const os::error& e, const vault::Keyring& keyring) {
+    const std::string inject = std::format("GITANY_TOKEN_{}", upper(a.backend));
+    if (e.code == os::errc::not_found)
+        if (const auto s = keyring.available())
+            return backend::Error{backend::ErrCode::Auth,
+                                  std::format("account '{}': its token is not in the {} (gitany/{})", a.name, os::keyring::name(*s), a.token_keyring),
+                                  std::format("run `gitany auth rotate {}` to keep a token there again, or set {} for this run", a.name, inject)};
+    return backend::Error{backend::ErrCode::Auth,
+                          std::format("account '{}': its token is in the {}, which cannot be read now: {}", a.name, vault::keyring_name(), why_no_keyring(e)),
+                          std::format("{}; or set {} for this run; or run `gitany auth migrate --to vault` where the keyring can be read",
+                                      keyring_remedy(e), inject)};
+}
+
+// Where `auth add` and `auth migrate --to` keep a token gitany is given.
+enum class Storage { automatic, keyring, vault };
+
+inline std::optional<Storage> storage_of(std::string_view word) {
+    if (word == "auto") return Storage::automatic;
+    if (word == "keyring") return Storage::keyring;
+    if (word == "vault") return Storage::vault;
+    return std::nullopt;
+}
+
+struct Placement {
+    bool        in_keyring = false; // false: the token is to be a vault record
+    std::string ref;                // its reference in the keyring, when there
+    std::string store;              // the keyring's name, when there
+    std::string why_not;            // automatic: why the token is a vault record ("" when the vault was asked)
+};
+
+// Keeps `token' for `account' where `storage' says (gitany#26): in the keyring
+// when it is there --- `automatic' and `keyring' --- else, for `automatic', as a
+// vault record with the reason in `why_not', and for `keyring' an error that
+// writes nothing. `switched_off' is the user's GITANY_KEYRING=off. Writes the
+// keyring's entry and nothing else: the caller writes the config, and removes
+// the entry again when that fails.
+inline backend::Result<Placement> place_token(std::string_view account, std::string_view token, Storage storage, bool switched_off,
+                                              const vault::Keyring& keyring) {
+    Placement out;
+    if (storage == Storage::vault) return out;
+    const auto name = vault::keyring_name();
+    if (switched_off) {
+        if (storage == Storage::keyring)
+            return std::unexpected(backend::Error{backend::ErrCode::Auth, "GITANY_KEYRING=off: gitany keeps no token in the keyring",
+                                                  "unset GITANY_KEYRING, or pass --storage vault"});
+        out.why_not = "GITANY_KEYRING=off";
+        return out;
+    }
+    const auto s = keyring.available();
+    if (!s) {
+        if (storage == Storage::keyring)
+            return std::unexpected(backend::Error{backend::ErrCode::Auth, std::format("no keyring to keep the token in: the {}: {}", name, why_no_keyring(s.error())),
+                                                  keyring_remedy(s.error()) + ", or pass --storage vault"});
+        out.why_not = std::format("the {}: {}", name, why_no_keyring(s.error()));
+        return out;
+    }
+    const auto ref = vault::new_keyring_ref(account);
+    if (ref.empty())
+        return std::unexpected(backend::Error{backend::ErrCode::Config, "the system gave no random bytes for the keyring reference",
+                                              "check the OS entropy source (getrandom / BCryptGenRandom)"});
+    if (const auto put = keyring.put(ref, token); !put) {
+        if (storage == Storage::keyring)
+            return std::unexpected(backend::Error{backend::ErrCode::Auth, std::format("the {} did not keep the token: {}", os::keyring::name(*s), put.error().message()),
+                                                  keyring_remedy(put.error()) + ", or pass --storage vault"});
+        out.why_not = std::format("the {} did not keep it: {}", os::keyring::name(*s), put.error().message());
+        return out;
+    }
+    out.in_keyring = true;
+    out.ref        = ref;
+    out.store      = std::string(os::keyring::name(*s));
+    return out;
+}
+
 // Token resolution order for one account: token_env name -> token_file -> the
-// token in the config (a decoded vault record). An account with none resolves
-// to an error that names what to set. A vault record without its key
-// (design §6.4) is refused the same way: the account exists, its token does not, and
-// the remedy says how to get it back.
-backend::Result<std::string> resolve_token(const config::Account& a, const EnvLookup& env) {
+// keyring's entry (token-keyring, gitany#26) -> the token in the config (a
+// decoded vault record). An account with none resolves to an error that names
+// what to set. A vault record without its key (design §6.4), and a keyring
+// that cannot be read now, are refused the same way: the account exists, its
+// token does not, and the remedy says how to get it back.
+backend::Result<std::string> resolve_token(const config::Account& a, const EnvLookup& env,
+                                           const vault::Keyring& keyring = vault::system_keyring()) {
     if (!a.token_env.empty())
         if (auto v = env(a.token_env); v && !v->empty()) return *v;
+    if (a.store == config::TokenStore::ambiguous)
+        return std::unexpected(backend::Error{
+            backend::ErrCode::Auth, a.problem,
+            std::format("remove one of the two lines from account '{}' in the config (gitany config path shows the file)", a.name)});
     if (a.store == config::TokenStore::key_missing || a.store == config::TokenStore::unreadable)
         return std::unexpected(backend::Error{
             backend::ErrCode::Auth, a.problem,
@@ -97,6 +213,11 @@ backend::Result<std::string> resolve_token(const config::Account& a, const EnvLo
         if (auto t = config::read_token_file(a.token_file, problem)) return *t;
         return std::unexpected(backend::Error{backend::ErrCode::Auth, std::format("account '{}': {}", a.name, problem),
                                               "mount the token file (mode 0600), or run `gitany auth add <name> --token-stdin`"});
+    }
+    if (!a.token_keyring.empty()) {
+        auto t = keyring.get(a.token_keyring);
+        if (t) return std::string(t->view());
+        return std::unexpected(keyring_unreadable(a, t.error(), keyring));
     }
     if (!a.token.empty()) return a.token;
     return std::unexpected(backend::Error{
@@ -120,7 +241,8 @@ inline std::string header_name_of(const backend::BackendDesc& desc) {
 }
 
 backend::Result<ResolvedToken> resolve_header(const backend::BackendDesc& desc, const config::Account& a,
-                                              const EnvLookup& env, bool allow_query_auth_downgrade) {
+                                              const EnvLookup& env, bool allow_query_auth_downgrade,
+                                              const vault::Keyring& keyring = vault::system_keyring()) {
     ResolvedToken out;
     if (!desc.caps.header_auth) {
         if (!allow_query_auth_downgrade)
@@ -135,7 +257,7 @@ backend::Result<ResolvedToken> resolve_header(const backend::BackendDesc& desc, 
             "header only (never in a URL) and the platform may refuse it (401)",
             desc.id, desc.caps.auth_header);
     }
-    auto token = resolve_token(a, env);
+    auto token = resolve_token(a, env, keyring);
     if (!token) return std::unexpected(token.error());
     // "Authorization: Bearer" -> name "Authorization", value "Bearer <token>";
     // "PRIVATE-TOKEN" (no scheme) -> value "<token>". The name has one home

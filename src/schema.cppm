@@ -32,6 +32,7 @@ struct Opt {
     std::span<const std::string_view> values;  // a closed set, when it has one
     bool                            required = false; // refused before any request when missing
     bool                            flag = false;     // takes no value: given or not
+    bool                            scope = false;    // given, it names the target instead of -R (member --org, --team)
 };
 
 // How a verb's flow is run: "op" is the generic pipeline on the verb's op; the
@@ -39,7 +40,8 @@ struct Opt {
 // upload's two hops).
 enum class Flow : std::uint8_t { op, repo_create, repo_get, repo_delete, repo_set_default, ref_create, asset_upload, asset_verify,
                                  asset_download, asset_delete, release_create, release_get, release_edit, release_delete,
-                                 run_view, run_retry, commit_checks, run_download, file_get, file_put, run_watch };
+                                 run_view, run_retry, commit_checks, run_download, file_get, file_put, run_watch,
+                                 member_list, member_get, member_add, member_remove };
 
 struct Verb {
     std::string_view name;
@@ -332,6 +334,40 @@ inline constexpr std::array workflow_verbs{
     Verb{"start", backend::Op::workflow_start, "dispatch a workflow (github: workflow_dispatch; key=value arguments are its inputs)", "action", Flow::op, true, true, true, id_input_args, workflow_start_opts},
 };
 
+// (gitany#33): the people of a repository (-R), an organization (--org) or a team (--team
+// org/slug), with one role vocabulary mapped per platform; a word the platform does not have is
+// refused with its words, never rounded to the nearest. `source` says where a role comes from.
+inline constexpr std::string_view member_role_values[] = {"read", "triage", "write", "maintain", "admin", "member", "owner", "maintainer"};
+inline constexpr std::string_view member_on_exists_values[] = {"update", "skip", "fail"};
+inline constexpr Opt member_org_opt{"org", '\0', "org", "an organization's people instead of a repository's", {}, false, false, true};
+inline constexpr Opt member_team_opt{"team", '\0', "org/slug", "a team's people instead of a repository's", {}, false, false, true};
+inline constexpr Opt member_role_opt{"role", '\0', "role",
+                                     "the role: a repository's read|triage|write|maintain|admin, an organization's member|owner, a team's member|maintainer",
+                                     member_role_values};
+inline constexpr Opt member_native_role_opt{"native-role", '\0', "word", "the platform's own word for the role (a custom role), sent as it is", {}};
+inline constexpr Opt member_on_exists_opt{"on-exists", '\0', "update|skip|fail",
+                                          "a member with another role: make it --role (update, default), leave it (skip), or fail (8)", member_on_exists_values};
+inline constexpr Arg user_arg{"user", "the person's login"};
+inline constexpr std::array user_arg_only{user_arg};
+inline constexpr Arg invitation_arg{"id", "the invitation's id (member invitations lists them)"};
+inline constexpr std::array invitation_arg_only{invitation_arg};
+inline constexpr std::array member_scope_opts{member_org_opt, member_team_opt};
+inline constexpr std::array member_list_opts{member_org_opt, member_team_opt, limit_opt, page_opt};
+inline constexpr std::array member_add_opts{member_role_opt, member_native_role_opt, member_on_exists_opt, member_org_opt, member_team_opt};
+inline constexpr std::array member_verbs{
+    Verb{"list", backend::Op::none, "the people and their roles (-R, --org or --team); source says where each role comes from", "member[]",
+         Flow::member_list, false, false, true, none_arg, member_list_opts},
+    Verb{"get", backend::Op::none, "one person's role and where it comes from (not a member: exit 7)", "member", Flow::member_get, false, false, true,
+         user_arg_only, member_scope_opts},
+    Verb{"add", backend::Op::none, "make <user> a member with --role: invited, added, updated or unchanged (read first; --on-exists for another role)", "action",
+         Flow::member_add, false, true, true, user_arg_only, member_add_opts},
+    Verb{"remove", backend::Op::none, "remove <user>'s own grant (read first: one who is not a member, or whose role comes from a team or the organization, is reported)",
+         "action", Flow::member_remove, true, true, true, user_arg_only, member_scope_opts},
+    Verb{"invitations", backend::Op::member_invitations, "the invitations not yet answered", "invitation[]", Flow::op, false, false, true, none_arg, member_list_opts},
+    Verb{"cancel-invitation", backend::Op::member_uninvite, "withdraw an invitation (its id is in member invitations)", "action", Flow::op, true, true, true,
+         invitation_arg_only, member_scope_opts},
+};
+
 } // namespace rows
 
 inline constexpr Noun catalog[] = {
@@ -349,6 +385,7 @@ inline constexpr Noun catalog[] = {
     {"search", "the platform's search (repositories, issues, pull requests, code)", rows::search_verbs},
     {"run", "CI executions (github: workflow runs; gitlab: pipelines)", rows::run_verbs},
     {"workflow", "CI definitions and their triggers", rows::workflow_verbs},
+    {"member", "the people of a repository, an organization or a team, and their roles", rows::member_verbs},
 };
 
 // The two sections the root help prints, and the commands in each: the
@@ -362,7 +399,7 @@ inline constexpr Noun catalog[] = {
 inline constexpr std::pair<std::string_view, std::string_view> root_commands[]{
     {"api", "SUBCOMMANDS"}, {"asset", "SUBCOMMANDS"}, {"auth", "SUBCOMMANDS"}, {"branch", "SUBCOMMANDS"},
     {"commit", "SUBCOMMANDS"}, {"config", "SUBCOMMANDS"}, {"file", "SUBCOMMANDS"}, {"issue", "SUBCOMMANDS"}, {"label", "SUBCOMMANDS"},
-    {"milestone", "SUBCOMMANDS"}, {"mirror", "SUBCOMMANDS"}, {"platforms", "SUBCOMMANDS"}, {"pr", "SUBCOMMANDS"},
+    {"member", "SUBCOMMANDS"}, {"milestone", "SUBCOMMANDS"}, {"mirror", "SUBCOMMANDS"}, {"platforms", "SUBCOMMANDS"}, {"pr", "SUBCOMMANDS"},
     {"release", "SUBCOMMANDS"}, {"repo", "SUBCOMMANDS"}, {"run", "SUBCOMMANDS"}, {"schema", "SUBCOMMANDS"},
     {"search", "SUBCOMMANDS"}, {"tag", "SUBCOMMANDS"}, {"workflow", "SUBCOMMANDS"},
     {"self", "SELF MANAGEMENT"},
@@ -439,6 +476,9 @@ inline constexpr std::pair<backend::Op, std::string_view> flow_vars[] = {
     {backend::Op::file_put, "content"},                                         // the file's bytes, base64
     {backend::Op::file_put, "sha"},                                             // the blob sha the file is at, read first
     {backend::Op::file_put, "ref"},                                             // the read before the write is at --branch
+    {backend::Op::member_list, "role_filter"},                                  // an organization's owners, read apart (github lists one role at a time)
+    {backend::Op::member_list, "affiliation"},                                  // a repository's direct grants, read apart (where a role comes from)
+    {backend::Op::member_add, "invitation"},                                    // a pending invitation's id, read first: its role changes in place
 };
 
 // The verb that runs an op: the verb whose `op` it is, else the flow verb that
@@ -455,6 +495,10 @@ inline backend::Op op_of(Flow flow) {
     case Flow::run_download:   return backend::Op::artifact_download;
     case Flow::file_get:       return backend::Op::file_get;
     case Flow::file_put:       return backend::Op::file_put;
+    case Flow::member_list:    return backend::Op::member_list;
+    case Flow::member_get:     return backend::Op::member_get;
+    case Flow::member_add:     return backend::Op::member_add;
+    case Flow::member_remove:  return backend::Op::member_remove;
     default:                   return backend::Op::none;
     }
 }
@@ -480,6 +524,12 @@ inline const Verb* verb_of(backend::Op op) {
     case backend::Op::artifact_download: flow = Flow::run_download; break;
     case backend::Op::file_get:       flow = Flow::file_get;       break;
     case backend::Op::file_put:       flow = Flow::file_put;       break;
+    case backend::Op::member_list:    flow = Flow::member_list;    break;
+    case backend::Op::member_teams:   flow = Flow::member_list;    break; // where a role comes from
+    case backend::Op::member_get:     flow = Flow::member_get;     break;
+    case backend::Op::member_check:   flow = Flow::member_get;     break; // get, add and remove read first
+    case backend::Op::member_add:     flow = Flow::member_add;     break;
+    case backend::Op::member_remove:  flow = Flow::member_remove;  break;
     default: return nullptr;
     }
     for (const auto& n : catalog)

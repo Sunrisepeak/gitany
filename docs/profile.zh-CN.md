@@ -23,6 +23,9 @@ schema 版本中移除。
 - CI 中,`GITANY_TOKEN_<PLATFORM>`(`GITHUB`、`GITLAB`、`GITEE`、`GITCODE`)即该平台的一个账号;自建实例另设
   `GITANY_HOST_<PLATFORM>`。无需配置文件。设置了 `CI` 变量即 `--ci`:argv 上的令牌与 `--debug-tokens` 被拒绝。
 - 只在一个 step 上设置的变量,使令牌不进入不使用它的 step。
+- `GITANY_KEYRING=off` 使从 stdin 交给的令牌不进系统的密钥环:存成 vault 记录,并记入 `meta.degradations`。没有桌面
+  会话的 runner 本就没有密钥环(`auth add` 会说明);令牌在 job 读不了的密钥环里的账号以退出码 3 停下,并指出
+  `GITANY_TOKEN_<PLATFORM>` 这条路。macOS 的钥匙串由用户的家指明:以别的 `HOME` 运行 gitany 的 job 找不到它。
 - `--anonymous` 不带凭据读取公开仓库,记入 `meta.degradations`,附平台对未认证客户端的限额(GitHub:每个地址
   每小时 60 次)。写操作由平台拒绝(退出码 3)。
 
@@ -59,6 +62,9 @@ schema 版本中移除。
   `--replace`。release 的全部 asset 都被读取,无论分多少页。
 - `file put PATH --from FILE -m MESSAGE` 创建文件;相同的字节报告为 `unchanged`,不产生提交。替换时以
   `--expect-sha` 指名被替换的 blob;过期的 sha 在每个平台上都是 8。
+- `member add USER --role R` 先读:相同的角色报告为 `unchanged`,不发送;另一个角色报告为 `updated`
+  (`--on-exists update`,默认)、保留(`skip`)或以 8 冲突(`fail`);没有权限的人报告为 `invited`。
+  `member remove USER` 对不是成员的人报告为 `absent`,对来自团队或组织的角色报告为 `inherited`,不发送。
 - `mirror --plan FILE` 执行一份 release 与 asset 的计划;每一步的 `result` 取 `uploaded`、`unchanged`、
   `replaced`、`verified`、`ensured`、`exists`、`conflict`、`failed`、`skipped`、`planned` 之一。`--verify`
   只读:检查每个 release 存在、每个 asset 与其摘要相符,对仍返回旧对象的 CDN 重读不符的 asset。

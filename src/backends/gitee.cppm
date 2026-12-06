@@ -185,6 +185,34 @@ constexpr FieldMap search_discussion_fields[] = {
     {"updated_at", "/updated_at|/created_at", rfc3339},
 };
 
+// gitany#33, measured 2026-12-06 with a credential (an account's repository, an organization):
+// a collaborator in a list names its access as an object of booleans (admin, push, pull), one
+// person's permission route names the word (admin | push | pull); an organization's member names
+// `member_role`, one membership `role`. A check of a collaborator answers 204 or 404.
+constexpr FieldMap member_fields[] = {
+    {"login", "/login", text},
+    {"id", "/id", id},
+    {"role", "/permissions", permissions_role},
+};
+constexpr FieldMap member_permission_fields[] = {
+    {"login", "/login", text},
+    {"id", "/id", id},
+    {"role", "/permission", repo_role},
+    {"native_role", "/permission", text},
+};
+constexpr FieldMap org_member_fields[] = {
+    {"login", "/login", text},
+    {"id", "/id", id},
+    {"role", "/member_role", org_role},
+    {"native_role", "/member_role", text},
+};
+constexpr FieldMap org_membership_fields[] = {
+    {"login", "/user/login", text},
+    {"id", "/user/id", id},
+    {"role", "/role", org_role},
+    {"native_role", "/role", text},
+};
+
 } // namespace gitany::backend::gitee::rows
 
 export namespace gitany::backend::gitee {
@@ -388,6 +416,16 @@ private:
              .body = R"({{"body":{body}}})", .fields = rows::comment_fields, .headers = rows::accept_json},
             // 获取仓库所有任务标签 (GET /v5/repos/{owner}/{repo}/labels; the operation
             // states no page parameters).
+            // gitany#33: the people (reads measured 2026-12-06); an organization's rows first.
+            {.op = Op::member_list, .method = "GET", .path = "orgs/{owner}/members", .query = "per_page={#limit}&page={#page}", .page = page_param,
+             .fields = rows::org_member_fields, .headers = rows::accept, .when = "org"},
+            {.op = Op::member_list, .method = "GET", .path = "repos/{owner}/{repo}/collaborators", .query = "per_page={#limit}&page={#page}",
+             .page = page_param, .fields = rows::member_fields, .headers = rows::accept, .when = "!org"},
+            {.op = Op::member_get, .method = "GET", .path = "orgs/{owner}/memberships/{user}", .fields = rows::org_membership_fields,
+             .headers = rows::accept, .when = "org"},
+            {.op = Op::member_get, .method = "GET", .path = "repos/{owner}/{repo}/collaborators/{user}/permission",
+             .fields = rows::member_permission_fields, .headers = rows::accept, .when = "!org"},
+            {.op = Op::member_check, .method = "GET", .path = "repos/{owner}/{repo}/collaborators/{user}", .headers = rows::accept},
             {.op = Op::labels_list, .method = "GET", .path = "repos/{owner}/{repo}/labels", .page = page_param,
              .fields = rows::label_fields, .headers = rows::accept},
             // 创建仓库任务标签: POST /labels with `name` and `color`, both required.
@@ -459,6 +497,14 @@ private:
         // and the status routes answer 404 Commit not found.
         {backend::Op::commit_checks, backend::Support::planned, "the check-runs route answered an empty list to anonymous probes of public repositories; the item shape is unverified"},
         {backend::Op::commit_statuses, backend::Support::planned, "the commit status routes answer 404 Commit not found to an anonymous probe"},
+        // gitany#33: the reads are measured; a write needs a second account to add, which the probe
+        // account does not have (the routes: PUT and DELETE repos/{owner}/{repo}/collaborators/{user},
+        // permission pull | push | admin; PUT and DELETE orgs/{owner}/memberships/{user}, role member | admin).
+        {backend::Op::member_teams, backend::Support::unsupported, "gitee's v5 API has no teams"},
+        {backend::Op::member_add, backend::Support::planned, "the collaborator and membership writes are not yet measured on gitee (no second account to add)"},
+        {backend::Op::member_remove, backend::Support::planned, "the collaborator and membership writes are not yet measured on gitee (no second account to add)"},
+        {backend::Op::member_invitations, backend::Support::planned, "no invitation route was measured on gitee; it adds a collaborator directly"},
+        {backend::Op::member_uninvite, backend::Support::planned, "no invitation route was measured on gitee; it adds a collaborator directly"},
     };
     // The words of --method this platform serves for a merge: the reference
     // states one. Not measured — a merge is final, none was spent on it.
@@ -466,6 +512,8 @@ private:
         {backend::Op::pr_merge, "method", rows::merge_methods, "the v5 merge endpoint states one way to merge, and none other was measured"},
         // a flag with no word it serves: refused by name until a ruleset's bypass is measured here (gitany#25, #1)
         {backend::Op::pr_merge, "admin", {}, "no way past a blocked or behind verdict was measured on this platform: its merge answers for itself"},
+        {backend::Op::member_list, "team", {}, "gitee's v5 API has no teams"},
+        {backend::Op::member_get, "team", {}, "gitee's v5 API has no teams"},
     };
 
     std::vector<OpSpec> rows_; // per instance: the plan closures build urls from base_

@@ -1,6 +1,6 @@
 ---
 name: gitany
-description: The map of the gitany CLI: one static binary for releases, assets, issues, pull requests and CI runs on GitHub, GitLab, Gitee and GitCode, or a platform described by a TOML file. Read first: the rules, the scenario that fits a task and the skills it runs through, the global heuristics, and how to diagnose a refusal locally.
+description: The map of the gitany CLI: one static binary for releases, assets, issues, pull requests, CI runs and members on GitHub, GitLab, Gitee and GitCode, or a platform described by a TOML file. Read first: the rules, the scenario that fits a task and the skills it runs through, the global heuristics, and how to diagnose a refusal locally.
 license: Apache-2.0
 ---
 
@@ -36,6 +36,7 @@ below is relative to this skill's directory, `docs/gitany-skills/gitany/`.
 | watch CI | `run list` → `run watch` → `run logs` → `workflow start` | `gitany run --agent-skill-doc`, `gitany workflow --agent-skill-doc` |
 | gate on CI's output | `run list --sha <head> --event push` → `run download` | `gitany run --agent-skill-doc` |
 | change one file elsewhere | `file get` → `file put --expect-sha` | `gitany file --agent-skill-doc` |
+| grant or revoke access | `member list` → `member add <user> --role <role>` → `member invitations` → `member remove` | `gitany member --agent-skill-doc` |
 | find something | `search repo`, `search issue`, `search pr`, `search code` | `gitany search --agent-skill-doc` |
 | call what no verb names | `platforms show <id>` → `api` | `gitany api --agent-skill-doc`, `gitany platforms --agent-skill-doc` |
 | a platform of your own | the TOML → `platforms validate` → `platforms add` | `gitany platforms --agent-skill-doc`, [the grammar](../../platforms.md) |
@@ -65,7 +66,7 @@ each description, ends this skill.
 
 | When | Ask |
 |---|---|
-| a first command fails on a new machine | `gitany self doctor`: the version, the home, the accounts, the proxy, the roots, and how fast each platform answers |
+| a first command fails on a new machine | `gitany self doctor`: the version, the home, the accounts, the proxy, the roots, the keyring, and how fast each platform answers |
 | a token is refused, or "no account" | `gitany auth list` (each token as `***last4`), then `gitany auth test <name>` |
 | what would be sent | the command with `--dry-run`: method, URL, header names — never a credential |
 | what a command answers, or an exit code | `gitany schema <noun.verb>`; the classes in the contract |

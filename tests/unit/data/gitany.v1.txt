@@ -26,6 +26,12 @@ command issue.reopen action
 command label.create action
 command label.delete action
 command label.list label[]
+command member.add action
+command member.cancel-invitation action
+command member.get member
+command member.invitations invitation[]
+command member.list member[]
+command member.remove action
 command milestone.list milestone[]
 command pr.close action
 command pr.comment action
@@ -76,8 +82,8 @@ error exit http kind message permissions planned platform remedy retry_after unc
 error.exit 1 2 3 4 5 6 7 8
 error.kind auth config conflict internal not_found rate_limit remote timeout unsupported usage verify
 meta account command degradations dry_run duration_ms host pagination platform rate_limit redactions target
-shape action action branch bytes commit file kind name number out owner path platform repo sha tag
-shape action.action archived closed created deleted downloaded found merged reopened unarchived unchanged updated
+shape action action branch bytes commit file invitation kind login name native_role number out owner path platform previous_role repo role scope sha source state tag target
+shape action.action absent added archived cancelled closed created deleted downloaded found inherited invited merged removed reopened skipped unarchived unchanged uninvited updated
 shape artifact digest expired id name size url
 shape asset digest id name size url
 shape check completed_at conclusion name started_at status url
@@ -87,9 +93,11 @@ shape compare ahead behind commits commits[].author commits[].date commits[].sha
 shape content path ref sha size text
 shape download bytes expired file id name sha256
 shape file additions changes deletions path previous_path status
+shape invitation created_at expired id inviter login native_role role
 shape issue base body created_at head head_sha id labels merged number state title updated_at url
 shape job completed_at conclusion id name started_at status url
 shape label color description id name
+shape member id login native_role role source state
 shape milestone due_on id number state title
 shape none
 shape pr base base_sha body commits commits[].author commits[].date commits[].sha commits[].summary commits[].url created_at draft files_changed head head_repo head_sha id labels maintainer_can_modify merge_state mergeable merged number state title updated_at url user

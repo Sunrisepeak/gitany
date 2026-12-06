@@ -77,20 +77,27 @@ inline constexpr std::string_view name(bp::Conv c) {
     case bp::Conv::review_state: return "review_state";
     case bp::Conv::change_status: return "change_status";
     case bp::Conv::digest:        return "digest";
+    case bp::Conv::repo_role:     return "repo_role";
+    case bp::Conv::permissions_role: return "permissions_role";
+    case bp::Conv::org_role:      return "org_role";
+    case bp::Conv::team_role:     return "team_role";
     }
     return "text";
 }
 inline bp::Conv conv(std::string_view word, bool& ok) {
     ok = true;
-    for (const auto c : {bp::Conv::text, bp::Conv::id, bp::Conv::number, bp::Conv::boolean, bp::Conv::first_line, bp::Conv::state, bp::Conv::rfc3339, bp::Conv::size, bp::Conv::present, bp::Conv::base_name, bp::Conv::dir_name, bp::Conv::web_repo, bp::Conv::names, bp::Conv::epoch_ms, bp::Conv::result_word, bp::Conv::merge_state, bp::Conv::review_state, bp::Conv::change_status, bp::Conv::digest})
+    for (const auto c : {bp::Conv::text, bp::Conv::id, bp::Conv::number, bp::Conv::boolean, bp::Conv::first_line, bp::Conv::state, bp::Conv::rfc3339, bp::Conv::size, bp::Conv::present, bp::Conv::base_name, bp::Conv::dir_name, bp::Conv::web_repo, bp::Conv::names, bp::Conv::epoch_ms, bp::Conv::result_word, bp::Conv::merge_state, bp::Conv::review_state, bp::Conv::change_status, bp::Conv::digest,
+                         bp::Conv::repo_role, bp::Conv::permissions_role, bp::Conv::org_role, bp::Conv::team_role})
         if (name(c) == word) return c;
     ok = false;
     return bp::Conv::text;
 }
-inline constexpr std::string_view name(bp::Post p) { return p == bp::Post::pr_state ? "pr_state" : p == bp::Post::run_state ? "run_state" : "none"; }
+inline constexpr std::string_view name(bp::Post p) {
+    return p == bp::Post::pr_state ? "pr_state" : p == bp::Post::run_state ? "run_state" : p == bp::Post::member_source ? "member_source" : "none";
+}
 inline bp::Post post(std::string_view word, bool& ok) {
-    ok = word == "none" || word == "pr_state" || word == "run_state";
-    return word == "pr_state" ? bp::Post::pr_state : word == "run_state" ? bp::Post::run_state : bp::Post::none;
+    ok = word == "none" || word == "pr_state" || word == "run_state" || word == "member_source";
+    return word == "pr_state" ? bp::Post::pr_state : word == "run_state" ? bp::Post::run_state : word == "member_source" ? bp::Post::member_source : bp::Post::none;
 }
 inline bp::Op op_of(std::string_view verb) {
     for (const auto op : bp::ops_all)

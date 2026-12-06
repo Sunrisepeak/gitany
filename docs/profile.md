@@ -28,6 +28,11 @@ record `tests/unit/data/gitany.v1.txt`, which names every field, shape and close
   that platform, with `GITANY_HOST_<PLATFORM>` for a self-hosted instance. No configuration file
   is needed. A set `CI` variable is `--ci`: a token on argv and `--debug-tokens` are refused.
 - A variable scoped to one step keeps a token out of the steps that do not use it.
+- `GITANY_KEYRING=off` keeps a token given on stdin out of the system's keyring: it is a vault
+  record, and `meta.degradations` says so. A runner with no desktop session has no keyring anyway
+  (`auth add` then says why); an account whose token is in a keyring the job cannot read stops
+  with exit 3 and names `GITANY_TOKEN_<PLATFORM>` as the way around. On macOS the keychain is
+  the one the user's home names: a job that runs gitany with another `HOME` finds none.
 - `--anonymous` reads a public repository with no credential. It is recorded in
   `meta.degradations` with the platform's unauthenticated budget (GitHub: 60 requests an hour
   per address). A write is refused by the platform (exit 3).
@@ -71,6 +76,10 @@ are compared.
 - `file put PATH --from FILE -m MESSAGE` creates the file; the same bytes are `unchanged` and
   nothing is committed. A replacement names the blob it replaces with `--expect-sha`; a stale
   one is 8 on every platform.
+- `member add USER --role R` reads first: the same role is `unchanged` and nothing is sent; another
+  role is `updated` (`--on-exists update`, the default), left (`skip`) or a conflict, 8 (`fail`); a
+  person without access is `invited`. `member remove USER` is `absent` for a person who is not a
+  member, and `inherited` — nothing sent — for a role that comes from a team or the organization.
 - `mirror --plan FILE` runs a plan of releases and assets; each step's `result` is one of
   `uploaded`, `unchanged`, `replaced`, `verified`, `ensured`, `exists`, `conflict`, `failed`,
   `skipped`, `planned`. `--verify` only reads: it checks each release exists and each asset

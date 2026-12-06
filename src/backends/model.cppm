@@ -162,12 +162,24 @@ enum class Op : std::uint8_t {
     // gitany#25: a pull request's branch brought up to date with its base, and one job's log
     pr_update_branch,
     job_logs,
+    // gitany#33: the people of a repository, an organization or a team, one role vocabulary
+    // mapped per platform. The reads a flow joins are ops of their own, so a platform states
+    // them apart: a collaborator's check (204 or 404), the repository's teams (where a role
+    // comes from), the pending invitations.
+    member_list,
+    member_get,
+    member_check,
+    member_teams,
+    member_add,
+    member_remove,
+    member_invitations,
+    member_uninvite,
 };
 
 // Every op of the table, in order: what a platform's rows and its
 // declarations together must cover (design §4.3) — the built-ins are
 // asserted against it, a platform file is validated against it.
-inline constexpr std::array<Op, 70> ops_all{{
+inline constexpr std::array<Op, 78> ops_all{{
     Op::tags_list,
     Op::tag_create,
     Op::tag_delete,
@@ -238,6 +250,14 @@ inline constexpr std::array<Op, 70> ops_all{{
     Op::file_put,
     Op::pr_update_branch,
     Op::job_logs,
+    Op::member_list,
+    Op::member_get,
+    Op::member_check,
+    Op::member_teams,
+    Op::member_add,
+    Op::member_remove,
+    Op::member_invitations,
+    Op::member_uninvite,
 }};
 
 // A set of ops: what a platform serves. `a | b` is the set of both; `has(set,
@@ -295,6 +315,14 @@ inline std::string to_string(Op op) {
     case Op::file_put:        return "file.put";
     case Op::pr_update_branch: return "pr.update-branch";
     case Op::job_logs:        return "run.job-logs";
+    case Op::member_list:     return "member.list";
+    case Op::member_get:      return "member.get";
+    case Op::member_check:    return "member.check";
+    case Op::member_teams:    return "member.teams";
+    case Op::member_add:      return "member.add";
+    case Op::member_remove:   return "member.remove";
+    case Op::member_invitations: return "member.invitations";
+    case Op::member_uninvite: return "member.cancel-invitation";
     case Op::search_repos:  return "search.repo";
     case Op::search_issues: return "search.issue";
     case Op::search_prs:    return "search.pr";
@@ -381,6 +409,15 @@ enum class Conv : std::uint8_t {
     review_state,// a review state -> approved | changes_requested | commented | pending | dismissed | other
     change_status, // a change object's new_file/deleted_file/renamed_file -> added | removed | renamed | modified | changed
     digest,      // "sha256:<hex>" or "<hex>" -> the lowercase hex; another algorithm's digest -> null
+    // gitany#33, a role in gitany's words; a word the table does not hold reads null (the
+    // platform's own word stays in `native_role`): a repository's role (read | triage | write |
+    // maintain | admin) from a word (GitHub's role_name, Gitee's and GitCode's permission, GitLab's
+    // and GitCode's role names), from an object of booleans (the highest that is true), or an
+    // organization's (member | owner) and a team's (member | maintainer).
+    repo_role,
+    permissions_role,
+    org_role,
+    team_role,
 };
 
 struct FieldMap {
@@ -391,7 +428,10 @@ struct FieldMap {
 
 // Shapes a row states after the mapping: a pull request's `merged` makes its
 // state "merged" whatever the platform's state word says.
-enum class Post : std::uint8_t { none, pr_state, run_state };
+// A member a GitLab-like platform lists (GitCode, measured 2026-12-06) names how it joined:
+// `join_way: inherit` with the group in `source_name` is a role through the group, any other
+// way a grant of the repository's own (gitany#33).
+enum class Post : std::uint8_t { none, pr_state, run_state, member_source };
 
 // The primitives (design §4.2): what v0.2's plan closures stated in code.
 // A derived variable rendered before the templates, through a vocabulary when
@@ -894,6 +934,42 @@ inline nlohmann::json convert(const nlohmann::json& v, Conv c) {
         if (word == "unknown" || word == "preparing" || word.empty()) return std::string("unknown");
         return std::string("other");
     }
+    case Conv::repo_role: {
+        if (!v.is_string()) return nullptr;
+        std::string word = v.get<std::string>();
+        std::ranges::transform(word, word.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        static constexpr std::pair<std::string_view, std::string_view> roles[]{
+            {"read", "read"}, {"pull", "read"}, {"guest", "read"},          {"triage", "triage"},
+            {"write", "write"}, {"push", "write"}, {"developer", "write"}, {"maintain", "maintain"},
+            {"maintainer", "maintain"}, {"admin", "admin"}, {"owner", "admin"}};
+        for (const auto& [from, to] : roles)
+            if (word == from) return std::string(to);
+        return nullptr;
+    }
+    case Conv::permissions_role: {
+        if (!v.is_object()) return nullptr;
+        static constexpr std::pair<std::string_view, std::string_view> highest_first[]{
+            {"admin", "admin"}, {"maintain", "maintain"}, {"push", "write"}, {"triage", "triage"}, {"pull", "read"}};
+        for (const auto& [key, role] : highest_first)
+            if (const auto it = v.find(key); it != v.end() && it->is_boolean() && it->get<bool>()) return std::string(role);
+        return nullptr;
+    }
+    case Conv::org_role: {
+        if (!v.is_string()) return nullptr;
+        std::string word = v.get<std::string>();
+        std::ranges::transform(word, word.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        if (word == "admin" || word == "owner") return std::string("owner");
+        if (word == "member" || word == "direct_member") return std::string("member");
+        return nullptr;
+    }
+    case Conv::team_role: {
+        if (!v.is_string()) return nullptr;
+        std::string word = v.get<std::string>();
+        std::ranges::transform(word, word.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        if (word == "maintainer") return std::string("maintainer");
+        if (word == "member" || word == "direct_member") return std::string("member");
+        return nullptr;
+    }
     case Conv::review_state: {
         std::string word = v.is_string() ? v.get<std::string>() : std::string{};
         std::ranges::transform(word, word.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
@@ -955,6 +1031,14 @@ inline nlohmann::json map_fields(const nlohmann::json& item, std::span<const Fie
     // Gitee) or by the state word (GitLab). `merged` is null for an issue or an
     // open pull request, so value() would throw on it; nothing here throws (an
     // answer is data, never an exception).
+    if (post == Post::member_source && item.is_object()) {
+        const auto way = item.find("join_way");
+        if (way != item.end() && way->is_string()) {
+            const auto group = item.find("source_name");
+            out["source"] = way->get<std::string>() == "inherit" && group != item.end() && group->is_string() ? "group:" + group->get<std::string>()
+                                                                                                                : std::string("direct");
+        }
+    }
     if (post == Post::pr_state) {
         const auto m = out.find("merged");
         if (m != out.end() && m->is_boolean() && m->get<bool>()) out["state"] = "merged";
@@ -1347,6 +1431,10 @@ public:
     // Said after a refused write whose repository reads, so the 404 is explained
     // as a permission rather than as a missing path (gitany#25, #14). "" = nothing stated.
     virtual std::string_view contents_write_note() const { return {}; }
+    // Why the platform's member write answers 422 where the reason is the repository's, not the
+    // request's: github's repository an account owns has one collaborator role (gitany#33,
+    // measured 2026-12-06). Said as the refusal's remedy. "" = nothing stated.
+    virtual std::string_view member_write_note() const { return {}; }
     const ValuesDecl* values_of(Op op, std::string_view option) const {
         for (const auto& d : option_values())
             if (d.op == op && d.option == option) return &d;

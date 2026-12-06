@@ -209,6 +209,24 @@ constexpr FieldMap job_fields[] = {
     {"completed_at", "/end_time", epoch_ms},
     {"url", "", text},
 };
+// gitany#33, measured 2026-12-06 with a credential (xlings-res): a collaborator names its
+// access as Gitee's word (`permission`: admin | push | pull) and GitLab's (`role_name`: Owner |
+// Maintainer | Developer | Reporter | Guest, `access_level`), and how it joined (`join_way`:
+// inherit, with the group in `source_name`). An organization's member names `member_role`; one
+// membership's route answers 405, so a person of an organization is read from the list.
+constexpr FieldMap member_fields[] = {
+    {"login", "/login", text},
+    {"id", "/id", id},
+    {"role", "/permission", repo_role},
+    {"native_role", "/role_name|/permission", text},
+};
+constexpr FieldMap org_member_fields[] = {
+    {"login", "/login", text},
+    {"id", "/id", id},
+    {"role", "/member_role", org_role},
+    {"native_role", "/member_role", text},
+};
+
 } // namespace gitany::backend::gitcode::rows
 
 export namespace gitany::backend::gitcode {
@@ -314,9 +332,10 @@ private:
             // The same release: its `assets` is the list.
             {.op = Op::assets_list, .method = "GET", .path = "repos/{owner}/{repo}/releases/tags/{tag}",
              .items = "/assets", .fields = rows::asset_fields, .headers = rows::accept},
-            // 删除仓库下指定 Release 的指定附件: DELETE /releases/{tag}/attach_files/{attach_file_id};
-            // the core passes the asset's id (or name) as `file`.
-            {.op = Op::asset_delete, .method = "DELETE", .path = "repos/{owner}/{repo}/releases/{tag}/attach_files/{file}",
+            // 删除仓库下指定 Release 的指定附件: DELETE /releases/{tag}/attach_files/{attach_file_id}:
+            // the attachment's id, which the release's asset list carries (measured 2026-12-06: a
+            // name in its place is a 400, gitany#32); the core reads it from the list.
+            {.op = Op::asset_delete, .method = "DELETE", .path = "repos/{owner}/{repo}/releases/{tag}/attach_files/{asset_id}",
              .headers = rows::accept},
             // the flow verbs as rows (design §4.4). 创建仓库: under the account
             // (POST /api/v5/user/repos) or an organization (POST /api/v5/orgs/{owner}/repos), by
@@ -411,6 +430,14 @@ private:
             {.op = Op::issue_comment, .method = "POST", .path = "repos/{owner}/{repo}/issues/{number}/comments",
              .body = R"({{"body":{body}}})", .fields = rows::comment_fields, .headers = rows::accept_json},
             // 获取仓库所有任务标签: GET /api/v5/repos/{owner}/{repo}/labels (page, per_page).
+            // gitany#33: the people (reads measured 2026-12-06); an organization's rows first.
+            {.op = Op::member_list, .method = "GET", .path = "orgs/{owner}/members", .query = rows::list_query, .page = page_param,
+             .fields = rows::org_member_fields, .headers = rows::accept, .when = "org"},
+            {.op = Op::member_list, .method = "GET", .path = "repos/{owner}/{repo}/collaborators", .query = rows::list_query, .page = page_param,
+             .fields = rows::member_fields, .post = Post::member_source, .headers = rows::accept, .when = "!org"},
+            {.op = Op::member_get, .method = "GET", .path = "repos/{owner}/{repo}/collaborators/{user}/permission",
+             .fields = rows::member_fields, .post = Post::member_source, .headers = rows::accept, .when = "!org"},
+            {.op = Op::member_check, .method = "GET", .path = "repos/{owner}/{repo}/collaborators/{user}", .headers = rows::accept},
             {.op = Op::labels_list, .method = "GET", .path = "repos/{owner}/{repo}/labels", .query = rows::list_query,
              .page = page_param, .fields = rows::label_fields, .headers = rows::accept},
             // 创建仓库任务标签: POST /labels with `name` and `color`.
@@ -506,6 +533,13 @@ private:
         // route — v5 and v8 answer 404 Route Not Found.
         {backend::Op::commit_checks, backend::Support::unsupported, "gitcode publishes no check-run route: commits/{sha}/check-runs answers 404 Route Not Found to an authenticated request (v5 and v8)"},
         {backend::Op::commit_statuses, backend::Support::unsupported, "gitcode publishes no commit-status route: commits/{sha}/status answers 404 Route Not Found to an authenticated request (v5 and v8)"},
+        // gitany#33: the reads are measured; a write needs a second account to add, which the probe
+        // account does not have (the v5 routes follow gitee's: collaborators/{user}, memberships/{user}).
+        {backend::Op::member_teams, backend::Support::unsupported, "gitcode's v5 API lists no repository's teams: a role through a group is the member's join_way"},
+        {backend::Op::member_add, backend::Support::planned, "the collaborator and membership writes are not yet measured on gitcode (no second account to add)"},
+        {backend::Op::member_remove, backend::Support::planned, "the collaborator and membership writes are not yet measured on gitcode (no second account to add)"},
+        {backend::Op::member_invitations, backend::Support::planned, "no invitation route was measured on gitcode"},
+        {backend::Op::member_uninvite, backend::Support::planned, "no invitation route was measured on gitcode"},
     };
     // The words of --method this platform serves for a merge: the reference
     // states one. Not measured — a merge is final, none was spent on it.
@@ -513,6 +547,8 @@ private:
         {backend::Op::pr_merge, "method", rows::merge_methods, "the v5 merge endpoint states one way to merge, and none other was measured"},
         // a flag with no word it serves: refused by name until a ruleset's bypass is measured here (gitany#25, #1)
         {backend::Op::pr_merge, "admin", {}, "no way past a blocked or behind verdict was measured on this platform: its merge answers for itself"},
+        {backend::Op::member_list, "team", {}, "gitcode's v5 API has no teams"},
+        {backend::Op::member_get, "team", {}, "gitcode's v5 API has no teams"},
     };
 
     std::vector<OpSpec> rows_; // per instance: the plan closures build urls from base_

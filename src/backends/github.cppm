@@ -323,6 +323,82 @@ constexpr FieldMap workflow_fields[] = {
     {"url", "/html_url", text},
 };
 
+// gitany#33, measured 2026-12-06 (a scratch repository of an account and of an organization,
+// a scratch team, mcpplibs/mwrap): a collaborator's role is `role_name`, exact; `permission` is
+// the legacy word and folds maintain into write and triage into read. A team's member list with
+// role=all states each role; an organization's states none, so the flow reads its owners apart.
+constexpr FieldMap member_fields[] = {
+    {"login", "/login", text},
+    {"id", "/id", id},
+    {"role", "/role_name", repo_role},
+    {"native_role", "/role_name", text},
+};
+constexpr FieldMap member_permission_fields[] = {
+    {"login", "/user/login", text},
+    {"id", "/user/id", id},
+    {"role", "/role_name", repo_role},
+    {"native_role", "/role_name", text},
+};
+constexpr FieldMap org_member_fields[] = {
+    {"login", "/login", text},
+    {"id", "/id", id},
+};
+constexpr FieldMap org_membership_fields[] = {
+    {"login", "/user/login", text},
+    {"id", "/user/id", id},
+    {"role", "/role", org_role},
+    {"native_role", "/role", text},
+    {"state", "/state", text},
+};
+constexpr FieldMap team_member_fields[] = {
+    {"login", "/login", text},
+    {"id", "/id", id},
+    {"role", "/role", team_role},
+    {"native_role", "/role", text},
+};
+constexpr FieldMap team_membership_fields[] = {
+    {"role", "/role", team_role},
+    {"native_role", "/role", text},
+    {"state", "/state", text},
+};
+constexpr FieldMap repo_team_fields[] = {
+    {"slug", "/slug", text},
+    {"name", "/name", text},
+    {"permission", "/permission", text},
+};
+// A repository's invitation names its grant in `permissions` (read | triage | write | maintain |
+// admin); an organization's in `role` (direct_member | admin | billing_manager).
+constexpr FieldMap repo_invitation_fields[] = {
+    {"id", "/id", id},
+    {"login", "/invitee/login", text},
+    {"role", "/permissions", repo_role},
+    {"native_role", "/permissions", text},
+    {"inviter", "/inviter/login", text},
+    {"created_at", "/created_at", rfc3339},
+    {"expired", "/expired", boolean},
+};
+constexpr FieldMap org_invitation_fields[] = {
+    {"id", "/id", id},
+    {"login", "/login", text},
+    {"role", "/role", org_role},
+    {"native_role", "/role", text},
+    {"inviter", "/inviter/login", text},
+    {"created_at", "/created_at", rfc3339},
+    {"expired", "/expired", boolean},
+};
+// gitany's words to GitHub's: a collaborator's permission (pull | triage | push | maintain |
+// admin), an organization's role (member | admin), a team's (member | maintainer). A word the
+// map does not hold travels as it is: --native-role, a custom role's name.
+constexpr std::pair<std::string_view, std::string_view> repo_role_words[]{
+    {"read", "pull"}, {"triage", "triage"}, {"write", "push"}, {"maintain", "maintain"}, {"admin", "admin"}};
+constexpr std::pair<std::string_view, std::string_view> org_role_words[]{{"member", "member"}, {"owner", "admin"}};
+constexpr Var repo_native[]{Var{.name = "native", .tmpl = "{role}", .map = repo_role_words}};
+constexpr Var org_native[]{Var{.name = "native", .tmpl = "{role}", .map = org_role_words}};
+constexpr Var team_native[]{Var{.name = "native", .tmpl = "{role}"}};
+constexpr BodyField permission_field[]{{"permission", "native", "string", "", true}};
+constexpr BodyField permissions_field[]{{"permissions", "native", "string", "", true}};
+constexpr BodyField role_field[]{{"role", "native", "string", "", true}};
+
 } // namespace gitany::backend::github::rows
 
 export namespace gitany::backend::github {
@@ -343,6 +419,10 @@ public:
     // although the repository reads and the pull request allows edits from maintainers.
     std::string_view contents_write_note() const override {
         return "someone else's fork is not written through the contents route, even when its pull request allows edits from maintainers: push with git";
+    }
+    // Measured 2026-12-06 (gitany#33): a PUT of any other role on an account's repository answers 422.
+    std::string_view member_write_note() const override {
+        return "a repository an account owns has one collaborator role, write: read, triage and maintain are an organization repository's";
     }
     std::optional<Request> asset_content(const Vars& v) const override {
         Request r = request("GET", repo_path(v) + "/releases/assets/" + std::string(url_encode(var(v, "asset_id"))), false);
@@ -646,6 +726,59 @@ private:
              .fields = rows::workflow_fields, .headers = rows::accept},
             {.op = Op::workflow_start, .method = "POST", .path = "repos/{owner}/{repo}/actions/workflows/{id}/dispatches",
              .headers = rows::accept_json, .body_fields = rows::dispatch_fields, .body_pairs = rows::dispatch_inputs},
+            // gitany#33, the people (measured 2026-12-06). The rows of one op: a team's
+            // (`team`), an organization's (`org`), then a repository's (`!org`; the first that holds).
+            // A team's members, each with its role (role=all states it); an organization's,
+            // one role at a time (role_filter: the flow reads the owners apart); a
+            // repository's collaborators, everyone with access unless affiliation=direct.
+            {.op = Op::member_list, .method = "GET", .path = "orgs/{owner}/teams/{team}/members", .query = "per_page={#limit}&page={#page}&role=all",
+             .page = link_next, .fields = rows::team_member_fields, .headers = rows::accept, .when = "team"},
+            {.op = Op::member_list, .method = "GET", .path = "orgs/{owner}/members", .query = "per_page={#limit}&page={#page}{?role=role_filter}",
+             .page = link_next, .fields = rows::org_member_fields, .headers = rows::accept, .when = "org"},
+            {.op = Op::member_list, .method = "GET", .path = "repos/{owner}/{repo}/collaborators", .query = "per_page={#limit}&page={#page}{?affiliation=affiliation}",
+             .page = link_next, .fields = rows::member_fields, .headers = rows::accept, .when = "!org"},
+            // One person: a team's and an organization's membership (role and state: pending
+            // until answered); a repository's permission, after the check (204 or 404: the
+            // permission route answers read for anyone on a public repository, none while an
+            // invitation is pending).
+            {.op = Op::member_get, .method = "GET", .path = "orgs/{owner}/teams/{team}/memberships/{user}",
+             .fields = rows::team_membership_fields, .headers = rows::accept, .when = "team"},
+            {.op = Op::member_get, .method = "GET", .path = "orgs/{owner}/memberships/{user}",
+             .fields = rows::org_membership_fields, .headers = rows::accept, .when = "org"},
+            {.op = Op::member_get, .method = "GET", .path = "repos/{owner}/{repo}/collaborators/{user}/permission",
+             .fields = rows::member_permission_fields, .headers = rows::accept, .when = "!org"},
+            {.op = Op::member_check, .method = "GET", .path = "repos/{owner}/{repo}/collaborators/{user}", .headers = rows::accept},
+            // The repository's teams and the permission each has: where a role comes from.
+            {.op = Op::member_teams, .method = "GET", .path = "repos/{owner}/{repo}/teams", .query = "per_page={#limit}&page={#page}",
+             .page = link_next, .fields = rows::repo_team_fields, .headers = rows::accept},
+            // The writes. A team's PUT invites a person outside the organization (state pending:
+            // the organization's invitation, team_count 1); an organization's needs a token with
+            // admin:org (403 "You must be an admin" without it, even for an owner's token). A
+            // repository's PUT answers 201 with an invitation for a person without access, 204
+            // for a collaborator (a change of role or the same one); while an invitation is
+            // pending another PUT answers it unchanged, and its role changes through its PATCH.
+            // An account's repository has one role, write (422 for any other).
+            {.op = Op::member_add, .method = "PUT", .path = "orgs/{owner}/teams/{team}/memberships/{user}", .headers = rows::accept_json,
+             .when = "team", .vars = rows::team_native, .body_fields = rows::role_field},
+            {.op = Op::member_add, .method = "PUT", .path = "orgs/{owner}/memberships/{user}", .headers = rows::accept_json,
+             .when = "org", .vars = rows::org_native, .body_fields = rows::role_field},
+            {.op = Op::member_add, .method = "PATCH", .path = "repos/{owner}/{repo}/invitations/{invitation}", .headers = rows::accept_json,
+             .when = "invitation", .vars = rows::repo_native, .body_fields = rows::permissions_field},
+            {.op = Op::member_add, .method = "PUT", .path = "repos/{owner}/{repo}/collaborators/{user}", .headers = rows::accept_json,
+             .when = "!org", .vars = rows::repo_native, .body_fields = rows::permission_field},
+            // 204 whether or not the person was one (measured): the flow reads first.
+            {.op = Op::member_remove, .method = "DELETE", .path = "orgs/{owner}/teams/{team}/memberships/{user}", .headers = rows::accept, .when = "team"},
+            {.op = Op::member_remove, .method = "DELETE", .path = "orgs/{owner}/memberships/{user}", .headers = rows::accept, .when = "org"},
+            {.op = Op::member_remove, .method = "DELETE", .path = "repos/{owner}/{repo}/collaborators/{user}", .headers = rows::accept, .when = "!org"},
+            {.op = Op::member_invitations, .method = "GET", .path = "orgs/{owner}/teams/{team}/invitations", .query = "per_page={#limit}&page={#page}",
+             .page = link_next, .fields = rows::org_invitation_fields, .headers = rows::accept, .when = "team"},
+            {.op = Op::member_invitations, .method = "GET", .path = "orgs/{owner}/invitations", .query = "per_page={#limit}&page={#page}",
+             .page = link_next, .fields = rows::org_invitation_fields, .headers = rows::accept, .when = "org"},
+            {.op = Op::member_invitations, .method = "GET", .path = "repos/{owner}/{repo}/invitations", .query = "per_page={#limit}&page={#page}",
+             .page = link_next, .fields = rows::repo_invitation_fields, .headers = rows::accept, .when = "!org"},
+            // An organization's cancel needs admin:org, as its writes (403 without it).
+            {.op = Op::member_uninvite, .method = "DELETE", .path = "orgs/{owner}/invitations/{id}", .headers = rows::accept, .when = "org"},
+            {.op = Op::member_uninvite, .method = "DELETE", .path = "repos/{owner}/{repo}/invitations/{id}", .headers = rows::accept, .when = "!org"},
         };
     }
 
@@ -668,6 +801,13 @@ private:
         // A job is not re-run alone: the run is (as a whole, or by its failed jobs).
         {backend::Op::job_retry, backend::Support::unsupported, "GitHub re-runs a run as a whole or by its failed jobs; it publishes no single-job retry"},
     };
+    // A scope an op has no row for, said by name (gitany#33).
+    static constexpr backend::ValuesDecl option_values_[] = {
+        {backend::Op::member_uninvite, "team", {}, "a team's invitation is the organization's: cancel it with --org <org> (member invitations --org lists it)"},
+    };
+public:
+    std::span<const backend::ValuesDecl> option_values() const override { return option_values_; }
+private:
 
     std::vector<OpSpec> rows_; // per instance: the plan closures build urls from base_
 };

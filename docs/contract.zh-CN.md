@@ -54,13 +54,17 @@ gitany 打印的每一条回答都是一个文档,在每个平台上都一样。
 | 5 | remote / timeout | 平台出错、连接失败,或时限触发(`kind: "timeout"`:`[http] timeout` 的空闲时限,或命令的 `--timeout`) |
 | 6 | verify | 读到的 asset 字节与摘要不符,或文件的字节不是平台所说的那个 blob;下载失败是 5 或 7,不是 6 |
 | 7 | not found | |
-| 8 | conflict | 确保式创建的存在拒绝;同名而字节不同的 asset(加 `--replace`);草稿、头已移动或不能合并的 PR(`blocked` 与 `behind` 可用 `--admin` 放行,由平台裁决);过期的 `--expect-sha` |
+| 8 | conflict | 确保式创建的存在拒绝;`member add --on-exists fail` 遇到已是另一个角色的成员;同名而字节不同的 asset(加 `--replace`);草稿、头已移动或不能合并的 PR(`blocked` 与 `behind` 可用 `--admin` 放行,由平台裁决);过期的 `--expect-sha` |
 
 ## 安全边界
 
 - token 只走请求头,且只发往其账号点名的 host;带 token 的请求绝不跟随重定向。指向字节的重定向
   (artifact 的归档、运行的日志、`api --output-file`)不带凭据地读取。
 - `--anonymous` 不发送任何凭据,并记入 `meta.degradations`。
+- 从 stdin 交给 gitany 的 token 存进系统的密钥环(`auth add --storage auto`,缺省),配置里是它条目的引用
+  (`token-keyring`);没有密钥环时是 vault 记录,`meta.degradations` 说出为什么。没有密钥环时 `--storage keyring`
+  退出 3、什么都不写。`auth list --json` 给出每个 token 的 `storage`(`keyring`、`vault`、`env`、`file`、`plain`),
+  密钥环的还给出 `store` 与条目;需要 token 时密钥环读不了是退出 3 并给出绕过的办法,从不换用别处的 token。
 - token 绝不上命令行:stdin、环境变量或 0600 文件。
 - 一个人能看到的最多是 token 的末四位 —— `auth list` 与 `auth add` 的回答里是 `***7KxQ`;
   绝不进 JSON 信封,12 位以下的 token 不显示。

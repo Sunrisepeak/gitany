@@ -425,6 +425,21 @@ UTest core_suite{"core", [] {
         auto r3 = gitany::core::asset_delete(t3, *gc, tok(), "o", "r", "v1", "a.tar.gz");
         expect(static_cast<bool>(r3));
         expect(eq(t3.sent.back().url, std::string("https://gitee.com/api/v5/repos/o/r/releases/77/attach_files/9"))) << t3.sent.back().url;
+        // gitcode (gitany#32): the attachment's id the list states, not its name (a name is a 400);
+        // the rehearsal says the id in place, since nothing was read
+        Fake t4;
+        t4.script = {ok(R"({"tag_name":"v1","assets":[{"name":"v1.zip","type":"source"},{"id":404407,"name":"a.zip","type":"attach"}]})"),
+                     ok(R"({"tag_name":"v1"})"), HttpResponseLike{204, "", true}};
+        auto code = gitany::backend::make("gitcode");
+        auto r4   = gitany::core::asset_delete(t4, *code, tok(), "o", "r", "v1", "a.zip");
+        expect(fatal(static_cast<bool>(r4))) << why(r4);
+        expect(eq(t4.sent.back().url, std::string("https://api.gitcode.com/api/v5/repos/o/r/releases/v1/attach_files/404407"))) << t4.sent.back().url;
+        Fake t5;
+        auto dry = gitany::core::asset_delete(t5, *code, tok(), "o", "r", "v1", "a.zip", true);
+        expect(fatal(static_cast<bool>(dry))) << why(dry);
+        expect(eq(t5.sent.size(), std::size_t{0})) << "a rehearsal sends nothing";
+        expect(eq(dry->requests.back().url.ends_with("/attach_files/a.zip"), false)) << dry->requests.back().url;
+        expect(eq(dry->requests.back().url.find("the%20id%20the%20list%20states%20for%20a.zip") != std::string::npos, true)) << dry->requests.back().url;
     };
 
     "upload asks where the bytes go, then PUTs them there without the credential"_test = [] {
@@ -448,6 +463,31 @@ UTest core_suite{"core", [] {
         expect(eq(t.sent[2].headers.at("x-obs-acl"), std::string("public-read")));
         expect(eq(t.sent[2].body, std::string("the bytes")));
         expect(eq(up->url, std::string("https://dl.example.com/a.tar.gz")));
+    };
+
+    "the bytes carry the type the answer names: a pre-signed url is signed with it (GitCode, a .zip)"_test = [] {
+        no_retries();
+        namespace fs = std::filesystem;
+        const fs::path dir = fs::temp_directory_path() / "gitany-core-upload-type-test";
+        fs::create_directories(dir);
+        const fs::path file = dir / "a.zip";
+        { std::ofstream out(file, std::ios::binary); out << "the bytes"; }
+        auto b = gitany::backend::make("gitcode");
+        Fake t;
+        t.script = {ok(R"({"tag_name":"v1","id":"77","assets":[]})"),
+                    ok(R"({"url":"https://obs.example.com/put/a.zip?Signature=abc","headers":{"Content-Type":"application/zip","x-obs-acl":"public-read"}})"),
+                    ok(""), ok(R"({"tag_name":"v1","id":"77","assets":[]})")};
+        auto up = gitany::core::asset_upload(t, *b, tok(), "o", "r", "v1", file);
+        std::error_code ec;
+        fs::remove_all(dir, ec);
+        expect(fatal(static_cast<bool>(up))) << why(up);
+        expect(fatal(eq(t.sent.size(), std::size_t{4})));
+        const auto& put = t.sent[2].headers;
+        expect(eq(put.at("Content-Type"), std::string("application/zip"))) << "the type the url was signed with, not the step's default";
+        std::size_t types = 0;
+        for (const auto& [name, value] : put)
+            if (std::ranges::equal(name, std::string_view("content-type"), [](unsigned char a, unsigned char c) { return std::tolower(a) == c; })) ++types;
+        expect(eq(types, std::size_t{1})) << "one content type";
     };
 
     "headers an answer names are taken by name through a filter; an Authorization among them refuses the step"_test = [] {

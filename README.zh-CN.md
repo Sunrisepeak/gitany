@@ -12,7 +12,7 @@
 
 [English](README.md) | **简体中文** · [文档](docs/README.zh-CN.md) · [mcpp](https://github.com/mcpp-community/mcpp) · [xlings](https://github.com/openxlings/xlings) · [xim-pkgindex](https://index.xlings.org/packages/gitany/) · [OpenKal](https://github.com/mcpplibs/openkal) · [Releases](https://github.com/Sunrisepeak/gitany/releases)
 
-一套命令覆盖 git 托管平台:release 与资产、issue、PR、CI 运行均为同一组动词,名称、`--json` 输出与退出码一致。
+一套命令覆盖 git 托管平台:release 与资产、issue、PR、CI 运行与成员均为同一组动词,名称、`--json` 输出与退出码一致。
 四个平台内置,第五个是 TOML 文件。token 仅置于 header 中,绝不进入 URL 或命令行。以 C++23 modules 编写,
 由 [mcpp](https://github.com/mcpp-community/mcpp) 构建,经 [OpenKal](https://github.com/mcpplibs/openkal) 生成单一静态二进制。
 
@@ -65,7 +65,8 @@ gitany auth test my-github                              # status 200 · 214 ms �
 gitany release list -R github.com/owner/repo
 ```
 
-账号保存在 `~/.gitany/config.toml`,`gitany auth list` 仅显示各 token 的末四位,形如 `***7KxQ`。在脚本或 CI 中须显式指定
+账号保存在 `~/.gitany/config.toml`,`gitany auth list` 仅显示各 token 的末四位,形如 `***7KxQ`。粘贴的 token 存进系统的密钥环
+(钥匙串、Credential Manager、Secret Service),没有密钥环时存成 vault 记录,gitany 会说明存在哪里。在脚本或 CI 中须显式指定
 token 来源:`--token-stdin`、`--token-env GITHUB_TOKEN` 或 `--token-file PATH`。
 
 <details open>
