@@ -42,16 +42,9 @@ Windows — PowerShell
 irm https://d2learn.org/xlings-install.ps1.txt | iex
 ```
 
-On Windows the image does not yet resolve names or find roots by itself (mcpplibs/openkal#73):
-`gitany self doctor` says so. Meanwhile, from PowerShell (what was measured on a Windows runner):
-
-```powershell
-# on the drive gitany runs from: the system's name servers, then its roots as one PEM
-mkdir \etc\ssl -Force > $null
-(Get-DnsClientServerAddress -AddressFamily IPv4 | ? ServerAddresses).ServerAddresses | Select -Unique | % { "nameserver $_" } | Set-Content \etc\resolv.conf
-$pem = foreach ($c in Get-ChildItem Cert:\LocalMachine\Root) { '-----BEGIN CERTIFICATE-----'; [Convert]::ToBase64String($c.RawData, 'InsertLineBreaks'); '-----END CERTIFICATE-----' }
-Set-Content \etc\ssl\cert.pem $pem -Encoding ascii
-```
+On Windows the image reads the system's name servers and trust roots through okrun 0.7.5 or later,
+which writes them where the image looks (mcpplibs/openkal#73). With an older okrun it reaches no host,
+and `gitany self doctor` names the remedy: `xlings install okrun`.
 
 </details>
 

@@ -41,16 +41,8 @@ Windows —— PowerShell
 irm https://d2learn.org/xlings-install.ps1.txt | iex
 ```
 
-Windows 上镜像暂时不能自己解析名字、也找不到根证书(mcpplibs/openkal#73):`gitany self doctor` 会说明。在此之前,
-用 PowerShell 这样设置(在 Windows runner 上实测过):
-
-```powershell
-# on the drive gitany runs from: the system's name servers, then its roots as one PEM
-mkdir \etc\ssl -Force > $null
-(Get-DnsClientServerAddress -AddressFamily IPv4 | ? ServerAddresses).ServerAddresses | Select -Unique | % { "nameserver $_" } | Set-Content \etc\resolv.conf
-$pem = foreach ($c in Get-ChildItem Cert:\LocalMachine\Root) { '-----BEGIN CERTIFICATE-----'; [Convert]::ToBase64String($c.RawData, 'InsertLineBreaks'); '-----END CERTIFICATE-----' }
-Set-Content \etc\ssl\cert.pem $pem -Encoding ascii
-```
+Windows 上镜像通过 okrun 0.7.5 及以后的版本读到系统的名字服务器与受信根证书:它把这些写到镜像读取的位置
+(mcpplibs/openkal#73)。okrun 较旧时连不到任何主机,`gitany self doctor` 会给出办法:`xlings install okrun`。
 
 </details>
 

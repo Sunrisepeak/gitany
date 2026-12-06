@@ -3020,15 +3020,19 @@ void flow_doctor(Invocation& inv, Context& ctx) {
     }
     nlohmann::json reach = nlohmann::json::array();
     for (auto& row : rows) reach.push_back(std::move(row));
-    // An ok image on Windows finds no /etc there: the C library's resolver falls back to a name
-    // server at 127.0.0.1, and the TLS client finds no roots (mcpplibs/openkal#73). Said when
-    // nothing was reached, with what makes it work meanwhile.
+    // An ok image reads the name servers from /etc/resolv.conf and the roots from /etc/ssl. On
+    // Windows the runner supplies them from okrun 0.7.5 (openkal-windows 0.23.4, written from the
+    // system's own); under an older runner there is no /etc, the C library's resolver asks a name
+    // server at 127.0.0.1 and the TLS client finds no roots (mcpplibs/openkal#73). Said when nothing
+    // was reached and the image has no /etc/resolv.conf: with one, the rows' reasons are the answer.
     d["reach_note"] = nullptr;
     if constexpr (os::is_openkal)
-        if (os::host() == os::platform::windows && std::ranges::none_of(reach, [](const nlohmann::json& x) { return x["reached"].get<bool>(); }))
-            d["reach_note"] = "this ok image reads the name servers from /etc/resolv.conf and the roots from /etc/ssl, which Windows does not "
-                              "have (mcpplibs/openkal#73): meanwhile put `nameserver <your DNS server>` in \\etc\\resolv.conf on the "
-                              "drive of the current directory, and name a PEM of roots in SSL_CERT_FILE";
+        if (os::host() == os::platform::windows && std::ranges::none_of(reach, [](const nlohmann::json& x) { return x["reached"].get<bool>(); })) {
+            std::error_code ec;
+            if (!std::filesystem::is_regular_file("/etc/resolv.conf", ec))
+                d["reach_note"] = "this ok image reads the name servers from /etc/resolv.conf and the roots from /etc/ssl, which the "
+                                  "runner supplies on Windows from okrun 0.7.5 (mcpplibs/openkal#73): update it with `xlings install okrun`";
+        }
     d["reach"] = std::move(reach);
     // The system's keyring (gitany#26): which, whether gitany can use it now and
     // why not, and whether each account that keeps its token there has its
