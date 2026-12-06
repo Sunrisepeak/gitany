@@ -123,9 +123,9 @@ targets = ["aarch64-openkal", "x86_64-openkal"]
 
 [package."openkal-windows"]
 namespace = "mcpplibs"
-version = "0.23.3"
-source  = "index+mcpplibs@0.23.3"
-hash    = "fnv1a:af8c432396aff33f"
+version = "0.23.4"
+source  = "index+mcpplibs@0.23.4"
+hash    = "fnv1a:af8c402396afee26"
 targets = ["aarch64-openkal", "x86_64-windows-msvc"]
 
 [package."mcpplibs.os"]
