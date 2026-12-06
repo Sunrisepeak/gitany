@@ -415,6 +415,9 @@ public:
         const bool redirect_is_the_answer = r.expect_redirect && out.status >= 300 && out.status < 400;
         if (!resp.ok() && !redirect_is_the_answer) {
             auto e = classify(r, out);
+            // No answer at all: the client's own reason ("Connection failed", "no CA certificate
+            // bundle found ...") is the only fact there is; it is the client's text, not a platform's
+            if (out.status == 0 && !resp.statusText.empty()) e.message += ": " + sanitize::scrub(std::string_view(resp.statusText).substr(0, 200));
             // tinyhttps puts the path in its text when a CA file cannot be read
             // or holds no certificate; say which knob, before anyone turns verification off
             if (out.status == 0 && !proxy_display.empty())

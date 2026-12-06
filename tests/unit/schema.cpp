@@ -198,6 +198,18 @@ UTest schema_suite{"schema", [] {
         expect(eq(std::ranges::find(asset->opts, "manifest", [](const gitany::schema::Opt& o) { return o.name; })->required, true));
     };
 
+    "a write that answers with its status says what it did in a word the action shape declares, never its own name"_test = [] {
+        const auto declared = gitany::output::data_schema("action")["properties"]["action"]["enum"];
+        const auto is_declared = [&](std::string_view word) { return std::ranges::find(declared, nlohmann::json(word)) != declared.end(); };
+        for (const auto& [name, word] : gitany::schema::verb_outcomes) expect(is_declared(word)) << name << " -> " << word << " is not a declared action";
+        // a verb run through its row (and run retry, which answers through it when jobs were retried)
+        // takes its word from the table: the cli writes outcome_of(verb), nothing else
+        for (const auto& n : gitany::schema::catalog)
+            for (const auto& v : n.verbs)
+                if (v.shape == "action" && (v.flow == gitany::schema::Flow::op || v.flow == gitany::schema::Flow::run_retry))
+                    expect(fatal(!gitany::schema::outcome_of(v.name).empty())) << n.name << "." << v.name << " has no outcome word";
+    };
+
     "every verb's output schema is an gitany.v1 envelope of its shape, and validates a document of that shape"_test = [] {
         for (const auto& n : gitany::schema::catalog)
             for (const auto& v : n.verbs) {

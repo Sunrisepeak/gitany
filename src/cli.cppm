@@ -1074,9 +1074,7 @@ void run_verb(Invocation& inv, Context& ctx, const schema::Noun& noun, const sch
     // row) says what it did: the action, the kind, the name, the platform
     if (verb.shape == "action" && out->data.is_object() && !out->data.contains("action")) {
         const std::string v(verb.name);
-        out->data["action"] = v == "create" ? "created" : v == "delete" ? "deleted" : v == "merge" ? "merged" : v == "update-branch" ? "requested" : v == "close" ? "closed"
-                           : v == "edit" || v == "update" ? "updated" : v == "reopen" ? "reopened" : v == "comment" ? "commented"
-                           : v == "cancel-invitation" ? "cancelled" : v;
+        out->data["action"] = std::string(schema::outcome_of(v)); // every action verb has its word (unit/schema)
         out->data["kind"]   = v == "cancel-invitation" ? std::string("invitation") : std::string(noun.name);
         if (!positionals.empty()) {
             if (noun.name == "pr" || noun.name == "issue") out->data["number"] = positionals[0];
@@ -2994,21 +2992,43 @@ void flow_doctor(Invocation& inv, Context& ctx) {
     const auto roots = os::env::get("SSL_CERT_FILE");
     d["roots"] = roots && !roots->empty() ? nlohmann::json(std::format("SSL_CERT_FILE={}", *roots)) : nlohmann::json("the system's");
     d["timeout"] = {{"idle_s", ctx.settings.timeout_s}, {"command_s", inv.deadline_s}};
-    nlohmann::json reach = nlohmann::json::array();
-    for (const auto& desc : backend::builtins()) {
-        backend::Request r;
-        r.method = "GET";
-        r.url    = std::string(desc.api_base) + (std::string_view(desc.api_base).ends_with('/') ? "" : "/");
-        auth::ResolvedToken none;
-        none.anonymous = true;
-        const auto began = std::chrono::steady_clock::now();
-        auto       got   = net::send_authed(ctx.transport, none, r);
-        const auto ms    = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - began).count();
-        // any answer is reach: the platform's API root may answer 404 or 401 to a bare GET
-        const int status = got ? got->status : got.error().http;
-        reach.push_back({{"platform", desc.id}, {"url", r.url}, {"reached", status != 0}, {"status", status}, {"ms", static_cast<long>(ms)},
-                         {"error", got || status != 0 ? nlohmann::json(nullptr) : nlohmann::json(got.error().message)}});
+    // Each platform's API root, read once (a diagnostic says what happens now, so no retry) and all
+    // at once: the slowest host bounds the wait, not the sum of every host's retries. Measured
+    // 2026-12-06 on a Windows runner, where no name resolved for the ok image: four hosts, each tried
+    // four times to the 30 s idle bound, held `self doctor` for nine minutes.
+    const auto platforms = backend::builtins();
+    std::vector<nlohmann::json> rows(std::ranges::size(platforms));
+    {
+        std::vector<std::jthread> probes;
+        std::size_t i = 0;
+        for (const auto& desc : platforms) {
+            probes.emplace_back([&ctx, &rows, i, base = std::string(desc.api_base), id = std::string(desc.id)] {
+                backend::Request r;
+                r.method = "GET";
+                r.url    = base + (base.ends_with('/') ? "" : "/");
+                const auto began = std::chrono::steady_clock::now();
+                auto       got   = ctx.transport.send(r);
+                const auto ms    = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - began).count();
+                // any answer is reach: the platform's API root may answer 404 or 401 to a bare GET
+                const int status = got ? got->status : got.error().http;
+                rows[i] = {{"platform", id}, {"url", r.url}, {"reached", status != 0}, {"status", status}, {"ms", static_cast<long>(ms)},
+                           {"error", got || status != 0 ? nlohmann::json(nullptr) : nlohmann::json(got.error().message)},
+                           {"remedy", got || status != 0 || got.error().remedy.empty() ? nlohmann::json(nullptr) : nlohmann::json(got.error().remedy)}};
+            });
+            ++i;
+        }
     }
+    nlohmann::json reach = nlohmann::json::array();
+    for (auto& row : rows) reach.push_back(std::move(row));
+    // An ok image on Windows finds no /etc there: the C library's resolver falls back to a name
+    // server at 127.0.0.1, and the TLS client finds no roots (mcpplibs/openkal#@ISSUE@). Said when
+    // nothing was reached, with what makes it work meanwhile.
+    d["reach_note"] = nullptr;
+    if constexpr (os::is_openkal)
+        if (os::host() == os::platform::windows && std::ranges::none_of(reach, [](const nlohmann::json& x) { return x["reached"].get<bool>(); }))
+            d["reach_note"] = "this ok image reads the name servers from /etc/resolv.conf and the roots from /etc/ssl, which Windows does not "
+                              "have (mcpplibs/openkal#@ISSUE@): meanwhile put `nameserver <your DNS server>` in \\etc\\resolv.conf on the "
+                              "drive of the current directory, and name a PEM of roots in SSL_CERT_FILE";
     d["reach"] = std::move(reach);
     // The system's keyring (gitany#26): which, whether gitany can use it now and
     // why not, and whether each account that keeps its token there has its
@@ -3054,6 +3074,7 @@ void flow_doctor(Invocation& inv, Context& ctx) {
             inv.out_lines.push_back(sink_line(inv, std::format("{:<8} {}  {} ms{}", x["platform"].get<std::string>(),
                                                                x["reached"].get<bool>() ? "reached" : "UNREACHED", x["ms"].get<long>(),
                                                                x["error"].is_string() ? "  " + x["error"].get<std::string>() : std::string())));
+        if (d["reach_note"].is_string()) inv.out_lines.push_back(sink_line(inv, "note: " + d["reach_note"].get<std::string>()));
     }
 }
 

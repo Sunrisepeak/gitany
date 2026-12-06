@@ -94,6 +94,11 @@ becomes a class.
 ## Agent semantics
 
 - Every write verb has `--dry-run`: the planned requests, header names, no credential.
+- A write answers what it did in `data.action`, one past-tense word of the `action` shape (`gitany schema
+  <noun.verb>` lists them): `created`, `updated`, `deleted`, `commented`, `labeled`, `cancelled`, `retried`,
+  `started`, `unchanged` and the rest. Before 2026.12.6.2, `labels`, `repo archive`, `run cancel`, `run retry` and
+  `workflow start` answered the verb's own name (and a retry with nothing to run `nothing to retry`),
+  outside the declared words.
 - A destructive verb asks for `--yes` when stdin is not a terminal; nothing blocks off
   a TTY.
 - Rate limits are per account: a pool spreads a plan's steps over accounts, and one

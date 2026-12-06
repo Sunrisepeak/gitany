@@ -78,6 +78,10 @@ gitany 打印的每一条回答都是一个文档,在每个平台上都一样。
 ## Agent 语义
 
 - 每个写动词都有 `--dry-run`:计划发出的请求、头的名字,没有凭据。
+- 写操作在 `data.action` 里说它做了什么,是 `action` 形状声明的一个过去式的词(`gitany schema <noun.verb>` 列出它们):
+  `created`、`updated`、`deleted`、`commented`、`labeled`、`cancelled`、`retried`、`started`、`unchanged` 等。2026.12.6.2 之前,
+  `labels`、`repo archive`、`run cancel`、`run retry` 与 `workflow start` 答的是动词自己的名字(没有要重跑的 job 时答
+  `nothing to retry`),不在声明的词里。
 - 破坏性动词在 stdin 不是终端时要求 `--yes`;没有任何命令会在无终端时阻塞。
 - 限流按账号计:池把计划的步骤摊到多个账号,一个账号的 429 绝不连累另一个账号的
   步骤。

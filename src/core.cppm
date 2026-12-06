@@ -625,10 +625,13 @@ Result<OpResult> run_retry(net::Transport& t, const backend::Backend& b, const a
             out.last = retried->last;
         }
     }
-    // Nothing to run again is said as that, and nothing is sent for it: a
-    // platform asked to retry what passed answers an error of its own.
+    // Nothing to run again is `unchanged` with no job, and nothing is sent for it: a
+    // platform asked to retry what passed answers an error of its own. The answer names
+    // the run as the generic answer of a write would (it is not reached: action is set).
     out.data = {{"jobs", again}};
-    if (again == 0) out.data["action"] = "nothing to retry";
+    if (again == 0)
+        out.data = {{"action", "unchanged"}, {"kind", "run"}, {"name", vars.contains("id") ? vars.at("id") : std::string()}, {"jobs", 0},
+                    {"platform", b.id()}, {"owner", std::string(backend::var(vars, "owner"))}, {"repo", std::string(backend::var(vars, "repo"))}};
     return out;
 }
 

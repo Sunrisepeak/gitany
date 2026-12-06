@@ -2053,7 +2053,7 @@ fields = [{{ to = "id", from = "/id", conv = "id" }}, {{ to = "tag", from = "/ta
         expect(eq(platform.requests().size(), before)) << "a rehearsal sends nothing";
         auto failed = document(platform.github({"run", "retry", "4242", "--failed", "-R", "o/r", "--json"}, dir));
         expect(fatal(failed["ok"] == true)) << failed.dump();
-        expect(eq(failed["data"]["action"], "retry"));
+        expect(eq(failed["data"]["action"], "retried"));
         expect(eq(failed["data"]["jobs"], 1)) << "build did not pass; test did; lint still runs";
         expect(sent_after(before, "/api/v3/repos/o/r/actions/runs/4242/rerun-failed-jobs"));
         expect(sent_after(before, "/api/v3/repos/o/r/actions/runs/4242/rerun") == false) << "the whole run is not retried";

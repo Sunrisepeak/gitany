@@ -388,6 +388,24 @@ inline constexpr Noun catalog[] = {
     {"member", "the people of a repository, an organization or a team, and their roles", rows::member_verbs},
 };
 
+// What a write verb did, in one past-tense word, where its row's answer names nothing of its own
+// (a delete, a merge, a close through a row): the word `data.action` carries. Each is a word of the
+// `action` shape (output::data_schema); a verb of that shape without one is a red test (unit/schema),
+// never the verb's own name -- `labels`, `cancel`, `retry`, `start` and `archive` went out that way
+// until 2026.12.6.2, outside the declared words.
+inline constexpr std::pair<std::string_view, std::string_view> verb_outcomes[]{
+    {"create", "created"},   {"delete", "deleted"},     {"merge", "merged"},     {"update-branch", "requested"},
+    {"close", "closed"},     {"edit", "updated"},       {"update", "updated"},   {"reopen", "reopened"},
+    {"comment", "commented"}, {"labels", "labeled"},    {"cancel", "cancelled"}, {"cancel-invitation", "cancelled"},
+    {"retry", "retried"},    {"start", "started"},      {"archive", "archived"},
+};
+
+inline constexpr std::string_view outcome_of(std::string_view verb) {
+    for (const auto& [name, word] : verb_outcomes)
+        if (name == verb) return word;
+    return {};
+}
+
 // The two sections the root help prints, and the commands in each: the
 // everyday surface first, then the commands that manage gitany itself. `self`
 // is the one entry of its section; `auth`, `config`, `platforms` and `schema`
