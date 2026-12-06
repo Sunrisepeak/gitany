@@ -64,4 +64,9 @@ jobs:
           mkdir -p /d/etc; : > /d/etc/resolv.conf; for n in $ns; do echo "nameserver $n" >> /d/etc/resolv.conf; done; cat /d/etc/resolv.conf
           run_doctor "D:/etc/resolv.conf, cwd on D:"
           ( cd /c/Users && run_doctor "D:/etc/resolv.conf, cwd on C:" )
+          bundle="C:/Program Files/Git/mingw64/etc/ssl/certs/ca-bundle.crt"; ls -la "$bundle"
+          SSL_CERT_FILE="$bundle" run_doctor "D:/etc/resolv.conf and SSL_CERT_FILE, cwd on D:"
+          mkdir -p /d/etc/ssl; cp "$bundle" /d/etc/ssl/cert.pem
+          run_doctor "D:/etc/resolv.conf and D:/etc/ssl/cert.pem, cwd on D:"
+          SSL_CERT_FILE="$bundle" gitany release list -R github.com/Sunrisepeak/gitany --anonymous -L 2 2>&1 | head -3
           rm -f /d/etc/resolv.conf
