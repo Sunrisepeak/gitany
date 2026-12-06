@@ -485,7 +485,10 @@ inline nlohmann::json data_schema(std::string_view shape) {
         nlohmann::json action;
         action["type"]  = "string";
         action["enum"]  = {"created", "found", "deleted", "updated", "merged", "closed", "reopened", "archived", "unarchived", "unchanged", "downloaded",
-                           // member add | remove | cancel-invitation (gitany#33)
+                           // what a verb through a row did (schema::verb_outcomes): a comment, labels, a branch update asked for,
+                           // a run cancelled, retried or started
+                           "commented", "labeled", "requested", "retried", "started",
+                           // member add | remove | cancel-invitation (gitany#33); `cancelled` is a run's too
                            "invited", "added", "skipped", "removed", "uninvited", "absent", "inherited", "cancelled"};
         // what a verb names besides: a ref's or a file's sha, the commit a file put made, a download's bytes and where they went;
         // a member's login, scope, target, role (gitany's word; null for a custom role), the role before, the platform's word,
@@ -499,6 +502,7 @@ inline nlohmann::json data_schema(std::string_view shape) {
                                    {"owner", detail::t("string")}, {"repo", detail::t("string")}, {"platform", detail::t("string")},
                                    {"path", detail::t("string")}, {"sha", detail::t("string")},
                                    {"commit", detail::nullable(detail::t("string"))}, {"branch", detail::nullable(detail::t("string"))},
+                                   {"jobs", detail::t("integer")},
                                    {"bytes", detail::t("integer")}, {"out", detail::t("string")}},
                                   {"action"});
     }

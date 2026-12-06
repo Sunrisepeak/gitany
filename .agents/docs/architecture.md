@@ -159,6 +159,11 @@ flowchart LR
 
 一个被声明的选项,要么改变请求,要么命令按名拒绝它;守卫是遍历目录的表驱动单测。
 
+**写的结果是一个声明过的词。** 行的应答不带结果的写(删除、合并、经行的关闭),`data.action` 取 `schema::verb_outcomes` 里
+这个动词的过去式(`labels` → `labeled`,`archive` → `archived`,`cancel` → `cancelled`,`retry` → `retried`,`start` → `started`),每个词都在 `action`
+形状的枚举里,也记在 gitany.v1 的记录里;缺词的动词是单测的红,不再回落到动词自己的名字(2026.12.6.2 之前这样泄漏过五个词,外加 `nothing to retry`)。
+`run retry --failed` 没有要重跑的 job 时答 `unchanged`、`jobs: 0`。
+
 **归一规则。** 名词由 gitany 定中立名,帮助文本写明各平台的原语。状态词表双向归一:写方向用 `vars` 与
 `state_map`,读方向用归一器。形状归一:`fields` 与 `conv` 把各平台的字段折到同一文档结构。平台差异锁进行内。
 

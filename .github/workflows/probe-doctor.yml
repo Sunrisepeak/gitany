@@ -45,22 +45,23 @@ jobs:
             printf '%s ' "$h"; curl -s -o /dev/null -w 'curl %{http_code} dns %{time_namelookup}s connect %{time_connect}s total %{time_total}s ip %{remote_ip}\n' --max-time 60 "https://$h/" || echo "curl failed"
           done
           if [ "$RUNNER_OS" = Windows ]; then for h in api.github.com gitlab.com gitee.com api.gitcode.com; do powershell -NoProfile -Command "Resolve-DnsName $h | Select-Object Name,Type,IPAddress | Format-Table -HideTableHeaders" 2>&1 | grep -v '^\s*$' | head -4; done; fi
-      - name: doctor, each gitany on each okrun
+      - name: doctor with a resolv.conf where the image looks (/etc on the current volume)
+        if: runner.os == 'Windows'
         run: |
           py=python3; command -v python3 > /dev/null 2>&1 && python3 -c '' 2> /dev/null || py=python
           xlings update > /dev/null 2>&1 || true
-          for g in 2026.12.5.1 2026.12.6.1; do xlings install "gitany@$g" -y > /dev/null; done
-          for r in 0.7.3 0.7.4; do xlings install "okrun@$r" -y > /dev/null; done
-          for r in 0.7.3 0.7.4; do
-            xlings use okrun "$r" > /dev/null
-            for g in 2026.12.5.1 2026.12.6.1; do
-              xlings use gitany "$g" > /dev/null
-              for retries in default 0; do
-                export GITANY_HOME="$RUNNER_TEMP/h-$g-$r-$retries" GITANY_CONFIG="$RUNNER_TEMP/h-$g-$r-$retries/config.toml"; mkdir -p "$GITANY_HOME"
-                if [ "$retries" = 0 ]; then export GITANY_HTTP_RETRIES=0; else unset GITANY_HTTP_RETRIES; fi
-                s=$(date +%s); gitany self doctor --json > d.json 2> d.err || true; e=$(date +%s)
-                echo "== gitany $g on okrun $r, retries $retries: $((e - s)) s"
-                $py -c 'import json; d=json.load(open("d.json"))["data"]; [print("  ", x["platform"], x["status"], x["ms"], "ms", x.get("error") or "") for x in d["reach"]]' || tail -3 d.err
-              done
-            done
-          done
+          xlings install gitany@2026.12.6.1 -y > /dev/null
+          export GITANY_HTTP_RETRIES=0
+          ns=$(powershell -NoProfile -Command "(Get-DnsClientServerAddress -AddressFamily IPv4 | Where-Object { \$_.ServerAddresses } | Select-Object -ExpandProperty ServerAddresses | Select-Object -Unique) -join ' '")
+          echo "the system's name servers: $ns"
+          run_doctor() {
+            export GITANY_HOME="$RUNNER_TEMP/h-$1" GITANY_CONFIG="$RUNNER_TEMP/h-$1/config.toml"; mkdir -p "$GITANY_HOME"
+            s=$(date +%s); gitany self doctor --json > d.json 2> d.err || true; e=$(date +%s)
+            echo "== $1: $((e - s)) s (cwd $(pwd -W 2>/dev/null || pwd))"
+            $py -c 'import json; d=json.load(open("d.json"))["data"]; [print("  ", x["platform"], x["status"], x["ms"], "ms", x.get("error") or "") for x in d["reach"]]' || tail -3 d.err
+          }
+          run_doctor "no resolv.conf"
+          mkdir -p /d/etc; : > /d/etc/resolv.conf; for n in $ns; do echo "nameserver $n" >> /d/etc/resolv.conf; done; cat /d/etc/resolv.conf
+          run_doctor "D:/etc/resolv.conf, cwd on D:"
+          ( cd /c/Users && run_doctor "D:/etc/resolv.conf, cwd on C:" )
+          rm -f /d/etc/resolv.conf

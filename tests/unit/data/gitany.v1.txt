@@ -82,8 +82,8 @@ error exit http kind message permissions planned platform remedy retry_after unc
 error.exit 1 2 3 4 5 6 7 8
 error.kind auth config conflict internal not_found rate_limit remote timeout unsupported usage verify
 meta account command degradations dry_run duration_ms host pagination platform rate_limit redactions target
-shape action action branch bytes commit file invitation kind login name native_role number out owner path platform previous_role repo role scope sha source state tag target
-shape action.action absent added archived cancelled closed created deleted downloaded found inherited invited merged removed reopened skipped unarchived unchanged uninvited updated
+shape action action branch bytes commit file invitation jobs kind login name native_role number out owner path platform previous_role repo role scope sha source state tag target
+shape action.action absent added archived cancelled closed commented created deleted downloaded found inherited invited labeled merged removed reopened requested retried skipped started unarchived unchanged uninvited updated
 shape artifact digest expired id name size url
 shape asset digest id name size url
 shape check completed_at conclusion name started_at status url
