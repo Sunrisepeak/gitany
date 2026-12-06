@@ -5,7 +5,10 @@ name: Verify an install
 # script on a clean runner, gitany and okrun from xim-pkgindex, and the token
 # kept in the system's keyring through the runner's own store --- a machine that
 # exists for the run; on Linux a private session bus with a scratch
-# gnome-keyring, as the e2e cases make. Nothing here builds gitany. Run by hand:
+# gnome-keyring, as the e2e cases make. And doctor reaches every platform: on
+# Windows an image under okrun 0.7.4 reached none, because Windows keeps no /etc
+# (mcpplibs/openkal#73), and nothing here asserted it. Nothing here builds gitany.
+# Run by hand:
 #
 #     gh workflow run verify-install.yml -f version=2026.12.6.1
 #
@@ -73,6 +76,18 @@ jobs:
           done
           gitany --version
           [ -z "${{ inputs.version }}" ] || gitany --version | grep -q "${{ inputs.version }}"
+
+      # EVERY PLATFORM IS REACHED: doctor reads each platform's API root once, without a token.
+      # An ok image reads the name servers and the roots under /etc; on Windows okrun 0.7.5
+      # supplies them (openkal-windows 0.23.4), and under 0.7.4 no host answered.
+      - name: Every platform is reached
+        run: |
+          set -euo pipefail
+          export GITANY_HOME="$RUNNER_TEMP/gitany-reach" GITANY_CONFIG="$RUNNER_TEMP/gitany-reach/config.toml"
+          mkdir -p "$GITANY_HOME"
+          gitany self doctor --json > reach.json || true
+          py=python3; command -v python3 > /dev/null 2>&1 && python3 -c '' 2> /dev/null || py=python
+          $py -c 'import json; d=json.load(open("reach.json"))["data"]; rows=d["reach"]; [print(" ", r["platform"], r["status"], r["ms"], "ms", r.get("error") or "") for r in rows]; assert rows and all(r["reached"] for r in rows), (rows, d.get("reach_note"))'
 
       - name: A store for the run (Linux)
         if: runner.os == 'Linux'
