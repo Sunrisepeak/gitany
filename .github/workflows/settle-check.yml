@@ -9,6 +9,9 @@ on:
 permissions:
   contents: write
 
+env:
+  XLINGS_NON_INTERACTIVE: 1
+
 jobs:
   settle:
     runs-on: ubuntu-24.04
