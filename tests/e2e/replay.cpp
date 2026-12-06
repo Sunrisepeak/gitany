@@ -958,6 +958,10 @@ E2E replay{"replay", [] {
         auto same = platform.gitcode({"asset", "upload", "a.tar.gz", "-T", "v1", "-R", "o/r", "--json"}, dir);
         expect(fatal(e2e::succeeded(same))) << show(same);
         expect(eq(document(same)["data"][0]["action"], "unchanged")) << show(same);
+        auto said = platform.gitcode({"asset", "upload", "a.tar.gz", "-T", "v1", "-R", "o/r"}, dir);
+        expect(fatal(e2e::succeeded(said))) << show(said);
+        expect(mentions(said, "unchanged a.tar.gz (")) << show(said) << "the line says the word the answer holds";
+        expect(!mentions(said, "uploaded a.tar.gz")) << show(said) << "nothing was sent";
         write_text(dir / "a.tar.gz", "other bytes\n");
         auto other = platform.gitcode({"asset", "upload", "a.tar.gz", "-T", "v1", "-R", "o/r", "--json"}, dir);
         expect(fatal(e2e::exited(other, 8))) << show(other);
