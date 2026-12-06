@@ -25,7 +25,9 @@ share one implementation, so their output is byte for byte the same.
 ## Rules
 
 - `self` changes only local state. Three commands open a connection and say so: `auth test`
-  and `auth add --verify` probe a token, `doctor` reaches each platform's host without one.
+  and `auth add --verify` probe a token, `doctor` reaches each platform's host without one --- once
+  each and all at once, naming why a host did not answer (on Windows an ok image reaches no host until
+  mcpplibs/openkal#73: doctor says what to set meanwhile).
 - The root's hidden aliases (`gitany auth`, `gitany config`, `gitany platforms`,
   `gitany schema`, `gitany alias`, `gitany completion`, `gitany history`,
   `gitany version`) are kept for compatibility. Prefer the `self` spelling in new

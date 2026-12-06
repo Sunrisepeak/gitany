@@ -482,6 +482,9 @@ Credential Manager、Linux 会话的 Secret Service——静态加密、随用�
 逐个账号搬:先写新处、再存配置、最后删旧处,一个账号失败则它保持原样并报告)、`auth token [<name> | --account NAME]`
 (给凭据的助手;stdout 是 TTY 时必须 `--show-token`)。`auth list` 与 `self doctor` 说出每个 token 存在哪里
 (`keyring`、`vault`、`env`、`file`、`plain`)与密钥环是哪个、是否可用;doctor 以长度查询条目在不在,秘密不进 gitany。
+doctor 的连通性探测每个平台读一次 API 根、并行,不重试:最慢的主机决定等待(2026.12.6.1 逐个重试,在 Windows runner 上九分钟);
+没有应答时说出客户端的原因。Windows 上的 ok 镜像找不到 `/etc`(解析器问 `127.0.0.1` 上的名字服务器,TLS 没有根证书,
+mcpplibs/openkal#73),什么都到不了时 doctor 说明缘由与暂时可行的做法。
 
 - 终端的提示:stdin 是终端且没写来源时等价于 `--token-stdin`:提示走 stderr,按键不回显,Enter 结束,Ctrl-C 退出码 2。
   非终端不写来源则报错。回显的控制走 `mcpplibs.os.terminal`。提示语的下一行是令牌的影子:从第一个字符起 `***`,满 12 位起
