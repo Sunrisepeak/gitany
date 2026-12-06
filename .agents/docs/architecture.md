@@ -162,7 +162,8 @@ flowchart LR
 **写的结果是一个声明过的词。** 行的应答不带结果的写(删除、合并、经行的关闭),`data.action` 取 `schema::verb_outcomes` 里
 这个动词的过去式(`labels` → `labeled`,`archive` → `archived`,`cancel` → `cancelled`,`retry` → `retried`,`start` → `started`),每个词都在 `action`
 形状的枚举里,也记在 gitany.v1 的记录里;缺词的动词是单测的红,不再回落到动词自己的名字(2026.12.6.2 之前这样泄漏过五个词,外加 `nothing to retry`)。
-`run retry --failed` 没有要重跑的 job 时答 `unchanged`、`jobs: 0`。
+`run retry --failed` 没有要重跑的 job 时答 `unchanged`、`jobs: 0`。人读的行用同一个词:`asset upload` 每个文件一行,以
+`uploaded`、`unchanged` 或 `replaced` 开头(2026.12.6.3 之前一律 `uploaded`,重跑一个 release 的上传时把没再发送的文件也说成了上传)。
 
 **upload 等刚建的 release 落定。** 平台先应答 create,读却稍后才看得到:GitHub 上 `release create` 刚答的 draft,
 四个文件里第一个上传在约一秒后去 release 列表里找时还不在,后三个都在,第一个以按 tag 读的 404 失败(gitany#39)。

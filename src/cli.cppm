@@ -1252,8 +1252,12 @@ std::vector<std::string> human_lines(Invocation& inv) {
         return out;
     }
     if (shape == "upload") {
+        // The line says what was done in the answer's word: `unchanged` sent nothing, `replaced` sent the bytes over
+        // the old ones. It said `uploaded` for every file, so a rerun of a release's uploads claimed to send again the
+        // files it had left alone.
         for (const auto& u : inv.data) {
-            if (u.value("ok", true)) out.push_back(std::format("uploaded {} ({} bytes){}", u["file"].get<std::string>(), output::human_value(u["bytes"]),
+            if (u.value("ok", true)) out.push_back(std::format("{} {} ({} bytes){}", u.value("action", std::string("uploaded")), u["file"].get<std::string>(),
+                                                               output::human_value(u["bytes"]),
                                                                u["url"].is_string() ? " -> " + u["url"].get<std::string>() : std::string()));
             else out.push_back(std::format("{}: {}", u["file"].get<std::string>(), u.value("error", std::string())));
         }
