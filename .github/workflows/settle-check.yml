@@ -1,0 +1,58 @@
+# TEMPORARY (gitany#39), never merged: does an upload right after `release create` settle on a
+# runner, where the release list lags the create? Three rounds of create, upload four files at
+# once, delete, with the gitany the index installs; the draft PR is closed after the run.
+name: settle check (temporary)
+
+on:
+  pull_request:
+
+permissions:
+  contents: write
+
+jobs:
+  settle:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Install Xlings and gitany from the index
+        run: |
+          set -o pipefail
+          for attempt in 1 2 3 4 5 6; do
+            if curl -fsSL https://raw.githubusercontent.com/openxlings/xlings/refs/heads/main/tools/other/quick_install.sh | bash; then break; fi
+            [ "$attempt" = 6 ] && exit 1
+            sleep 45
+          done
+          export PATH="$HOME/.xlings/subos/current/bin:$PATH"
+          echo "$HOME/.xlings/subos/current/bin" >> "$GITHUB_PATH"
+          for attempt in 1 2 3 4 5 6; do
+            xlings update > /dev/null 2>&1 || true
+            if xlings install gitany -y; then break; fi
+            [ "$attempt" = 6 ] && exit 1
+            sleep 45
+          done
+          gitany --version
+
+      - name: Create a draft, upload four files at once, delete it (three rounds)
+        env:
+          GITANY_TOKEN_GITHUB: ${{ github.token }}
+        run: |
+          set +e # every round runs and is counted; the last line decides
+          for f in f1 f2 f3 f4; do head -c 200000 /dev/urandom > "$f.bin"; done
+          R="github.com/$GITHUB_REPOSITORY"
+          V=$(gitany --version)
+          cleanup() { for r in 1 2 3; do gitany release delete "v0.0.0-settle-check-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$r" -R "$R" --yes > /dev/null 2>&1 || true; done; }
+          trap cleanup EXIT
+          failed=0; settled=0
+          for round in 1 2 3; do
+            T="v0.0.0-settle-check-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$round"
+            gitany release create "$T" -R "$R" --draft true --name "settle check (temporary, deleted)" || exit 1
+            gitany asset upload f1.bin f2.bin f3.bin f4.bin -T "$T" -R "$R" -v > out.log 2> err.log
+            rc=$?
+            cat out.log
+            waits=$(grep -c "retry .*status=404" err.log || true)
+            grep "retry .*status=404" err.log || true
+            [ "$waits" -gt 0 ] && settled=$((settled + 1))
+            if [ "$rc" != 0 ]; then failed=$((failed + 1)); echo "::warning::round $round: the upload exited $rc"; grep -v "request method" err.log || true; fi
+            gitany release delete "$T" -R "$R" --yes
+          done
+          echo "gitany $V: rounds failed $failed of 3, rounds whose read settled $settled of 3" | tee -a "$GITHUB_STEP_SUMMARY"
+          [ "$failed" = 0 ]
