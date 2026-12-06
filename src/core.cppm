@@ -703,8 +703,9 @@ Result<std::optional<nlohmann::json>> read_release(net::Transport& t, const back
 // first (one GET, the published path); only a 404 falls back to the release
 // list, matched by tag, at most ten pages. A fallback that cannot run keeps
 // the 404 and records why.
-Result<std::optional<nlohmann::json>> resolve_release(net::Transport& t, const backend::Backend& b, const auth::ResolvedToken& token,
-                                                       const Vars& vars, std::vector<backend::Request>& requests, bool dry_run, OpResult& out) {
+Result<std::optional<nlohmann::json>> resolve_release_once(net::Transport& t, const backend::Backend& b, const auth::ResolvedToken& token,
+                                                            const Vars& vars, std::vector<backend::Request>& requests, bool dry_run,
+                                                            OpResult& out) {
     auto found = read_release(t, b, token, vars, requests, dry_run, out);
     if (!found) return std::unexpected(found.error());
     if (*found) return found;
@@ -745,6 +746,34 @@ Result<std::optional<nlohmann::json>> resolve_release(net::Transport& t, const b
         if (listed->size() < 100) break;
     }
     return std::optional<nlohmann::json>{};
+}
+
+// A RELEASE JUST CREATED SETTLES (gitany#39). The platform answers a create before every read
+// shows the release: on GitHub, the draft `release create` had answered was missing from the
+// release list when the first of four uploads looked for it, a second later, and there for the
+// next three. A caller that names a release it expects to exist --- an upload --- asks `settle`: a
+// clean miss is read again `release_settles` times, after the command's backoff (0.5 s, 1 s, 2 s
+// and a jitter, by default), each wait named by the retry event. The count is not the transport's
+// retries: a pool's job runs with those off because the pool retries a failed connection itself,
+// and it never retries a 404. A fallback that could not run is not a clean miss and is not read
+// again; every other caller still answers at the first miss.
+inline constexpr int release_settles = 3;
+
+Result<std::optional<nlohmann::json>> resolve_release(net::Transport& t, const backend::Backend& b, const auth::ResolvedToken& token,
+                                                       const Vars& vars, std::vector<backend::Request>& requests, bool dry_run, OpResult& out,
+                                                       bool settle = false) {
+    const auto& policy  = net::retry_policy();
+    const int   settles = settle && !dry_run ? release_settles : 0;
+    for (int attempt = 0;; ++attempt) {
+        const auto sent     = requests.size();
+        const auto degraded = out.degradations.size();
+        auto       found    = resolve_release_once(t, b, token, vars, requests, dry_run, out);
+        if (!found || *found || attempt >= settles || out.degradations.size() != degraded) return found;
+        const Error why{ErrCode::NotFound, std::format("no release at {} yet", backend::jstr(vars, "tag")), "", 404};
+        const auto  wait = net::detail::backoff_for(policy, attempt, why);
+        if (policy.on_retry && requests.size() > sent) policy.on_retry(requests[sent], why, attempt + 1, wait);
+        if (!net::pause(wait)) return std::unexpected(net::deadline_error(std::format("the release at {}", backend::jstr(vars, "tag"))));
+    }
 }
 
 // A repository: ensured (design §3.1) — read first; created only when the
@@ -1153,7 +1182,7 @@ std::vector<backend::Request> describe_steps(const backend::Backend& b, const ba
 // §4.2). The row's `when` picks the by-id path.
 Result<nlohmann::json> assets_of_release(net::Transport& t, const backend::Backend& b, const auth::ResolvedToken& token,
                                          std::string_view org, std::string_view repo, std::string_view tag, bool& draft,
-                                         std::string& release_id) {
+                                         std::string& release_id, bool settle = false) {
     // Every page: a release with more than a page of assets (xlings-res/xim-index's
     // rolling release holds 310) answered its first 30 only, so an asset past them
     // read as absent, an ensured upload sent it again, and the platform refused the
@@ -1165,7 +1194,7 @@ Result<nlohmann::json> assets_of_release(net::Transport& t, const backend::Backe
     OpResult resolved;
     std::vector<backend::Request> requests;
     auto release = resolve_release(t, b, token, Vars{{"owner", std::string(org)}, {"repo", std::string(repo)}, {"tag", std::string(tag)}},
-                                   requests, false, resolved);
+                                   requests, false, resolved, settle);
     if (!release) return std::unexpected(release.error());
     if (!*release) return std::unexpected(listed.error());
     release_id = backend::jstr(**release, "id");
@@ -1361,10 +1390,11 @@ Result<Upload> asset_upload(net::Transport& t, const backend::Backend& b, const 
     if (!hashed) return std::unexpected(Error{ErrCode::Usage, std::format("{} cannot be read", path.string()), "pass a readable file"});
     const auto local_digest = hashed->hex();
 
-    // The release and its assets: a draft is read by id, a published one by tag.
+    // The release and its assets: a draft is read by id, a published one by tag. An upload names
+    // a release it expects to exist, often one created a moment before: the read settles (#39).
     bool        draft = false;
     std::string release_id;
-    auto        listed = assets_of_release(t, b, token, org, repo, tag, draft, release_id);
+    auto        listed = assets_of_release(t, b, token, org, repo, tag, draft, release_id, !dry_run);
     if (!listed) return std::unexpected(listed.error());
 
     std::optional<AssetRef> existing;

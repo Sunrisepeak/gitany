@@ -715,6 +715,89 @@ UTest core_suite{"core", [] {
         expect(eq(degraded.degradations.empty(), false)) << "the fallback says why it did not run";
     };
 
+    "a release read that settles reads a clean miss again, three times at most; one that does not, and a fallback that could not run, answer at once (gitany#39)"_test = [] {
+        gitany::net::retry_policy()         = gitany::net::RetryPolicy{};
+        gitany::net::retry_policy().retries = 0; // a pool's job: the settle is not the transport's retries
+        gitany::net::retry_policy().backoff = std::chrono::milliseconds{1};
+        std::vector<int> named; // the retry event names each wait, with the read it repeats
+        gitany::net::retry_policy().on_retry = [&named](const Request& r, const Error& e, int attempt, std::chrono::milliseconds) {
+            if (e.http == 404 && r.url.find("/releases/tags/v1") != std::string::npos) named.push_back(attempt);
+        };
+        auto b = gitany::backend::make("github");
+
+        Fake t; // created a moment ago: the list lacks it at the first read and holds it at the second
+        t.script = {fail(404, "{}"), ok("[]"), fail(404, "{}"), ok(R"([{"id":77,"tag_name":"v1","draft":true}])")};
+        gitany::core::OpResult out;
+        std::vector<Request>   requests;
+        auto found = gitany::core::resolve_release(t, *b, tok(), repo({{"tag", "v1"}}), requests, false, out, true);
+        expect(fatal(found.has_value())) << why(found);
+        expect(fatal(found->has_value())) << "the second read finds the draft";
+        expect(eq((*found)->at("id"), std::string("77")));
+        expect(eq(t.sent.size(), std::size_t{4})) << "the tag read and the list, twice";
+        expect(named == std::vector<int>{1}) << "one wait, named";
+
+        Fake never; // a release that is not there: the miss stands after three more reads
+        never.on_send = [](const Request& r) { return r.url.find("/releases/tags/") != std::string::npos ? fail(404, "{}") : ok("[]"); };
+        named.clear();
+        std::vector<Request> more;
+        auto none = gitany::core::resolve_release(never, *b, tok(), repo({{"tag", "v1"}}), more, false, out, true);
+        expect(fatal(none.has_value())) << why(none);
+        expect(!none->has_value()) << "the 404 stands";
+        expect(eq(never.sent.size(), std::size_t{2 * (1 + gitany::core::release_settles)}));
+        expect(named == std::vector<int>{1, 2, 3}) << "every wait named";
+
+        Fake once; // a caller that does not expect the release answers at the first miss
+        once.on_send = never.on_send;
+        std::vector<Request> first;
+        auto missed = gitany::core::resolve_release(once, *b, tok(), repo({{"tag", "v1"}}), first, false, out);
+        expect(fatal(missed.has_value())) << why(missed);
+        expect(!missed->has_value());
+        expect(eq(once.sent.size(), std::size_t{2})) << "no settle unless asked";
+
+        Fake tired; // the list could not be read: that is no clean miss, and it is not read again
+        tired.script = {fail(404, "{}"), fail(429, "{}")};
+        gitany::core::OpResult degraded;
+        std::vector<Request>   tried;
+        auto unread = gitany::core::resolve_release(tired, *b, tok(), repo({{"tag", "v1"}}), tried, false, degraded, true);
+        expect(fatal(unread.has_value())) << why(unread);
+        expect(!unread->has_value());
+        expect(eq(tired.sent.size(), std::size_t{2}));
+        expect(eq(degraded.degradations.empty(), false)) << "the fallback says why it did not run";
+    };
+
+    "an upload right after `release create` finds the draft the first list read lacked (gitany#39)"_test = [] {
+        namespace fs = std::filesystem;
+        gitany::net::retry_policy()         = gitany::net::RetryPolicy{};
+        gitany::net::retry_policy().backoff = std::chrono::milliseconds{1};
+        const fs::path dir = fs::temp_directory_path() / "gitany-core-settle-test";
+        fs::create_directories(dir);
+        const fs::path file = dir / "a.tar.gz";
+        { std::ofstream out(file, std::ios::binary); out << "the bytes"; }
+        auto k = tok();
+        k.allowed_hosts.push_back("uploads.github.com");
+        int  lists = 0;
+        Fake t;
+        t.on_send = [&lists](const Request& r) -> Result<HttpResponseLike> {
+            if (r.url.find("/releases/tags/") != std::string::npos) return fail(404, R"({"message":"Not Found"})"); // a draft, by tag
+            if (r.url.find("/releases?per_page=100") != std::string::npos)
+                return ++lists == 1 ? ok("[]") : ok(R"([{"id":77,"tag_name":"v1","draft":true}])");
+            if (r.method == "POST") return ok(R"({"browser_download_url":"https://dl/a.tar.gz"})");
+            if (r.url.find("/releases/77/assets") != std::string::npos) return ok("[]");
+            if (r.url.ends_with("/releases/77")) return ok(R"({"upload_url":"https://uploads.github.com/repos/o/r/releases/77/assets{?name,label}"})");
+            return fail(404, "{}");
+        };
+        auto b  = gitany::backend::make("github");
+        auto up = gitany::core::asset_upload(t, *b, k, "o", "r", "v1", file);
+        std::error_code ec;
+        fs::remove_all(dir, ec);
+        expect(fatal(static_cast<bool>(up))) << why(up);
+        expect(eq(up->action, std::string("uploaded")));
+        expect(eq(lists, 2)) << "the list was read again, once";
+        const auto put = std::ranges::find(t.sent, std::string("POST"), &Request::method);
+        expect(fatal(put != t.sent.end()));
+        expect(eq(put->url.starts_with("https://uploads.github.com/repos/o/r/releases/77/assets?name=a.tar.gz"), true)) << put->url;
+    };
+
     "asset list reads a draft's assets by the release's id: the tag read is 404, the release list names the id (gitany#13)"_test = [] {
         no_retries();
         Fake t;

@@ -45,7 +45,7 @@ export namespace gitany::cli {
 
 // The one copy of the version beside mcpp.toml's: tests/e2e/cli.cpp holds the
 // two together (the program states what the manifest declares).
-inline constexpr std::string_view version = "2026.12.6.2";
+inline constexpr std::string_view version = "2026.12.6.3";
 
 // --- the invocation ----------------------------------------------------------------------
 
