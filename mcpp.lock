@@ -126,7 +126,7 @@ namespace = "mcpplibs"
 version = "0.23.3"
 source  = "index+mcpplibs@0.23.3"
 hash    = "fnv1a:af8c432396aff33f"
-targets = ["x86_64-windows-msvc"]
+targets = ["aarch64-openkal", "x86_64-windows-msvc"]
 
 [package."mcpplibs.os"]
 namespace = "mcpplibs"

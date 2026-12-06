@@ -241,7 +241,14 @@ UTest keyring_e2e{"keyring", [] {
         const auto rows = nlohmann::json::parse(list.out, nullptr, false);
         expect(fatal(rows.is_object() && rows["data"].is_array() && rows["data"].size() == 1)) << show(list);
         expect(rows["data"][0]["storage"] == "keyring" && rows["data"][0]["keyring"] == "gitany/" + ref) << list.out;
-        auto doctor = run({"self", "doctor", "--json"}, env);
+        // The keyring's section is the subject: the platforms' reach is kept off the network
+        // (a proxy that refuses at once, no retry), which an image on Windows took past the
+        // case's minute to measure (run 47620247109).
+        auto offline = env;
+        for (const std::string_view k : {"NO_PROXY", "no_proxy", "https_proxy", "ALL_PROXY", "all_proxy"}) offline.push_back({std::string(k), std::nullopt});
+        offline.push_back({"HTTPS_PROXY", "http://127.0.0.1:9"});
+        offline.push_back({"GITANY_HTTP_RETRIES", "0"});
+        auto doctor = run({"self", "doctor", "--json"}, offline);
         const auto d = nlohmann::json::parse(doctor.out, nullptr, false);
         expect(fatal(d.is_object())) << show(doctor);
         expect(d["data"]["keyring"]["available"] == true && d["data"]["keyring"]["entries"][0]["present"] == true) << doctor.out;
