@@ -304,6 +304,29 @@ inline constexpr Field workflow_fields[] = {
     {"url", "string|null", Class::base, "its web url"},
 };
 inline constexpr std::string_view workflow_columns[] = {"id", "name", "path", "state"};
+// gitany#33: a person of a repository, an organization or a team, and an invitation not yet
+// answered. `role` is gitany's word (repository: read | triage | write | maintain | admin;
+// organization: member | owner; team: member | maintainer), null for a word the vocabulary does
+// not hold; `native_role` is always the platform's own word.
+inline constexpr Field member_fields[] = {
+    {"login", "string", Class::base, "the person's login"},
+    {"id", "string|null", Class::base, "the platform's id for the person"},
+    {"role", "string|null", Class::base, "gitany's word for the role (null: the platform's word is none of the vocabulary's, see native_role)"},
+    {"native_role", "string|null", Class::base, "the platform's own word for the role"},
+    {"source", "string|null", Class::base, "where the role comes from: direct | team:<slug> | org | group:<path> (null: the platform does not say)"},
+    {"state", "string|null", Class::base, "active, or pending (invited, not yet answered)"},
+};
+inline constexpr std::string_view member_columns[] = {"login", "role", "source", "state"};
+inline constexpr Field invitation_fields[] = {
+    {"id", "string", Class::base, "the invitation's id: what member cancel-invitation takes"},
+    {"login", "string|null", Class::base, "the invited person's login (null: invited by e-mail)"},
+    {"role", "string|null", Class::base, "gitany's word for the role it grants"},
+    {"native_role", "string|null", Class::base, "the platform's own word for it"},
+    {"inviter", "string|null", Class::base, "who invited"},
+    {"created_at", "string|null", Class::base, "when (UTC)"},
+    {"expired", "boolean|null", Class::base, "true when the platform says it has expired"},
+};
+inline constexpr std::string_view invitation_columns[] = {"id", "login", "role", "created_at"};
 
 } // namespace tables
 
@@ -328,6 +351,8 @@ inline constexpr Resource resources[] = {
     {"workflow", "a CI definition", tables::workflow_fields, tables::workflow_columns},
     {"job", "one job of a run", tables::job_fields, tables::job_columns},
     {"check", "one check of a commit", tables::check_fields, tables::check_columns},
+    {"member", "a person of a repository, an organization or a team, with the role", tables::member_fields, tables::member_columns},
+    {"invitation", "an invitation not yet answered", tables::invitation_fields, tables::invitation_columns},
 };
 
 inline const Resource* resource(std::string_view name) {
@@ -459,9 +484,17 @@ inline nlohmann::json data_schema(std::string_view shape) {
         // a write verb's answer: what acted, and what happened
         nlohmann::json action;
         action["type"]  = "string";
-        action["enum"]  = {"created", "found", "deleted", "updated", "merged", "closed", "reopened", "archived", "unarchived", "unchanged", "downloaded"};
-        // what a verb names besides: a ref's or a file's sha, the commit a file put made, a download's bytes and where they went
+        action["enum"]  = {"created", "found", "deleted", "updated", "merged", "closed", "reopened", "archived", "unarchived", "unchanged", "downloaded",
+                           // member add | remove | cancel-invitation (gitany#33)
+                           "invited", "added", "skipped", "removed", "uninvited", "absent", "inherited", "cancelled"};
+        // what a verb names besides: a ref's or a file's sha, the commit a file put made, a download's bytes and where they went;
+        // a member's login, scope, target, role (gitany's word; null for a custom role), the role before, the platform's word,
+        // state, where the role comes from and the invitation's id
         return detail::obj_schema({{"action", action}, {"kind", detail::t("string")}, {"name", detail::t("string")},
+                                   {"login", detail::t("string")}, {"scope", detail::t("string")}, {"target", detail::t("string")},
+                                   {"role", detail::nullable(detail::t("string"))}, {"previous_role", detail::nullable(detail::t("string"))},
+                                   {"native_role", detail::nullable(detail::t("string"))}, {"state", detail::t("string")},
+                                   {"source", detail::nullable(detail::t("string"))}, {"invitation", detail::nullable(detail::t("string"))},
                                    {"number", detail::t("string")}, {"tag", detail::t("string")}, {"file", detail::t("string")},
                                    {"owner", detail::t("string")}, {"repo", detail::t("string")}, {"platform", detail::t("string")},
                                    {"path", detail::t("string")}, {"sha", detail::t("string")},

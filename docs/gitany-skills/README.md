@@ -10,6 +10,7 @@ use it; `gitany <command> --agent-skill-doc` prints that command's skill.
 | [gitany](gitany/SKILL.md) | `gitany --agent-skill-doc` | first: the rules, the scenario that fits the task, the skills it runs through |
 | [gitany-auth](gitany-auth/SKILL.md) | `auth` | an account or a token is in question |
 | [gitany-repo](gitany-repo/SKILL.md) | `repo` | a repository is the object |
+| [gitany-member](gitany-member/SKILL.md) | `member` | who has which role: access granted, changed, audited, revoked |
 | [gitany-tag](gitany-tag/SKILL.md) · [gitany-branch](gitany-branch/SKILL.md) · [gitany-commit](gitany-commit/SKILL.md) | `tag` · `branch` · `commit` | refs and what they hold |
 | [gitany-release](gitany-release/SKILL.md) · [gitany-asset](gitany-asset/SKILL.md) · [gitany-mirror](gitany-mirror/SKILL.md) | `release` · `asset` · `mirror` | shipping, everywhere at once |
 | [gitany-pr](gitany-pr/SKILL.md) · [gitany-issue](gitany-issue/SKILL.md) · [gitany-label](gitany-label/SKILL.md) · [gitany-milestone](gitany-milestone/SKILL.md) | `pr` · `issue` · `label` · `milestone` | proposing, discussing, triaging |

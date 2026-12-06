@@ -284,6 +284,16 @@ private:
         // GitLab's files route (repository/files/:path) has another shape: not yet measured on an instance
         {backend::Op::file_get, backend::Support::planned, "GitLab reads a file through repository/files/:path, a shape not yet measured on an instance"},
         {backend::Op::file_put, backend::Support::planned, "GitLab writes a file through repository/files/:path, a shape not yet measured on an instance"},
+        // gitany#33: GitLab's members (projects/:id/members/all, groups/:id/members, an access_level,
+        // a numeric user_id resolved from users?username=) wait for a credential on an instance.
+        {backend::Op::member_list, backend::Support::planned, "GitLab's members routes (projects/:id/members/all, groups/:id/members) are not yet measured on an instance"},
+        {backend::Op::member_get, backend::Support::planned, "GitLab's members routes are not yet measured on an instance"},
+        {backend::Op::member_check, backend::Support::planned, "GitLab's members routes are not yet measured on an instance"},
+        {backend::Op::member_teams, backend::Support::unsupported, "GitLab has no teams: a role through a group is the member's group source"},
+        {backend::Op::member_add, backend::Support::planned, "GitLab's members writes (a numeric user_id and an access_level) are not yet measured on an instance"},
+        {backend::Op::member_remove, backend::Support::planned, "GitLab's members writes are not yet measured on an instance"},
+        {backend::Op::member_invitations, backend::Support::planned, "GitLab's invitations route (projects/:id/invitations) is not yet measured on an instance"},
+        {backend::Op::member_uninvite, backend::Support::planned, "GitLab's invitations route is not yet measured on an instance"},
         {backend::Op::workflow_list, backend::Support::unsupported, "gitlab names no workflow entity: a pipeline is its ref's .gitlab-ci.yml"},
         {backend::Op::workflow_start, backend::Support::unsupported, "a pipeline is started by its ref (gitany api .../pipelines POST ref=…) — no workflow entity to dispatch"},
         // (design §3.1): a commit's results are commit statuses here, and no

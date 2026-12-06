@@ -62,6 +62,9 @@ schema 版本中移除。
   `--replace`。release 的全部 asset 都被读取,无论分多少页。
 - `file put PATH --from FILE -m MESSAGE` 创建文件;相同的字节报告为 `unchanged`,不产生提交。替换时以
   `--expect-sha` 指名被替换的 blob;过期的 sha 在每个平台上都是 8。
+- `member add USER --role R` 先读:相同的角色报告为 `unchanged`,不发送;另一个角色报告为 `updated`
+  (`--on-exists update`,默认)、保留(`skip`)或以 8 冲突(`fail`);没有权限的人报告为 `invited`。
+  `member remove USER` 对不是成员的人报告为 `absent`,对来自团队或组织的角色报告为 `inherited`,不发送。
 - `mirror --plan FILE` 执行一份 release 与 asset 的计划;每一步的 `result` 取 `uploaded`、`unchanged`、
   `replaced`、`verified`、`ensured`、`exists`、`conflict`、`failed`、`skipped`、`planned` 之一。`--verify`
   只读:检查每个 release 存在、每个 asset 与其摘要相符,对仍返回旧对象的 CDN 重读不符的 asset。

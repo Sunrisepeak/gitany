@@ -2,7 +2,7 @@
 
 [English](README.md) | **简体中文**
 
-gitany 是一个静态 CLI,管 GitHub、GitLab、Gitee、GitCode 上的 release、资产、issue、PR 与 CI 运行 —— 也能管你用
+gitany 是一个静态 CLI,管 GitHub、GitLab、Gitee、GitCode 上的 release、资产、issue、PR、CI 运行与成员 —— 也能管你用
 一份 TOML 文件描述的任何 git 平台。[README](../README.md) 负责安装并添加第一枚令牌;本页说明每类答案在哪里。
 
 | 想知道 | 看 |

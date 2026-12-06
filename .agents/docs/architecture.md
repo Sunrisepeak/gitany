@@ -131,6 +131,7 @@ flowchart LR
 | `pr` | list · get(`--wait-mergeable`)· create · edit · comment · comments · labels · merge(`--expect-head` · `--wait-mergeable` · `--admin`)· update-branch(`--expect-head`)· close · reopen · files · reviews |
 | `issue` | list(`--label`)· get · create · edit · comment · comments · close · reopen |
 | `label` · `milestone` | list;`label` 另有 create · delete |
+| `member` | list · get · add(`--role` · `--native-role` · `--on-exists`)· remove · invitations · cancel-invitation;范围 `-R` · `--org` · `--team org/slug`(Flow,§7.10) |
 | `run` | list(`--workflow` · `--branch` · `--sha` · `--event`)· view · watch(§7.7)· jobs · cancel · retry(`--failed`)· logs · job-logs · artifacts · download(`-n` · `-D`) |
 | `workflow` | list · start |
 | `search` | repo · issue · pr · code |
@@ -138,11 +139,11 @@ flowchart LR
 | `api` | 透传(§3.4) |
 | `auth` · `config` · `platforms` · `schema` | 工具命令,根上可见;`self doctor` 给出首次诊断所需的全部事实 |
 | `self` | `alias` · `auth` · `completion` · `config` · `history` · `platforms` · `schema` · `version`;根只列 `self` 一节 |
-| 根 help | 两组、无二级:`SUBCOMMANDS`(19)与 `SELF MANAGEMENT`(`self`);`alias`/`completion`/`history`/`version` 是根的隐藏别名 |
+| 根 help | 两组、无二级:`SUBCOMMANDS`(21)与 `SELF MANAGEMENT`(`self`);`alias`/`completion`/`history`/`version` 是根的隐藏别名 |
 
 **三层模型。** 类型化名词:目录的 `noun.verb` 加每个平台一行与支持声明。编排动词(Flow):core 中的过程逻辑,单独
 设计,如 `mirror`、`run watch`(§7.7)。长尾透传:`gitany api`,同一凭据与净化边界,承接单平台的特性(讨论、CI 变量、
-组织与成员)。多步不等于 Flow:没有过程逻辑的多步动词是 `steps` 行(§4.4)。
+组织的设置;成员 2026-12-06 晋升为 `member`,§7.10)。多步不等于 Flow:没有过程逻辑的多步动词是 `steps` 行(§4.4)。
 
 **动词语义,跨平台不变。**
 
@@ -153,6 +154,7 @@ flowchart LR
 | create | `ensure`(repo、release、tag、branch):已存在则不修改,`action: found`,退出 0;`--on-exists fail` 收紧为 8。`always`:pr、issue、comment | 是 | — |
 | update · edit | 只写显式给出的字段;`create` 永不修改已存在的对象 | 是 | — |
 | delete · merge · close · reopen | 先取后删;状态迁移 | 是 | 是 |
+| add · remove(`member`) | 先读:同角色 `unchanged` 不发送,另一个角色按 `--on-exists`(默认 `update`);remove 只移除本人的授权,不是成员 `absent`、继承来的 `inherited`,都不发送 | 是 | remove 是 |
 | upload · verify · download | upload 先列资产:同名同 digest = `unchanged`、不同 = 8、`--replace` 才备份→删→传→验;verify 有平台 digest 时不下载,否则计算比对;download 草稿走 authed 302 + 无凭据跳转 | upload 是 | — |
 
 一个被声明的选项,要么改变请求,要么命令按名拒绝它;守卫是遍历目录的表驱动单测。
@@ -595,6 +597,38 @@ GitCode、Gitee 的读返回同一形状(`sha` 是 git 的 blob id,`content` 是
   (`Backend::contents_write_note`),`core` 不带平台词。
 - 路径按段编码,`..`、`.`、开头的 `/`、反斜杠与控制字符在发送之前拒绝。
 - GitLab 的 `repository/files/:path` 是另一种形状,尚未在实例上测量,声明为 planned。
+
+### 7.10 Flow:`member`
+
+一个人在一个范围里的角色:仓库(`-R`)、组织(`--org`)、团队(`--team org/slug`)。一套角色词:仓库
+read < triage < write < maintain < admin,组织 member · owner,团队 member · maintainer;行的 `vars` 把它映射成平台的词
+(GitHub:pull、push),平台自己的词原样进 `native_role`,`--native-role` 原样发送(自定义角色)。一个平台没有的角色按名拒绝并
+列出平台有的,不就近取整。行按变量 `team`、`org` 选:团队的行、组织的行,仓库的行是 `!org`,第一条成立的生效;core 不带平台词。
+
+2026-12-06 实测(GitHub:一个账号的临时仓库、一个组织的临时仓库与临时团队,读取另在 mcpplibs/mwrap):
+- 协作者的 `role_name` 是确切的角色,`permission` 是旧词(maintain 折成 write、triage 折成 read):行读 `role_name`。
+- `collaborators/{u}/permission` 对公开仓库的任何人答 `read`,邀请未答复时答 `none`:先查 `collaborators/{u}`(204 或 404)再读。
+- PUT 对没有权限的人答 201 与一个邀请,对协作者答 204(角色改不改都是);邀请未答复时再 PUT 原样答同一个邀请,角色经
+  `PATCH invitations/{id}` 的 `permissions` 改。账号自己的仓库只有一个协作者角色 write(其他 422);DELETE 不论人在不在都答 204。
+- 组织的写入要 admin:org(组织 owner 的 token 也一样,否则 403)。团队的 PUT 对组织外的人答 `state: pending` 并建一个组织邀请
+  (`team_count` 1);从团队移除后组织邀请仍在。
+- 组织的成员列表不带角色(一次只列一种,`role=admin` 是 owner);团队的成员列表带 `role=all` 时给出每人的角色;列协作者要 push 权限。
+- GitCode:协作者带 `permission`(admin · push · pull)、`role_name`、`join_way`(`inherit` 是从组继承)与 `source_name`;组织成员带
+  `member_role`,`memberships` 路由答 405。Gitee:协作者带布尔的 `permissions` 对象,`orgs/{o}/memberships/{u}` 给 `role`。两者的检查都答 204。
+
+所以:
+- 写之前先读。`add` 同角色是 `unchanged`,不发送;另一个角色按 `--on-exists`,默认 `update`——调用方给出的就是角色,意图是"这个人应当
+  是这个角色",平台自己的写也是设置角色的 PUT;`skip` 保留原角色,`fail` 退出 8。没有权限的人是 `invited`(201 或 `pending`)或 `added`;
+  未答复的邀请就地改(PATCH),不发第二个。
+- `remove` 只移除这个人自己的授权:不是成员是 `absent`(退出 0,未答复的邀请写进降级);仓库里来自团队或组织的角色是 `inherited`,
+  不发送,降级写明在哪里移除。团队里未答复的成员移除是 `uninvited`;接着读组织的邀请(GitHub 的团队邀请就是组织的,移除后仍在),
+  在就给出它的 id,读不到就说明去哪里看。仓库的写入答 422 时由平台说明原因(`Backend::member_write_note`,GitHub:账号的仓库只有 write)。
+- `source`:`direct`;`team:<slug>`,只在这个团队授予的角色不弱于这个人的角色时(否则组织 owner 会被说成团队的);`org`(组织的
+  owner 与基础权限);`group:<name>`(GitCode 继承的组)。GitHub 上由三次读得出:直接授权(`affiliation=direct`)、仓库的团队(按授权
+  强弱)与每个团队的成员;读不到时 `source` 为 null 并记降级。`state` 是 `active`,邀请未答复时 `pending`。
+- 写入目前是 GitHub 的;GitCode 与 Gitee 读得到仓库与组织的成员,写入声明为 planned;GitLab 全部 planned(access level 是数字,另行测量)。
+  `--team` 只有 GitHub 的行,其他平台按名拒绝;团队的邀请是组织的,`cancel-invitation --team` 按名拒绝并指向 `--org`。
+- `--dry-run` 列出每一次读与它的用途,写入带上它在什么时候发送(§5.4)。
 
 ## 8. 安全设计
 

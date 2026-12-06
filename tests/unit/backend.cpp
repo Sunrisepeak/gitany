@@ -125,10 +125,11 @@ UTest backend_suite{"platform", [] {
             // (probed: 404 Route Not Found); gitlab the code shape, a pipeline's log and artifacts,
             // the workflow entity and check runs. (The assertion found gitcode's pr.reopen
             // undeclared: the code of the time refused it with no fact.)
+            // gitany#33: gitee, gitcode and gitlab list no repository's teams (a role's source is said otherwise).
             const std::size_t expected = std::string_view(r.id) == "github"   ? 2
-                                         : std::string_view(r.id) == "gitlab" ? 9 // and an artifact's archive (2026.12.4.1), and a branch update that is a rebase there (gitany#25)
-                                         : std::string_view(r.id) == "gitee"  ? 7
-                                                                              : 11; // gitcode, and a job's log that is a JSON query (gitany#25)
+                                         : std::string_view(r.id) == "gitlab" ? 10 // and an artifact's archive (2026.12.4.1), and a branch update that is a rebase there (gitany#25)
+                                         : std::string_view(r.id) == "gitee"  ? 8
+                                                                              : 12; // gitcode, and a job's log that is a JSON query (gitany#25)
             expect(eq(unsupported, expected)) << std::string(r.id);
         }
     };

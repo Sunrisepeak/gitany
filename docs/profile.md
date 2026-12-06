@@ -76,6 +76,10 @@ are compared.
 - `file put PATH --from FILE -m MESSAGE` creates the file; the same bytes are `unchanged` and
   nothing is committed. A replacement names the blob it replaces with `--expect-sha`; a stale
   one is 8 on every platform.
+- `member add USER --role R` reads first: the same role is `unchanged` and nothing is sent; another
+  role is `updated` (`--on-exists update`, the default), left (`skip`) or a conflict, 8 (`fail`); a
+  person without access is `invited`. `member remove USER` is `absent` for a person who is not a
+  member, and `inherited` — nothing sent — for a role that comes from a team or the organization.
 - `mirror --plan FILE` runs a plan of releases and assets; each step's `result` is one of
   `uploaded`, `unchanged`, `replaced`, `verified`, `ensured`, `exists`, `conflict`, `failed`,
   `skipped`, `planned`. `--verify` only reads: it checks each release exists and each asset

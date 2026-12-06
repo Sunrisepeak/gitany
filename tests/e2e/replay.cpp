@@ -2131,6 +2131,129 @@ fields = [{{ to = "id", from = "/id", conv = "id" }}, {{ to = "tag", from = "/ta
         expect(mentions(gc_checks, "publishes no check-run route"));
     };
 
+    "member: a repository's people say where each role comes from; a write reads first, sends nothing it need not, and changes a pending invitation in place (gitany#33)"_test = [&] {
+        if (platform.base.empty()) skip(platform.why_not());
+        const auto dir  = platform.dir("member-repo");
+        const auto sent = [&](std::size_t from, std::string_view method) {
+            std::vector<nlohmann::json> out;
+            const auto log = platform.requests();
+            for (std::size_t i = from; i < log.size(); ++i)
+                if (log[i]["method"] == method) out.push_back(log[i]);
+            return out;
+        };
+        // the list: each role in gitany's words, with where it comes from
+        auto list = platform.github({"member", "list", "-R", "o/r", "--json"}, dir);
+        expect(fatal(e2e::succeeded(list))) << show(list);
+        std::map<std::string, std::string, std::less<>> role, source;
+        for (const auto& m : document(list)["data"]) {
+            role[m["login"].get<std::string>()]   = m["role"].get<std::string>();
+            source[m["login"].get<std::string>()] = m["source"].get<std::string>();
+        }
+        expect(eq(role["ada"], "admin") && eq(source["ada"], "org")) << "an owner's role is the organization's: " << list.out;
+        expect(eq(role["bob"], "write") && eq(source["bob"], "team:core")) << "a team that grants the role: " << list.out;
+        expect(eq(role["cy"], "write") && eq(source["cy"], "team:core")) << list.out;
+        expect(eq(role["dee"], "triage") && eq(source["dee"], "direct")) << list.out;
+        // the same role: unchanged, and nothing is written
+        auto from = platform.requests().size();
+        auto same = platform.github({"member", "add", "dee", "--role", "triage", "-R", "o/r", "--json"}, dir);
+        expect(fatal(e2e::succeeded(same))) << show(same);
+        expect(eq(document(same)["data"]["action"], "unchanged")) << same.out;
+        expect(eq(sent(from, "PUT").size(), std::size_t{0})) << "a write that changes nothing is not sent";
+        // another role, with --on-exists fail: a conflict (8), nothing written
+        from = platform.requests().size();
+        auto fail = platform.github({"member", "add", "dee", "--role", "write", "--on-exists", "fail", "-R", "o/r", "--json"}, dir);
+        expect(fatal(e2e::exited(fail, 8))) << show(fail);
+        expect(eq(sent(from, "PUT").size(), std::size_t{0}));
+        // a person without access: invited, with the platform's word for the role
+        from = platform.requests().size();
+        auto invite = platform.github({"member", "add", "erin", "--role", "write", "-R", "o/r", "--json"}, dir);
+        expect(fatal(e2e::succeeded(invite))) << show(invite);
+        expect(eq(document(invite)["data"]["action"], "invited")) << invite.out;
+        expect(eq(document(invite)["data"]["state"], "pending")) << invite.out;
+        const auto puts = sent(from, "PUT");
+        expect(fatal(eq(puts.size(), std::size_t{1}))) << invite.out;
+        expect(eq(puts[0]["json"]["permission"], "push")) << "write is github's push: " << puts[0].dump();
+        // the pending invitation's role changes in place: its PATCH, never a second invitation
+        from = platform.requests().size();
+        auto change = platform.github({"member", "add", "erin", "--role", "maintain", "-R", "o/r", "--json"}, dir);
+        expect(fatal(e2e::succeeded(change))) << show(change);
+        expect(eq(document(change)["data"]["action"], "updated")) << change.out;
+        expect(eq(sent(from, "PUT").size(), std::size_t{0})) << change.out;
+        const auto patches = sent(from, "PATCH");
+        expect(fatal(eq(patches.size(), std::size_t{1}))) << change.out;
+        expect(eq(patches[0]["json"]["permissions"], "maintain")) << patches[0].dump();
+        // not a member until the invitation is answered: 7, naming it
+        auto get = platform.github({"member", "get", "erin", "-R", "o/r", "--json"}, dir);
+        expect(fatal(e2e::exited(get, 7))) << show(get);
+        expect(mentions(get, "an invitation to erin is pending")) << show(get);
+        // a role through a team: inherited, nothing removed, and where to remove it
+        from = platform.requests().size();
+        auto inherited = platform.github({"member", "remove", "bob", "-R", "o/r", "--yes", "--json"}, dir);
+        expect(fatal(e2e::succeeded(inherited))) << show(inherited);
+        expect(eq(document(inherited)["data"]["action"], "inherited")) << inherited.out;
+        expect(eq(sent(from, "DELETE").size(), std::size_t{0})) << inherited.out;
+        expect(mentions(inherited, "--team o/core")) << show(inherited);
+        // a direct grant: removed; once more: absent (the platform answers 204 either way)
+        auto removed = platform.github({"member", "remove", "dee", "-R", "o/r", "--yes", "--json"}, dir);
+        expect(fatal(e2e::succeeded(removed))) << show(removed);
+        expect(eq(document(removed)["data"]["action"], "removed")) << removed.out;
+        auto absent = platform.github({"member", "remove", "dee", "-R", "o/r", "--yes", "--json"}, dir);
+        expect(fatal(e2e::succeeded(absent))) << show(absent);
+        expect(eq(document(absent)["data"]["action"], "absent")) << absent.out;
+        // the invitation: listed with its role, cancelled by its id
+        auto invitations = platform.github({"member", "invitations", "-R", "o/r", "--json"}, dir);
+        expect(fatal(e2e::succeeded(invitations))) << show(invitations);
+        std::string id;
+        for (const auto& i : document(invitations)["data"])
+            if (i["login"] == "erin") {
+                expect(eq(i["role"], "maintain")) << invitations.out;
+                id = i["id"].get<std::string>();
+            }
+        expect(fatal(!id.empty())) << invitations.out;
+        auto cancel = platform.github({"member", "cancel-invitation", id, "-R", "o/r", "--yes", "--json"}, dir);
+        expect(fatal(e2e::succeeded(cancel))) << show(cancel);
+        expect(eq(document(cancel)["data"]["action"], "cancelled")) << cancel.out;
+    };
+
+    "member: an organization's owners are read apart; a team's add of someone outside invites them; an organization's write without admin:org is the platform's refusal (gitany#33)"_test = [&] {
+        if (platform.base.empty()) skip(platform.why_not());
+        const auto dir = platform.dir("member-org");
+        auto org = platform.github({"member", "list", "--org", "o", "--json"}, dir);
+        expect(fatal(e2e::succeeded(org))) << show(org);
+        std::map<std::string, std::string, std::less<>> role;
+        for (const auto& m : document(org)["data"]) role[m["login"].get<std::string>()] = m["role"].get<std::string>();
+        expect(eq(role["ada"], "owner") && eq(role["bob"], "member")) << org.out;
+        auto team = platform.github({"member", "list", "--team", "o/core", "--json"}, dir);
+        expect(fatal(e2e::succeeded(team))) << show(team);
+        role.clear();
+        for (const auto& m : document(team)["data"]) role[m["login"].get<std::string>()] = m["role"].get<std::string>();
+        expect(eq(role["cy"], "maintainer") && eq(role["bob"], "member")) << team.out;
+        // someone outside the organization added to a team: invited, pending until they answer
+        auto fay = platform.github({"member", "add", "fay", "--role", "member", "--team", "o/core", "--json"}, dir);
+        expect(fatal(e2e::succeeded(fay))) << show(fay);
+        expect(eq(document(fay)["data"]["action"], "invited")) << fay.out;
+        expect(eq(document(fay)["data"]["state"], "pending")) << fay.out;
+        // removed while pending: the team's membership goes, the organization's invitation stays (said)
+        auto gone = platform.github({"member", "remove", "fay", "--team", "o/core", "--yes", "--json"}, dir);
+        expect(fatal(e2e::succeeded(gone))) << show(gone);
+        expect(eq(document(gone)["data"]["action"], "uninvited")) << gone.out;
+        expect(mentions(gone, "the organization's invitation to fay stays")) << show(gone);
+        // an organization's write needs admin:org: without it, the platform's refusal (5)
+        auto refused = platform.github({"member", "add", "gus", "--role", "owner", "--org", "o", "--json"}, dir);
+        expect(fatal(e2e::exited(refused, 5))) << show(refused);
+        // with it: owner is github's admin, and a person outside is invited
+        const auto from  = platform.requests().size();
+        auto       owner = platform.github({"member", "add", "gus", "--role", "owner", "--org", "o", "--json"}, dir,
+                                           {{"GITANY_TOKEN_GITHUB", "ADMIN" + std::string(27, 'A')}});
+        expect(fatal(e2e::succeeded(owner))) << show(owner);
+        expect(eq(document(owner)["data"]["action"], "invited")) << owner.out;
+        nlohmann::json put;
+        for (const auto& q : platform.requests())
+            if (q["method"] == "PUT" && q["path"].get<std::string>().ends_with("/orgs/o/memberships/gus")) put = q;
+        expect(fatal(put.contains("json"))) << "the write was logged after request " << from;
+        expect(eq(put["json"]["role"], "admin")) << "owner is github's admin: " << put.dump();
+    };
+
     "every verb with an op rehearses without a request, and every option it declares either changes the plan or is refused by name (table-driven over the catalog)"_test = [&] {
         if (platform.base.empty()) skip(platform.why_not());
         const auto dir = platform.dir("catalog");
@@ -2180,6 +2303,7 @@ fields = [{{ to = "id", from = "/id", conv = "id" }}, {{ to = "tag", from = "/ta
             if (name == "labels") return "a,b";
             if (name == "ref") return "main";
             if (name == "org") return "guard-org";
+            if (name == "team") return "guard-org/core"; // org/slug
             if (name == "state") return "closed";
             if (name == "head") return "dev";
             if (name == "base") return "main";

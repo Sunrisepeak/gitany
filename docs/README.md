@@ -2,8 +2,8 @@
 
 **English** | [简体中文](README.zh-CN.md)
 
-gitany is one static CLI for releases, assets, issues, pull requests and CI runs on GitHub, GitLab, Gitee and
-GitCode — or any git platform described in one TOML file. The [README](../README.md) installs it and adds a
+gitany is one static CLI for releases, assets, issues, pull requests, CI runs and members on GitHub, GitLab, Gitee
+and GitCode — or any git platform described in one TOML file. The [README](../README.md) installs it and adds a
 first token; this page says where each kind of answer is.
 
 | To know | Read |

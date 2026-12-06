@@ -54,7 +54,7 @@ gitany 打印的每一条回答都是一个文档,在每个平台上都一样。
 | 5 | remote / timeout | 平台出错、连接失败,或时限触发(`kind: "timeout"`:`[http] timeout` 的空闲时限,或命令的 `--timeout`) |
 | 6 | verify | 读到的 asset 字节与摘要不符,或文件的字节不是平台所说的那个 blob;下载失败是 5 或 7,不是 6 |
 | 7 | not found | |
-| 8 | conflict | 确保式创建的存在拒绝;同名而字节不同的 asset(加 `--replace`);草稿、头已移动或不能合并的 PR(`blocked` 与 `behind` 可用 `--admin` 放行,由平台裁决);过期的 `--expect-sha` |
+| 8 | conflict | 确保式创建的存在拒绝;`member add --on-exists fail` 遇到已是另一个角色的成员;同名而字节不同的 asset(加 `--replace`);草稿、头已移动或不能合并的 PR(`blocked` 与 `behind` 可用 `--admin` 放行,由平台裁决);过期的 `--expect-sha` |
 
 ## 安全边界
 

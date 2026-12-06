@@ -63,7 +63,7 @@ becomes a class.
 | 5 | remote / timeout | the platform errored, the connection failed, or a time bound fired (`kind: "timeout"`: the idle bound of `[http] timeout`, or the command's `--timeout`) |
 | 6 | verify | the bytes read for an asset do not match its digest, or a file's bytes are not the blob the platform named; a download that fails is 5 or 7, never 6 |
 | 7 | not found | |
-| 8 | conflict | the exists-refusal of an ensured create; an asset with the same name and different bytes (add `--replace`); a pull request that is a draft, moved its head, or cannot merge (`blocked` and `behind` pass with `--admin`, and the platform decides); a stale `--expect-sha` |
+| 8 | conflict | the exists-refusal of an ensured create; a member with another role under `member add --on-exists fail`; an asset with the same name and different bytes (add `--replace`); a pull request that is a draft, moved its head, or cannot merge (`blocked` and `behind` pass with `--admin`, and the platform decides); a stale `--expect-sha` |
 
 ## The security boundary
 

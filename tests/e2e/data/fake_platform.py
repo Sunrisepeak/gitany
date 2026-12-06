@@ -119,6 +119,178 @@ def contents(handler, prefix, path, method, base):
                            {"content": {"path": name, "sha": None if prefix == "gitcode" else blob_id(data)},
                             "commit": {"sha": "c0ffee%034d" % len(FILES)}})
     return True
+# The people of o/r, organization o and team o/core on github's shape (gitany#33, measured
+# 2026-12-06 on scratch repositories and a scratch team): ada owns the organization (admin of
+# every repository), bob and cy are in core (which grants push on o/r), dee is a direct
+# collaborator. A repository's PUT invites a person without access (201) and answers 204 for a
+# collaborator; a pending invitation's role changes through its PATCH; a DELETE answers 204
+# whether or not the person was one. An organization's writes need admin:org: a token that does
+# not start with ADMIN is answered 403.
+PEOPLE = {"owners": {"ada"}, "org": {"ada", "bob", "cy", "dee"}, "direct": {"dee": "triage"},
+          "team": {"bob": "member", "cy": "maintainer"}, "team_grant": "push",
+          "repo_invitations": {}, "org_invitations": {}, "next": 7001}
+ROLE_OF = {"pull": "read", "triage": "triage", "push": "write", "maintain": "maintain", "admin": "admin"}
+RANKS = ["read", "triage", "write", "maintain", "admin"]
+
+
+def person(login):
+    return {"login": login, "id": 100 + sum(map(ord, login))}
+
+
+def repo_role(login):
+    """The role a person has on o/r, the strongest of their grants; None when they have none."""
+    roles = []
+    if login in PEOPLE["owners"]:
+        roles.append("admin")
+    if login in PEOPLE["direct"]:
+        roles.append(PEOPLE["direct"][login])
+    if login in PEOPLE["team"] and login in PEOPLE["org"]:  # a pending team membership grants nothing yet
+        roles.append(ROLE_OF[PEOPLE["team_grant"]])
+    return max(roles, key=RANKS.index) if roles else None
+
+
+def collaborator(login):
+    role = repo_role(login)
+    legacy = {"maintain": "write", "triage": "read"}.get(role, role)
+    return dict(person(login), role_name=role, permission=legacy)
+
+
+def repo_invitation(i):
+    return {"id": i["id"], "invitee": person(i["login"]), "inviter": person("ada"), "permissions": i["permissions"],
+            "created_at": "2026-12-06T08:00:00Z", "expired": False}
+
+
+def org_invitation(i):
+    return {"id": i["id"], "login": i["login"], "role": i["role"], "inviter": person("ada"), "created_at": "2026-12-06T08:00:00Z",
+            "team_count": i.get("teams", 0)}
+
+
+def people(handler, api, method, query):
+    """GitHub's people routes for o/r, o and o/core; False when the path is not one."""
+    body = handler.json_body or {}
+    admin = handler.token().startswith("ADMIN")
+    with LOCK:
+        m = re.match(r"/repos/o/r/collaborators(?:/([^/]+)(/permission)?)?$", api)
+        if m:
+            login, permission = m.group(1), m.group(2)
+            if login is None and method == "GET":
+                direct = "affiliation=direct" in query
+                logins = sorted(PEOPLE["direct"]) if direct else sorted(l for l in PEOPLE["org"] | set(PEOPLE["direct"]) if repo_role(l))
+                handler.json_reply(200, [collaborator(l) for l in logins])
+            elif permission and method == "GET":
+                pending = any(i["login"] == login for i in PEOPLE["repo_invitations"].values())
+                role = repo_role(login) or ("none" if pending else "read")  # read for anyone, none while invited (measured)
+                handler.json_reply(200, {"permission": {"maintain": "write", "triage": "read"}.get(role, role), "role_name": role, "user": person(login)})
+            elif method == "GET":
+                handler.reply(204, b"") if repo_role(login) else handler.json_reply(404, {"message": "Not Found"})
+            elif method == "PUT":
+                word = body.get("permission", "push")
+                if word not in ROLE_OF:
+                    handler.json_reply(422, {"message": "Validation Failed", "errors": [{"field": "permission", "code": "invalid"}]})
+                elif repo_role(login):
+                    PEOPLE["direct"][login] = ROLE_OF[word]
+                    handler.reply(204, b"")
+                else:
+                    pending = [i for i in PEOPLE["repo_invitations"].values() if i["login"] == login]
+                    if pending:  # another PUT answers the invitation unchanged
+                        handler.json_reply(201, repo_invitation(pending[0]))
+                    else:
+                        i = {"id": PEOPLE["next"], "login": login, "permissions": ROLE_OF[word]}
+                        PEOPLE["next"] += 1
+                        PEOPLE["repo_invitations"][i["id"]] = i
+                        handler.json_reply(201, repo_invitation(i))
+            elif method == "DELETE":
+                PEOPLE["direct"].pop(login, None)
+                handler.reply(204, b"")
+            else:
+                return False
+            return True
+        m = re.match(r"/repos/o/r/invitations(?:/(\d+))?$", api)
+        if m:
+            i = PEOPLE["repo_invitations"].get(int(m.group(1))) if m.group(1) else None
+            if m.group(1) is None and method == "GET":
+                handler.json_reply(200, [repo_invitation(i) for i in PEOPLE["repo_invitations"].values()])
+            elif i is None:
+                handler.json_reply(404, {"message": "Not Found"})
+            elif method == "PATCH":
+                i["permissions"] = body.get("permissions", i["permissions"])
+                handler.json_reply(200, repo_invitation(i))
+            elif method == "DELETE":
+                del PEOPLE["repo_invitations"][i["id"]]
+                handler.reply(204, b"")
+            else:
+                return False
+            return True
+        if api == "/repos/o/r/teams" and method == "GET":
+            handler.json_reply(200, [{"slug": "core", "name": "Core", "permission": PEOPLE["team_grant"]}])
+            return True
+        m = re.match(r"/orgs/o/teams/core/(members|memberships/([^/]+)|invitations)$", api)
+        if m:
+            login = m.group(2)
+            if m.group(1) == "members" and method == "GET":
+                handler.json_reply(200, [dict(person(l), role=r) for l, r in sorted(PEOPLE["team"].items())])
+            elif m.group(1) == "invitations" and method == "GET":
+                handler.json_reply(200, [org_invitation(i) for i in PEOPLE["org_invitations"].values() if i.get("teams")])
+            elif login and method == "GET":
+                if login in PEOPLE["team"]:
+                    state = "active" if login in PEOPLE["org"] else "pending"
+                    handler.json_reply(200, {"role": PEOPLE["team"][login], "state": state})
+                else:
+                    handler.json_reply(404, {"message": "Not Found"})
+            elif login and method == "PUT":
+                PEOPLE["team"][login] = body.get("role", "member")
+                state = "active"
+                if login not in PEOPLE["org"]:  # someone outside the organization: its invitation (team_count 1)
+                    state = "pending"
+                    if not any(i["login"] == login for i in PEOPLE["org_invitations"].values()):
+                        PEOPLE["org_invitations"][PEOPLE["next"]] = {"id": PEOPLE["next"], "login": login, "role": "direct_member", "teams": 1}
+                        PEOPLE["next"] += 1
+                handler.json_reply(200, {"role": PEOPLE["team"][login], "state": state})
+            elif login and method == "DELETE":
+                PEOPLE["team"].pop(login, None)  # the organization's invitation stays (measured)
+                handler.reply(204, b"")
+            else:
+                return False
+            return True
+        m = re.match(r"/orgs/o/(members|memberships/([^/]+)|invitations(?:/(\d+))?)$", api)
+        if m:
+            login = m.group(2)
+            if m.group(1) == "members" and method == "GET":
+                logins = PEOPLE["owners"] if "role=admin" in query else PEOPLE["org"]
+                handler.json_reply(200, [person(l) for l in sorted(logins)])  # no role: one role at a time (measured)
+            elif m.group(1).startswith("invitations") and method == "GET" and m.group(3) is None:
+                handler.json_reply(200, [org_invitation(i) for i in PEOPLE["org_invitations"].values()])
+            elif login and method == "GET":
+                if login in PEOPLE["org"]:
+                    handler.json_reply(200, {"role": "admin" if login in PEOPLE["owners"] else "member", "state": "active", "user": person(login)})
+                else:
+                    handler.json_reply(404, {"message": "Not Found"})
+            elif method in ("PUT", "DELETE") and not admin:
+                handler.json_reply(403, {"message": "You must be an admin to add or update an organization membership."})
+            elif login and method == "PUT":
+                role = body.get("role", "member")
+                if login in PEOPLE["org"]:
+                    (PEOPLE["owners"].add if role == "admin" else PEOPLE["owners"].discard)(login)
+                    handler.json_reply(200, {"role": role, "state": "active", "user": person(login)})
+                else:
+                    PEOPLE["org_invitations"][PEOPLE["next"]] = {"id": PEOPLE["next"], "login": login, "role": "admin" if role == "admin" else "direct_member"}
+                    PEOPLE["next"] += 1
+                    handler.json_reply(200, {"role": role, "state": "pending", "user": person(login)})
+            elif login and method == "DELETE":
+                PEOPLE["org"].discard(login)
+                PEOPLE["owners"].discard(login)
+                handler.reply(204, b"")
+            elif m.group(3) and method == "DELETE":
+                if PEOPLE["org_invitations"].pop(int(m.group(3)), None) is None:
+                    handler.json_reply(404, {"message": "Not Found"})
+                else:
+                    handler.reply(204, b"")
+            else:
+                return False
+            return True
+    return False
+
+
 PR_READS = {}  # github pull request number -> how many times it was read (a lazy verdict settles on a later read)
 RATE_LIMITED = set()  # tokens that got a 429, for a case to count them
 LINKS = []  # gitlab: the release links made in this run — the list starts empty
@@ -595,6 +767,8 @@ class Handler(BaseHTTPRequestHandler):
     def github(self, path, method, base, query=""):
         api = path[len("/api/v3"):]
         if contents(self, "github", api, method, base):
+            return
+        if people(self, api, method, query):
             return
         h = {"X-RateLimit-Remaining": "4321", "X-RateLimit-Limit": "5000", "X-RateLimit-Reset": str(int(time.time()) + 1800)}
         # POISON: a platform answer naming another host in a spelling two readers take

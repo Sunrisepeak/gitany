@@ -2515,4 +2515,558 @@ Result<std::string> run_step(net::Transport& t, const backend::Backend& b, const
     return detail::verify_with_retry(t, b, token, step, "sha256 mismatch");
 }
 
+// --- members (gitany#33) ----------------------------------------------------------------------
+//
+// The people of a repository (-R), an organization (--org) or a team (--team org/slug), with one
+// role vocabulary: a repository's read | triage | write | maintain | admin, an organization's
+// member | owner, a team's member | maintainer. The rows choose by the variables `team` and `org`
+// (a team's rows first, then an organization's, then the repository's) and map gitany's word to
+// the platform's; the flows read before they write and say where a role comes from. Measured on
+// GitHub 2026-12-06 (a scratch repository of an account and of an organization, a scratch team).
+
+namespace members {
+
+inline constexpr std::string_view repo_roles[]{"read", "triage", "write", "maintain", "admin"};
+inline constexpr std::string_view org_roles[]{"member", "owner"};
+inline constexpr std::string_view team_roles[]{"member", "maintainer"};
+
+inline std::string_view scope_of(const Vars& v) {
+    if (!backend::var(v, "team").empty()) return "team";
+    if (!backend::var(v, "org").empty()) return "org";
+    return "repo";
+}
+
+inline std::span<const std::string_view> roles_of(std::string_view scope) {
+    if (scope == "team") return team_roles;
+    if (scope == "org") return org_roles;
+    return repo_roles;
+}
+
+inline std::string joined(std::span<const std::string_view> words) {
+    std::string out;
+    for (const auto w : words) out += (out.empty() ? "" : "|") + std::string(w);
+    return out;
+}
+
+inline std::string folded(std::string_view text) {
+    std::string out(text);
+    std::ranges::transform(out, out.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return out;
+}
+
+inline std::string text_of(const nlohmann::json& j, std::string_view key) {
+    const auto it = j.find(key);
+    return it != j.end() && it->is_string() ? it->get<std::string>() : std::string();
+}
+
+// How the scope is named back to a person: `-R o/r`, `--org o`, `--team o/s`.
+inline std::string scope_flag(const Vars& v) {
+    const auto scope = scope_of(v);
+    if (scope == "team") return std::format("--team {}/{}", backend::var(v, "owner"), backend::var(v, "team"));
+    if (scope == "org") return std::format("--org {}", backend::var(v, "owner"));
+    return std::format("-R {}/{}", backend::var(v, "owner"), backend::var(v, "repo"));
+}
+
+// What the scope names: o/r, o, o/slug.
+inline std::string target_of(const Vars& v) {
+    const auto scope = scope_of(v);
+    if (scope == "team") return std::format("{}/{}", backend::var(v, "owner"), backend::var(v, "team"));
+    if (scope == "org") return std::string(backend::var(v, "owner"));
+    return std::format("{}/{}", backend::var(v, "owner"), backend::var(v, "repo"));
+}
+
+inline bool supported(const backend::Backend& b, backend::Op op, const Vars& v) {
+    return b.support_of(op).first == backend::Support::supported && b.row(op, v) != nullptr;
+}
+
+// The platform serves the op in this scope: a row, else its declared reason, before any request.
+inline Result<std::monostate> serves(const backend::Backend& b, backend::Op op, const Vars& v) {
+    if (auto ok = need(b, op); !ok) return std::unexpected(ok.error());
+    const auto scope = scope_of(v);
+    if (scope != "repo")
+        if (const auto* d = b.values_of(op, scope); d && d->values.empty())
+            return std::unexpected(Error{ErrCode::Usage, std::format("{} carries no --{} for {}: {}", b.id(), scope, backend::to_string(op), d->reason),
+                                         std::format("drop --{}, or do it from the platform's web UI", scope)});
+    if (!b.row(op, v))
+        return std::unexpected(Error{ErrCode::Unsupported,
+                                     std::format("{} has no {} rows for {}", b.id(), scope == "repo" ? "repository" : scope, backend::to_string(op)),
+                                     std::format("gitany platforms show {}", b.id())});
+    return std::monostate{};
+}
+
+// Where each person's role in a repository comes from, where the platform says it through other
+// reads (github: the direct collaborators, then the repository's teams and theirs, the strongest
+// grant first; the rest is the organization's, its owners and its base permission). nullopt: the
+// platform says nothing of it, and `source` stays the row's.
+inline bool reads_sources(const backend::Backend& b, const Vars& vars) {
+    const auto* row = b.row(backend::Op::member_list, vars);
+    return row && row_reads(*row, "affiliation") && supported(b, backend::Op::member_teams, vars);
+}
+
+inline std::optional<std::map<std::string, std::string>> repo_sources(net::Transport& t, const backend::Backend& b, const auth::ResolvedToken& token,
+                                                                      const Vars& vars, std::vector<backend::Request>& requests,
+                                                                      std::vector<std::string>& degradations) {
+    if (!reads_sources(b, vars)) return std::nullopt;
+    std::map<std::string, std::string> out;
+    Vars direct = vars;
+    direct["affiliation"] = "direct";
+    auto d = run_op(t, b, token, backend::Op::member_list, direct, Page{0, 1, 100});
+    if (!d) {
+        degradations.push_back("source: the direct grants could not be read (" + d.error().message + "); source is null");
+        return std::nullopt;
+    }
+    requests.insert(requests.end(), d->requests.begin(), d->requests.end());
+    for (const auto& m : d->data) out[folded(text_of(m, "login"))] = "direct";
+    auto teams = run_op(t, b, token, backend::Op::member_teams, vars, Page{0, 1, 100});
+    if (!teams) {
+        // an account's repository has no teams (github answers 404): every other grant is the owner's
+        if (teams.error().code == ErrCode::NotFound) return out;
+        degradations.push_back("source: the repository's teams could not be read (" + teams.error().message + "); a role through a team reads org");
+        return out;
+    }
+    requests.insert(requests.end(), teams->requests.begin(), teams->requests.end());
+    static constexpr std::string_view strength[]{"admin", "maintain", "push", "write", "triage", "pull", "read"};
+    const auto rank = [](std::string_view word) {
+        const auto it = std::ranges::find(strength, word);
+        return static_cast<std::size_t>(it - std::ranges::begin(strength));
+    };
+    std::vector<nlohmann::json> ordered(teams->data.begin(), teams->data.end());
+    std::ranges::stable_sort(ordered, {}, [&](const nlohmann::json& team) { return rank(text_of(team, "permission")); });
+    for (const auto& team : ordered) {
+        const auto slug = text_of(team, "slug");
+        if (slug.empty()) continue;
+        Vars tv{{"owner", std::string(backend::var(vars, "owner"))}, {"team", slug}};
+        auto people = run_op(t, b, token, backend::Op::member_list, tv, Page{0, 1, 100});
+        if (!people) {
+            degradations.push_back(std::format("source: team {}'s members could not be read ({})", slug, people.error().message));
+            continue;
+        }
+        requests.insert(requests.end(), people->requests.begin(), people->requests.end());
+        // the team and the role it grants here: a stronger role than any team's is the organization's
+        const auto grants = backend::convert(team.contains("permission") ? team["permission"] : nlohmann::json(), backend::Conv::repo_role);
+        for (const auto& m : people->data)
+            out.try_emplace(folded(text_of(m, "login")), std::format("team:{}={}", slug, grants.is_string() ? grants.get<std::string>() : std::string()));
+    }
+    return out;
+}
+
+// A role's strength in a repository: read < triage < write < maintain < admin.
+inline std::size_t strength_of(std::string_view role) {
+    const auto it = std::ranges::find(repo_roles, role);
+    return static_cast<std::size_t>(it - std::ranges::begin(repo_roles));
+}
+
+// One person as a list shows them: the row's record with what the flow knows filled in.
+inline void complete(nlohmann::json& m, std::string_view scope, const std::optional<std::map<std::string, std::string>>& sources) {
+    if (m["state"].is_null()) m["state"] = "active";
+    if (!m["source"].is_null()) return;
+    if (scope != "repo") m["source"] = "direct";
+    else if (sources) {
+        const auto it = sources->find(folded(text_of(m, "login")));
+        m["source"] = std::string("org"); // the owners and the organization's base permission
+        if (it == sources->end()) return;
+        if (it->second == "direct") {
+            m["source"] = "direct";
+            return;
+        }
+        // a team names the role only when the team grants it (an owner in a team is the organization's admin)
+        const auto eq    = it->second.find('=');
+        const auto grant = it->second.substr(eq + 1);
+        const auto role  = text_of(m, "role");
+        if (role.empty() || grant.empty() || strength_of(grant) >= strength_of(role)) m["source"] = it->second.substr(0, eq);
+    }
+}
+
+// One request of a dry run, with what it is for and, where it depends on an answer, when it is sent.
+inline void plan_one(const backend::Backend& b, backend::Op op, Vars v, OpResult& out, std::string purpose, std::string when = {}) {
+    v.try_emplace("limit", "100");
+    v.try_emplace("page", "1");
+    if (auto r = plan(b, op, v)) {
+        r->purpose = std::move(purpose);
+        r->when    = std::move(when);
+        out.requests.push_back(std::move(*r));
+    }
+}
+
+// A dry run's reads of one person, as `current` makes them: the check where the platform has
+// one, the record (or the list that names them), and a repository's pending invitation.
+inline void plan_current(const backend::Backend& b, const Vars& vars, OpResult& out) {
+    const auto user  = std::string(backend::var(vars, "user"));
+    const bool check = scope_of(vars) == "repo" && supported(b, backend::Op::member_check, vars);
+    if (check) plan_one(b, backend::Op::member_check, vars, out, std::format("whether {} is a collaborator", user));
+    if (supported(b, backend::Op::member_get, vars))
+        plan_one(b, backend::Op::member_get, vars, out, std::format("{}'s role and state now", user), check ? std::format("when {} is one", user) : std::string());
+    else plan_one(b, backend::Op::member_list, vars, out, std::format("{}'s role and state now, from the list", user));
+    if (scope_of(vars) == "repo" && reads_sources(b, vars))
+        plan_one(b, backend::Op::member_teams, vars, out, "where the role comes from: the repository's teams, then each team's members",
+                 std::format("when {} is one", user));
+    if (scope_of(vars) == "repo" && supported(b, backend::Op::member_invitations, vars))
+        plan_one(b, backend::Op::member_invitations, vars, out, std::format("an invitation to {} still pending", user), std::format("when {} is not one", user));
+}
+
+// What a person is now, read before a write and for a get: a member (active, or a membership
+// still pending), or not one, with an invitation of the repository's not yet answered.
+struct Current {
+    bool           member = false;
+    nlohmann::json record;
+    nlohmann::json invitation; // null: none pending
+};
+
+inline Result<Current> current(net::Transport& t, const backend::Backend& b, const auth::ResolvedToken& token, const Vars& vars,
+                               std::vector<backend::Request>& requests, std::vector<std::string>& degradations) {
+    Current     c;
+    const auto  scope = scope_of(vars);
+    const auto  user  = std::string(backend::var(vars, "user"));
+    bool        absent = false;
+    // A repository's collaborator is checked first where the platform has the check: github's
+    // permission route answers `read` for anyone on a public repository, and `none` while an
+    // invitation is pending.
+    if (scope == "repo" && supported(b, backend::Op::member_check, vars)) {
+        auto chk = plan(b, backend::Op::member_check, vars);
+        if (!chk) return std::unexpected(chk.error());
+        requests.push_back(*chk);
+        auto r = detail::checked(net::send_authed(t, token, *chk));
+        if (!r) {
+            if (r.error().code != ErrCode::NotFound) return std::unexpected(r.error());
+            absent = true;
+        }
+    }
+    if (!absent) {
+        if (supported(b, backend::Op::member_get, vars)) {
+            auto got = run_op(t, b, token, backend::Op::member_get, vars, Page{1, 1, 1});
+            if (!got) {
+                if (got.error().code != ErrCode::NotFound) return std::unexpected(got.error());
+            } else {
+                requests.insert(requests.end(), got->requests.begin(), got->requests.end());
+                c.record = std::move(got->data);
+                c.member = true;
+            }
+        } else {
+            // the platform names one person only through its list (gitcode's organization)
+            auto listed = run_op(t, b, token, backend::Op::member_list, vars, Page{0, 1, 100});
+            if (!listed) return std::unexpected(listed.error());
+            requests.insert(requests.end(), listed->requests.begin(), listed->requests.end());
+            for (auto& m : listed->data)
+                if (folded(text_of(m, "login")) == folded(user)) {
+                    c.record = m;
+                    c.member = true;
+                }
+        }
+    }
+    if (c.member) {
+        if (!c.record.is_object()) c.record = nlohmann::json::object();
+        if (text_of(c.record, "login").empty()) c.record["login"] = user; // a team's membership names no user
+        std::optional<std::map<std::string, std::string>> sources;
+        if (scope == "repo" && c.record["source"].is_null()) sources = repo_sources(t, b, token, vars, requests, degradations);
+        complete(c.record, scope, sources);
+        return c;
+    }
+    // not a member: an invitation of the repository's not yet answered, where the platform lists them
+    if (scope == "repo" && supported(b, backend::Op::member_invitations, vars)) {
+        auto inv = run_op(t, b, token, backend::Op::member_invitations, vars, Page{0, 1, 100});
+        if (inv) {
+            requests.insert(requests.end(), inv->requests.begin(), inv->requests.end());
+            for (auto& i : inv->data)
+                if (folded(text_of(i, "login")) == folded(user)) c.invitation = i;
+        }
+    }
+    return c;
+}
+
+// The answer of a write: the status and, where the platform answers with one, the object.
+inline Result<std::pair<int, nlohmann::json>> write(net::Transport& t, const backend::Backend& b, const auth::ResolvedToken& token, backend::Op op,
+                                                    const Vars& vars, OpResult& out) {
+    auto req = plan(b, op, vars);
+    if (!req) return std::unexpected(req.error());
+    out.requests.push_back(*req);
+    auto resp = detail::checked(net::send_authed(t, token, *req));
+    if (!resp) return std::unexpected(resp.error());
+    out.http = resp->status;
+    out.last = *resp;
+    auto body = backend::parse_json(resp->body);
+    return std::pair<int, nlohmann::json>{resp->status, body.is_discarded() ? nlohmann::json() : std::move(body)};
+}
+
+} // namespace members
+
+// `member list`: the people of the scope with their roles; `source` says where each role comes from.
+Result<OpResult> member_list(net::Transport& t, const backend::Backend& b, const auth::ResolvedToken& token, Vars vars, const Page& page,
+                             bool dry_run = false) {
+    if (auto ok = members::serves(b, backend::Op::member_list, vars); !ok) return std::unexpected(ok.error());
+    const auto scope = members::scope_of(vars);
+    auto out = run_op(t, b, token, backend::Op::member_list, vars, page, dry_run);
+    if (!out) return out;
+    // An organization's list that states no role (github lists one role at a time): its owners
+    // read apart, and everyone else is a member.
+    const auto* row          = b.row(backend::Op::member_list, vars);
+    const bool  owners_apart = scope == "org" && row && row_reads(*row, "role_filter");
+    if (dry_run) {
+        Vars v = vars;
+        if (owners_apart) {
+            v["role_filter"] = "admin";
+            members::plan_one(b, backend::Op::member_list, v, *out, "the organization's owners: the list states no role");
+        }
+        if (scope == "repo" && members::reads_sources(b, vars)) {
+            v["affiliation"] = "direct";
+            members::plan_one(b, backend::Op::member_list, v, *out, "where each role comes from: the direct grants");
+            members::plan_one(b, backend::Op::member_teams, vars, *out, "where each role comes from: the repository's teams, then each team's members");
+        }
+        return out;
+    }
+    std::set<std::string> owners;
+    bool owners_read = false;
+    if (owners_apart) {
+        Vars admins = vars;
+        admins["role_filter"] = "admin";
+        auto a = run_op(t, b, token, backend::Op::member_list, admins, Page{0, 1, 100});
+        if (!a) return std::unexpected(a.error());
+        out->requests.insert(out->requests.end(), a->requests.begin(), a->requests.end());
+        for (const auto& m : a->data) owners.insert(members::folded(members::text_of(m, "login")));
+        owners_read = true;
+    }
+    std::optional<std::map<std::string, std::string>> sources;
+    if (scope == "repo") sources = members::repo_sources(t, b, token, vars, out->requests, out->degradations);
+    for (auto& m : out->data) {
+        if (owners_read && m["role"].is_null()) {
+            const bool owner = owners.contains(members::folded(members::text_of(m, "login")));
+            m["role"]        = owner ? "owner" : "member";
+            m["native_role"] = owner ? "admin" : "member";
+        }
+        members::complete(m, scope, sources);
+    }
+    return out;
+}
+
+// `member get <user>`: one person, as the list shows them; not a member is exit 7, naming an
+// invitation still pending.
+Result<OpResult> member_get(net::Transport& t, const backend::Backend& b, const auth::ResolvedToken& token, Vars vars, bool dry_run = false) {
+    if (!b.row(backend::Op::member_get, vars) || !members::supported(b, backend::Op::member_get, vars)) {
+        if (auto ok = members::serves(b, backend::Op::member_list, vars); !ok) return std::unexpected(ok.error());
+    } else if (auto ok = members::serves(b, backend::Op::member_get, vars); !ok) return std::unexpected(ok.error());
+    OpResult out;
+    const auto user = std::string(backend::var(vars, "user"));
+    if (dry_run) {
+        members::plan_current(b, vars, out);
+        return out;
+    }
+    auto cur = members::current(t, b, token, vars, out.requests, out.degradations);
+    if (!cur) return std::unexpected(cur.error());
+    if (!cur->member) {
+        std::string remedy = std::format("gitany member list {} shows who is", members::scope_flag(vars));
+        if (!cur->invitation.is_null())
+            remedy = std::format("an invitation to {} is pending (id {}): gitany member invitations {}", user, members::text_of(cur->invitation, "id"),
+                                 members::scope_flag(vars));
+        return std::unexpected(Error{ErrCode::NotFound, std::format("{} is not a member ({})", user, members::scope_flag(vars)), remedy, 404});
+    }
+    out.data = std::move(cur->record);
+    return out;
+}
+
+// `member add <user> --role R`: makes the person a member with R. Read first: the same role is
+// `unchanged`; another role is changed (`--on-exists update`, the default: the platform's own
+// write is a PUT that sets the role), left (`skip`) or refused (`fail`, exit 8); a person without
+// access is `invited` or `added`, as the platform answers. GitHub: an invitation still pending is
+// changed in place (PATCH), not sent twice; a role through a team or the organization is not the
+// direct grant's, which the answer says.
+Result<OpResult> member_add(net::Transport& t, const backend::Backend& b, const auth::ResolvedToken& token, Vars vars,
+                            std::string_view on_exists, bool dry_run = false) {
+    if (auto ok = members::serves(b, backend::Op::member_add, vars); !ok) return std::unexpected(ok.error());
+    const auto scope       = members::scope_of(vars);
+    const auto user        = std::string(backend::var(vars, "user"));
+    const auto role        = std::string(backend::var(vars, "role"));
+    const auto native_role = std::string(backend::var(vars, "native_role"));
+    const auto words       = members::roles_of(scope);
+    if (role.empty() && native_role.empty())
+        return std::unexpected(Error{ErrCode::Usage, "member add needs the role", std::format("pass --role {} (or --native-role <the platform's word>)", members::joined(words))});
+    if (!role.empty() && !native_role.empty())
+        return std::unexpected(Error{ErrCode::Usage, "--role and --native-role name the same thing", "pass one of them"});
+    if (!role.empty()) {
+        if (std::ranges::find(words, std::string_view(role)) == std::ranges::end(words))
+            return std::unexpected(Error{ErrCode::Usage, std::format("'{}' is not a{} role: {}", role, scope == "repo" ? " repository" : scope == "org" ? "n organization" : " team", members::joined(words)),
+                                         std::format("pass --role {}", members::joined(words))});
+        // a role the platform does not have is refused with its roles, never rounded to the nearest
+        if (const auto* d = b.values_of(backend::Op::member_add, "role"); d && std::ranges::find(d->values, std::string_view(role)) == d->values.end()) {
+            std::vector<std::string_view> served;
+            for (const auto w : words)
+                if (std::ranges::find(d->values, w) != d->values.end()) served.push_back(w);
+            return std::unexpected(Error{ErrCode::Unsupported, std::format("{} carries no --role for member.add with '{}': {}", b.id(), role, d->reason),
+                                         served.empty() ? std::string("pass --native-role <the platform's word>") : std::format("pass --role {}, or --native-role <the platform's word>", members::joined(served))});
+        }
+    }
+    vars["role"] = role.empty() ? native_role : role; // the row maps gitany's word; --native-role travels as it is
+    const auto same = [&](const nlohmann::json& rec) {
+        if (!role.empty()) return members::text_of(rec, "role") == role;
+        return members::folded(members::text_of(rec, "native_role")) == members::folded(native_role);
+    };
+    OpResult out;
+    nlohmann::json data{{"login", user}, {"scope", std::string(scope)}, {"target", members::target_of(vars)}, {"platform", b.id()}};
+    const std::string asked = role.empty() ? native_role : role;
+    if (dry_run) {
+        members::plan_current(b, vars, out);
+        auto w = plan(b, backend::Op::member_add, vars);
+        if (!w) return std::unexpected(w.error());
+        w->when = on_exists == "update" ? std::format("when {} has no role here, or another one", user) : std::format("when {} has no role here", user);
+        out.requests.push_back(*w);
+        return out;
+    }
+    auto cur = members::current(t, b, token, vars, out.requests, out.degradations);
+    if (!cur) return std::unexpected(cur.error());
+    const auto settle_existing = [&](const nlohmann::json& rec, std::string_view state) -> std::optional<Error> {
+        data["previous_role"] = rec.contains("role") ? rec["role"] : nlohmann::json();
+        data["native_role"]   = rec.contains("native_role") ? rec["native_role"] : nlohmann::json();
+        data["state"]         = std::string(state);
+        if (same(rec)) {
+            data["action"] = "unchanged";
+            data["role"]   = rec.contains("role") ? rec["role"] : nlohmann::json(asked);
+            return std::nullopt;
+        }
+        if (on_exists == "skip") {
+            data["action"] = "skipped";
+            data["role"]   = rec.contains("role") ? rec["role"] : nlohmann::json();
+            return std::nullopt;
+        }
+        if (on_exists == "fail") {
+            auto was = members::text_of(rec, "role");
+            if (was.empty()) was = members::text_of(rec, "native_role");
+            if (was.empty()) was = "another role";
+            return Error{ErrCode::Conflict, std::format("{} is {} as {}", user, state == "pending" ? "invited" : "a member", was),
+                         std::format("--on-exists update makes the role {}; --on-exists skip leaves it", asked)};
+        }
+        return std::nullopt;
+    };
+    if (cur->member) {
+        if (auto refused = settle_existing(cur->record, members::text_of(cur->record, "state").empty() ? "active" : members::text_of(cur->record, "state")))
+            return std::unexpected(*refused);
+        if (data.contains("action")) {
+            out.data = std::move(data);
+            return out;
+        }
+        auto w = members::write(t, b, token, backend::Op::member_add, vars, out);
+        if (!w) return std::unexpected(w.error());
+        data["action"] = "updated";
+        data["role"]   = role.empty() ? nlohmann::json() : nlohmann::json(role);
+        data["native_role"] = role.empty() ? nlohmann::json(native_role) : nlohmann::json();
+        // a repository's role that also comes from a team or the organization stays the stronger of the two
+        const auto source = members::text_of(cur->record, "source");
+        if (scope == "repo" && !source.empty() && source != "direct")
+            out.degradations.push_back(std::format("{}'s role also comes from {}: the direct grant is now {}, the effective role is the stronger of the two",
+                                                   user, source, asked));
+        if (w->second.is_object() && w->second.contains("state")) data["state"] = w->second["state"];
+        out.data = std::move(data);
+        return out;
+    }
+    if (!cur->invitation.is_null()) {
+        if (auto refused = settle_existing(cur->invitation, "pending")) return std::unexpected(*refused);
+        data["invitation"] = cur->invitation.value("id", nlohmann::json());
+        if (data.contains("action")) {
+            out.data = std::move(data);
+            return out;
+        }
+        Vars changed = vars;
+        changed["invitation"] = members::text_of(cur->invitation, "id");
+        if (!b.row(backend::Op::member_add, changed) || !core::row_reads(*b.row(backend::Op::member_add, changed), "invitation"))
+            return std::unexpected(Error{ErrCode::Unsupported, std::format("{} changes no pending invitation", b.id()),
+                                         std::format("gitany member cancel-invitation {} {}, then add again", members::text_of(cur->invitation, "id"), members::scope_flag(vars))});
+        auto w = members::write(t, b, token, backend::Op::member_add, changed, out);
+        if (!w) return std::unexpected(w.error());
+        data["action"] = "updated";
+        data["role"]   = role.empty() ? nlohmann::json() : nlohmann::json(role);
+        out.data = std::move(data);
+        return out;
+    }
+    auto w = members::write(t, b, token, backend::Op::member_add, vars, out);
+    if (!w) {
+        auto e = w.error();
+        // a refusal the platform explains by the repository rather than the request (Backend::member_write_note)
+        if (scope == "repo" && e.http == 422)
+            if (const auto note = b.member_write_note(); !note.empty()) e.remedy = std::format("{}: {}", b.id(), note);
+        return std::unexpected(e);
+    }
+    const auto& [status, answer] = *w;
+    const auto state = answer.is_object() ? members::text_of(answer, "state") : std::string();
+    const bool invited = status == 201 || state == "pending";
+    data["action"]      = invited ? "invited" : "added";
+    data["state"]       = invited ? "pending" : "active";
+    data["role"]        = role.empty() ? nlohmann::json() : nlohmann::json(role);
+    data["native_role"] = role.empty() ? nlohmann::json(native_role) : nlohmann::json();
+    if (status == 201 && answer.is_object() && answer.contains("id")) data["invitation"] = backend::convert(answer["id"], backend::Conv::id); // ids are strings
+    out.data = std::move(data);
+    return out;
+}
+
+// `member remove <user>`: the person's own grant goes. Read first: a person who is not a member
+// is `absent` (an invitation still pending is named); a repository's role that comes from a team
+// or the organization is `inherited`, said with where to remove it, and nothing is sent.
+Result<OpResult> member_remove(net::Transport& t, const backend::Backend& b, const auth::ResolvedToken& token, Vars vars, bool dry_run = false) {
+    if (auto ok = members::serves(b, backend::Op::member_remove, vars); !ok) return std::unexpected(ok.error());
+    const auto scope = members::scope_of(vars);
+    const auto user  = std::string(backend::var(vars, "user"));
+    OpResult   out;
+    nlohmann::json data{{"login", user}, {"scope", std::string(scope)}, {"target", members::target_of(vars)}, {"platform", b.id()}};
+    if (dry_run) {
+        members::plan_current(b, vars, out);
+        auto w = plan(b, backend::Op::member_remove, vars);
+        if (!w) return std::unexpected(w.error());
+        w->when = scope == "repo" ? std::format("when {} is a collaborator through a direct grant", user) : std::format("when {} is a member", user);
+        out.requests.push_back(*w);
+        if (scope == "team") {
+            const auto owner = std::string(backend::var(vars, "owner"));
+            const Vars org{{"owner", owner}, {"org", owner}};
+            if (members::supported(b, backend::Op::member_invitations, org))
+                members::plan_one(b, backend::Op::member_invitations, org, out, "an invitation to the organization the membership leaves",
+                                  std::format("when {}'s membership was pending", user));
+        }
+        return out;
+    }
+    auto cur = members::current(t, b, token, vars, out.requests, out.degradations);
+    if (!cur) return std::unexpected(cur.error());
+    if (!cur->member) {
+        data["action"] = "absent";
+        if (!cur->invitation.is_null()) {
+            const auto id      = members::text_of(cur->invitation, "id");
+            data["invitation"] = id;
+            out.degradations.push_back(std::format("{} is not a member; an invitation is pending (id {}): gitany member cancel-invitation {} {}", user, id, id,
+                                                   members::scope_flag(vars)));
+        }
+        out.data = std::move(data);
+        return out;
+    }
+    data["role"]   = cur->record.contains("role") ? cur->record["role"] : nlohmann::json();
+    data["source"] = cur->record.contains("source") ? cur->record["source"] : nlohmann::json();
+    const auto source = members::text_of(cur->record, "source");
+    if (scope == "repo" && !source.empty() && source != "direct") {
+        data["action"] = "inherited";
+        const auto where = source.starts_with("team:") ? std::format("gitany member remove {} --team {}/{}", user, backend::var(vars, "owner"), source.substr(5))
+                                                       : std::format("the organization's own settings (gitany member list --org {})", backend::var(vars, "owner"));
+        out.degradations.push_back(std::format("{}'s role comes from {}, not a direct grant: nothing was removed; remove it there: {}", user, source, where));
+        out.data = std::move(data);
+        return out;
+    }
+    auto w = members::write(t, b, token, backend::Op::member_remove, vars, out);
+    if (!w) return std::unexpected(w.error());
+    const bool pending = members::text_of(cur->record, "state") == "pending";
+    data["action"] = pending ? "uninvited" : "removed";
+    // A team's pending membership may be an invitation to the organization too, which the team's
+    // removal leaves (github's is: measured 2026-12-06). The organization's invitations are read
+    // rather than assumed; where they cannot be, the answer says where to look.
+    if (pending && scope == "team") {
+        const auto owner = std::string(backend::var(vars, "owner"));
+        const Vars org{{"owner", owner}, {"org", owner}};
+        std::string note = std::format("{}'s membership was pending: an invitation to the organization may stay (gitany member invitations --org {})", user, owner);
+        if (members::supported(b, backend::Op::member_invitations, org))
+            if (auto inv = run_op(t, b, token, backend::Op::member_invitations, org, Page{0, 1, 100})) {
+                out.requests.insert(out.requests.end(), inv->requests.begin(), inv->requests.end());
+                note.clear();
+                for (const auto& i : inv->data)
+                    if (members::folded(members::text_of(i, "login")) == members::folded(user)) {
+                        const auto id = members::text_of(i, "id");
+                        note = std::format("the organization's invitation to {} stays (id {}): gitany member cancel-invitation {} --org {}", user, id, id, owner);
+                    }
+            }
+        if (!note.empty()) out.degradations.push_back(std::move(note));
+    }
+    out.data = std::move(data);
+    return out;
+}
+
 } // namespace gitany::core

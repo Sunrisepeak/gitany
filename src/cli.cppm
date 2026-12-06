@@ -542,6 +542,19 @@ backend::Vars vars_for(const schema::Noun& noun, const schema::Verb& verb, const
     } else if (n == "label") {
         put("name", first);
         put("color", p.value("color").value_or(""));
+    } else if (n == "member") {
+        // gitany#33: the person (add | get | remove) or the invitation (cancel-invitation); the
+        // scope is --team org/slug, --org org, else the repository. The rows read the organization
+        // as `owner`, and choose by `team` and `org`.
+        if (verb.name == "cancel-invitation") put("id", first);
+        else put("user", first);
+        if (const auto tm = p.value("team"); tm && !tm->empty()) {
+            const auto slash = tm->find('/');
+            v["owner"] = tm->substr(0, slash);
+            v["team"]  = slash == std::string::npos ? std::string() : tm->substr(slash + 1);
+        } else if (const auto o = p.value("org"); o && !o->empty()) v["owner"] = v["org"] = *o;
+        put("role", p.value("role").value_or(""));
+        put("native_role", p.value("native-role").value_or(""));
     } else if (n == "search") {
         put("query", first);
     } else if (n == "run" || n == "workflow") {
@@ -636,7 +649,14 @@ void run_verb(Invocation& inv, Context& ctx, const schema::Noun& noun, const sch
     }
 
     // the platform and the account
-    const bool       needs_repo = verb.needs_repo;
+    // a scope option given (member --org, --team: gitany#33) names the target instead of -R; one at a time
+    const auto       scope_given = [&](const schema::Opt& o) { return o.scope && !p.value(o.name).value_or("").empty(); };
+    if (std::ranges::count_if(verb.opts, scope_given) > 1)
+        return report(inv, backend::Error{backend::ErrCode::Usage, "--org and --team each name the target", "pass one of them"});
+    const bool       needs_repo = verb.needs_repo && std::ranges::none_of(verb.opts, scope_given);
+    if (noun.name == "member")
+        if (const auto tm = p.value("team"); tm && !tm->empty() && (tm->find('/') == std::string::npos || tm->front() == '/' || tm->back() == '/'))
+            return report(inv, backend::Error{backend::ErrCode::Usage, std::format("--team takes org/slug, not '{}'", *tm), "pass --team <org>/<team-slug>"});
     target::Target   tgt;
     if (auto t = resolve_target(inv, ctx, p, needs_repo); !t) return report(inv, t.error());
     else tgt = std::move(*t);
@@ -711,6 +731,9 @@ void run_verb(Invocation& inv, Context& ctx, const schema::Noun& noun, const sch
             continue;
         }
         if (from == "wait_mergeable" && (verb.op == backend::Op::pr_merge || verb.op == backend::Op::pr_get)) continue; // read by the flow, not by a row
+        if (const auto* words = res.b().values_of(op, from); words && words->values.empty()) // an option it serves no word of (a scope, a flag)
+            return report(inv, backend::Error{backend::ErrCode::Usage, std::format("{} carries no --{} for {}: {}", res.b().id(), o.name, inv.meta.command, words->reason),
+                                              std::format("drop --{}", o.name)});
         if (const auto* words = res.b().values_of(op, from)) { // the platform names the words of this option it serves
             const std::string word = p.value(o.name).value_or("");
             if (std::ranges::find(words->values, std::string_view(word)) == words->values.end()) {
@@ -821,6 +844,13 @@ void run_verb(Invocation& inv, Context& ctx, const schema::Noun& noun, const sch
         break;
     }
     case schema::Flow::repo_get: out = core::repo_get(ctx.transport, res.b(), res.token, tgt.owner, tgt.repo, dry_run); break;
+    case schema::Flow::member_list:
+        out = core::member_list(ctx.transport, res.b(), res.token, vars,
+                                core::Page{limit, p.value_as<long>("page").value_or(1), p.value_as<long>("max-pages").value_or(ctx.settings.max_pages)}, dry_run);
+        break;
+    case schema::Flow::member_get: out = core::member_get(ctx.transport, res.b(), res.token, vars, dry_run); break;
+    case schema::Flow::member_add: out = core::member_add(ctx.transport, res.b(), res.token, vars, p.value("on-exists").value_or("update"), dry_run); break;
+    case schema::Flow::member_remove: out = core::member_remove(ctx.transport, res.b(), res.token, vars, dry_run); break;
     case schema::Flow::repo_delete: out = core::repo_delete(ctx.transport, res.b(), res.token, tgt.owner, tgt.repo, dry_run); break;
     case schema::Flow::ref_create:
         out = core::ref_create(ctx.transport, res.b(), res.token, tgt.owner, tgt.repo, positionals.empty() ? "" : positionals[0],
@@ -1045,8 +1075,9 @@ void run_verb(Invocation& inv, Context& ctx, const schema::Noun& noun, const sch
     if (verb.shape == "action" && out->data.is_object() && !out->data.contains("action")) {
         const std::string v(verb.name);
         out->data["action"] = v == "create" ? "created" : v == "delete" ? "deleted" : v == "merge" ? "merged" : v == "update-branch" ? "requested" : v == "close" ? "closed"
-                           : v == "edit" || v == "update" ? "updated" : v == "reopen" ? "reopened" : v == "comment" ? "commented" : v;
-        out->data["kind"]   = noun.name;
+                           : v == "edit" || v == "update" ? "updated" : v == "reopen" ? "reopened" : v == "comment" ? "commented"
+                           : v == "cancel-invitation" ? "cancelled" : v;
+        out->data["kind"]   = v == "cancel-invitation" ? std::string("invitation") : std::string(noun.name);
         if (!positionals.empty()) {
             if (noun.name == "pr" || noun.name == "issue") out->data["number"] = positionals[0];
             else out->data["name"] = positionals[0];
@@ -1183,6 +1214,16 @@ std::vector<std::string> human_lines(Invocation& inv) {
             if (it == inv.data.end() || it->is_null()) return std::string();
             return it->is_string() ? it->get<std::string>() : it->dump();
         };
+        if (!s("login").empty() && !s("scope").empty()) { // member add | remove (gitany#33)
+            const std::string role = !s("role").empty() ? s("role") : s("native_role");
+            std::string line = std::format("{} {}", s("action"), s("login"));
+            if (!role.empty() && s("action") != "removed" && s("action") != "absent") line += " as " + role;
+            if (!s("previous_role").empty() && s("previous_role") != role) line += " (was " + s("previous_role") + ")";
+            if (!s("source").empty() && s("action") == "inherited") line += " through " + s("source");
+            line += std::format(" — {} {} ({})", s("scope") == "repo" ? "repository" : s("scope") == "org" ? "organization" : "team", s("target"), s("platform"));
+            if (!s("invitation").empty()) line += " — invitation " + s("invitation");
+            return {line};
+        }
         std::string what;
         if (!s("tag").empty()) what = s("tag");
         else if (!s("file").empty()) what = s("file");
@@ -3080,7 +3121,7 @@ const std::set<std::string, std::less<>>& builtin_commands(); // defined with th
 cl::App build_app(Invocation& inv, Context& ctx) {
     cl::App root("gitany");
     root.version(std::string(version))
-        .description("One static CLI for GitHub, GitLab, Gitee, GitCode and your own platform: releases, assets, issues, pull requests and CI runs.")
+        .description("One static CLI for GitHub, GitLab, Gitee, GitCode and your own platform: releases, assets, issues, pull requests, CI runs and members.")
         // The completion command is a real command now (`gitany completion bash`), so
         // the built-in one is off; the hidden entry a shell calls stays.
         .completion(cl::CompletionOptions{.command = "", .entry = "__complete"})

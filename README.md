@@ -12,8 +12,8 @@
 
 **English** | [简体中文](README.zh-CN.md) · [Docs](docs/README.md) · [mcpp](https://github.com/mcpp-community/mcpp) · [xlings](https://github.com/openxlings/xlings) · [xim-pkgindex](https://index.xlings.org/packages/gitany/) · [OpenKal](https://github.com/mcpplibs/openkal) · [Releases](https://github.com/Sunrisepeak/gitany/releases)
 
-One command surface over git hosting platforms: releases and assets, issues, pull requests and CI runs are typed
-verbs — same names, same `--json` envelope, same exit codes on every platform. Four platforms are built in; a fifth
+One command surface over git hosting platforms: releases and assets, issues, pull requests, CI runs and members are
+typed verbs — same names, same `--json` envelope, same exit codes on every platform. Four platforms are built in; a fifth
 is a TOML file. A token travels in a header, never in a URL or on the command line. C++23 modules, built with
 [mcpp](https://github.com/mcpp-community/mcpp), shipped as one static binary through [OpenKal](https://github.com/mcpplibs/openkal).
 
