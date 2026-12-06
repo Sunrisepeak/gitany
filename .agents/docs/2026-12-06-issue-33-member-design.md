@@ -146,6 +146,9 @@ maintain,owner/admin → admin;`permissions_role`:布尔对象取最强的为真
 - 守卫:每个 op 有行或声明、多行各有 `when`、平台文件的往返、目录驱动的选项检查(`--team` 的样例是 `org/slug`)、skill 的示例在
   `--dry-run` 下运行。
 
+- 发布后的真实读取(xlings 从索引装的 2026.12.6.1,2026-12-06):GitHub 上一个账号的仓库(两人,`direct`)、GitCode 上一个组织的仓库
+  (`group:<组织>`,平台词 Owner)与该组织(owner);GitCode 的 `member add` 以 planned 按名拒绝,不发请求。
+
 ## 5. 不做
 
 - GitLab 的成员(数字 access level 与 user_id,待实例实测)。

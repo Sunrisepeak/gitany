@@ -48,6 +48,8 @@ A person at a terminal names no source and is asked for the token, unechoed:
 - Exit 3, "its token is in the keyring, which cannot be read now": unlock it, set
   `GITANY_TOKEN_<PLATFORM>` for the run, or `auth migrate --to vault` where it can be read.
   `GITANY_KEYRING=off` keeps new tokens out of the keyring; `self doctor` says which keyring and why not.
+- Going back to a gitany before 2026.12.6.1: `auth migrate --to vault` first — an older one does not
+  read `token-keyring` and finds no token (exit 3).
 
 ## Scenarios
 
