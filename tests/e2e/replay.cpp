@@ -2138,7 +2138,7 @@ fields = [{{ to = "id", from = "/id", conv = "id" }}, {{ to = "tag", from = "/ta
             std::vector<nlohmann::json> out;
             const auto log = platform.requests();
             for (std::size_t i = from; i < log.size(); ++i)
-                if (log[i]["method"] == method) out.push_back(log[i]);
+                if (log[i].value("method", std::string{}) == method) out.push_back(log[i]); // a string: json == string_view is ambiguous under MSVC's library
             return out;
         };
         // the list: each role in gitany's words, with where it comes from
