@@ -164,6 +164,13 @@ flowchart LR
 形状的枚举里,也记在 gitany.v1 的记录里;缺词的动词是单测的红,不再回落到动词自己的名字(2026.12.6.2 之前这样泄漏过五个词,外加 `nothing to retry`)。
 `run retry --failed` 没有要重跑的 job 时答 `unchanged`、`jobs: 0`。
 
+**upload 等刚建的 release 落定。** 平台先应答 create,读却稍后才看得到:GitHub 上 `release create` 刚答的 draft,
+四个文件里第一个上传在约一秒后去 release 列表里找时还不在,后三个都在,第一个以按 tag 读的 404 失败(gitany#39)。
+upload 点名的是它预期存在的 release,所以一次干净的未命中(按 tag 读 404、列表里也没有)再读 `core::release_settles` = 3 次,
+间隔是命令的退避(默认 0.5 s、1 s、2 s 加抖动),每次等待由 `retry` 事件说出,`--timeout` 照样约束。次数不取传输层的
+`retries`:池里的作业关掉了那个(池自己重试连接失败),而池从不重试 404,`mirror` 的上传因此同样落定。列表没能读成
+(限流等)不是干净的未命中,不再读;其他读 release 的调用者仍在第一次未命中时作答。
+
 **归一规则。** 名词由 gitany 定中立名,帮助文本写明各平台的原语。状态词表双向归一:写方向用 `vars` 与
 `state_map`,读方向用归一器。形状归一:`fields` 与 `conv` 把各平台的字段折到同一文档结构。平台差异锁进行内。
 

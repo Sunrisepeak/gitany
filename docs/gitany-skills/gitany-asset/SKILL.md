@@ -11,7 +11,9 @@ An upload is ensured: the release's assets are listed first. The same name and d
 `--replace` backs the old bytes up to `~/.gitany`'s temp, re-lists, deletes, uploads and verifies;
 a failed upload restores the backup, and `--no-backup` is the explicit way to give that up. The
 delete/upload window is real; it is not atomic. A draft release is listed and downloaded by id,
-so a draft's assets are reachable with the credential and never anonymous.
+so a draft's assets are reachable with the credential and never anonymous. An upload right after
+`release create` waits for the release to show: a miss is read again three times (0.5 s, 1 s, 2 s),
+then it is not found (7).
 
 Every platform's upload is two hops — a prepared target, then the bytes — and gitany folds them
 into one verb. `--dry-run` shows the exact steps it will take; `--tag` names the release.
