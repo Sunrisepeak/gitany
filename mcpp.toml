@@ -32,7 +32,7 @@ mcpplibs.openkal = { version = "0.26.2", override = true }
 # mcpplibs.os): terminals, the standard streams as bytes, files, the
 # environment, entropy, and the compile-time platform constants a program
 # dispatches on with `if constexpr` instead of `#if defined`.
-mcpplibs.os = { git = "https://github.com/mcpplibs/os.git", branch = "keyring-0.4.10" }
+mcpplibs.os = "0.4.10"
 
 [dev-dependencies]
 mcpplibs.mtest = "0.11.3"
