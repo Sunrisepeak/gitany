@@ -52,7 +52,7 @@ $ gitany run view 1234567 -R github.com/acme/my-tool
 - `run download` reads each archive from the platform's signed hop without the credential and
   streams it to disk; an expired artifact is reported (`expired: true`, no file), not fetched.
 - A failed run: `run view ID` names the job that did not pass, and `run retry ID --failed` runs
-  those again; when every job passed, nothing is sent (`action: nothing to retry`).
+  those again; when every job passed, nothing is sent (`action: unchanged`, `jobs: 0`).
 - A kind the platform does not serve refuses with its reason: `gitany platforms` names them
   before a request is spent (GitLab: no pipeline log, no pipeline-level artifacts; its job log is
   planned until a credential reads its trace).

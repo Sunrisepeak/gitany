@@ -41,6 +41,9 @@ Windows —— PowerShell
 irm https://d2learn.org/xlings-install.ps1.txt | iex
 ```
 
+Windows 上镜像通过 okrun 0.7.5 及以后的版本读到系统的名字服务器与受信根证书:它把这些写到镜像读取的位置
+(mcpplibs/openkal#73)。okrun 较旧时连不到任何主机,`gitany self doctor` 会给出办法:`xlings install okrun`。
+
 </details>
 
 <details>

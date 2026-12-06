@@ -42,6 +42,10 @@ Windows — PowerShell
 irm https://d2learn.org/xlings-install.ps1.txt | iex
 ```
 
+On Windows the image reads the system's name servers and trust roots through okrun 0.7.5 or later,
+which writes them where the image looks (mcpplibs/openkal#73). With an older okrun it reaches no host,
+and `gitany self doctor` names the remedy: `xlings install okrun`.
+
 </details>
 
 <details>
