@@ -273,9 +273,11 @@ GitCode(`xlings-res/okrun`、`xlings-res-1/gitany`)→ xim-pkgindex 一个 PR �
 | openkal-musl | mcpplibs/openkal-musl#107 | 0.30.6 | macOS 上的程序不导出任何名字(见下 8) |
 | mcpp-index | mcpplibs/mcpp-index#992 | — | openkal-musl 0.30.6 |
 | openkal-platform | mcpplibs/openkal-platform#46 | 0.32.3 | 版本组换 openkal-musl 0.30.6;macOS 的 hosted 检查断言程序不导出 |
+| mcpp-index | mcpplibs/mcpp-index#994 | — | openkal-platform 0.32.3 |
 | openkal-image | mcpplibs/openkal-image#50 | 0.7.4 的资产修订 `platform-0.32.3` | `release-binaries` 以平台 0.32.3 构建;打包出的 okrun 在每个宿主上对系统的存储做往返(Linux 上是私有总线与临时 gnome-keyring);改动这个工作流的 PR 会把它整个跑一遍而不上传,步骤不再由发布第一次运行 |
 | os | mcpplibs/os#31 | 0.4.10 | `mcpplibs.os.keyring`;同一个镜像在 okrun 0.5.3 上得到 `not_supported`、在 okrun 0.7.4 上往返(四个宿主);CI 的 mcpp 升到 2026.11.27.1(0.32.2 要求 ≥ 2026.11.17.1);unit lifecycle 检查换到提供 openkal.secret 的已发布版本 |
-| gitany | 本 PR | 2026.12.6.1 | §5 全部;清单写明镜像的平台 `openkal-platform@0.32.3`(mcpp 2026.11.27.1 缺省用 0.32.1,其版本组的 openkal 0.26.0 与钉住的 0.26.2 冲突);有存储的 e2e 遇到不绑定密钥环的运行器即失败,而不是当作"没有存储"通过;`.github/workflows/verify-install.yml`(§8 的真实验证);另修 `mirror --plan` 摘要行缺 tag(`org/repo@:`) |
+| mcpp-index | mcpplibs/mcpp-index#995 | — | mcpplibs.os 0.4.10 |
+| gitany | Sunrisepeak/gitany#31 | 2026.12.6.1 | §5 全部;清单写明镜像的平台 `openkal-platform@0.32.3`(mcpp 2026.11.27.1 缺省用 0.32.1,其版本组的 openkal 0.26.0 与钉住的 0.26.2 冲突);有存储的 e2e 遇到不绑定密钥环的运行器即失败,而不是当作"没有存储"通过;`.github/workflows/verify-install.yml`(§8 的真实验证);另修 `mirror --plan` 摘要行缺 tag(`org/repo@:`)与 GitCode 的上传类型、附件删除(#32,见下 10) |
 | xim-pkgindex | 随后的索引 PR | — | okrun 0.7.4(资产修订 `platform-0.32.3`:以平台 0.32.3 重新构建)、gitany 2026.12.6.1 |
 
 实施中查明并处理的问题:
@@ -307,3 +309,4 @@ GitCode(`xlings-res/okrun`、`xlings-res-1/gitany`)→ xim-pkgindex 一个 PR �
    密钥环就会这样结束。修在 C 库的链接行(openkal-musl 0.30.6 加 `-no_exported_symbols`,探针实测:导出 0 个,带写入的测试通过),
    平台 0.32.3 收入;okrun 的二进制以 0.32.3 重新构建(资产修订 `platform-0.32.3`),索引只指向新的。
 9. **macOS 的默认钥匙串经用户的家找到。** gitany 的 e2e 在 macOS 上第一次运行时,借用 runner 存储的两个用例得到"没有默认钥匙串":用例为隔离把 `HOME` 换成了自己的目录,而会话的默认钥匙串由用户家里的偏好设置指明。程序的回答是对的(`not_found`,回落 vault 并说明);用例改为在 macOS 借用存储时保留 runner 的 `HOME`,gitany 自己的文件仍经 `GITANY_HOME` 与`GITANY_CONFIG` 在用例的目录里。Windows 的 Credential Manager 属于登录会话,与 `USERPROFILE` 无关。
+10. **GitCode 的上传类型与附件删除(#32,随本 PR 修)。** 把 okrun 0.7.4 的 zip 镜像到 GitCode 时 PUT 全部 401:`upload_url` 按文件类型签名(`.zip` 是 `application/zip`,`.txt` 是 `text/plain`),gitany 以行的缺省 `application/octet-stream` 覆盖了应答给出的类型;按应答的头原样 PUT 得到 200。改为应答给出的 `Content-Type` 胜过缺省,计划在原处说明;同一 issue 的 `asset delete` 改用列表给出的附件 `id`(名字是 400)。e2e 的假平台照实测:按类型签名、类型不符回 401、以名字删除回 400。

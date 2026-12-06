@@ -125,6 +125,16 @@ LINKS = []  # gitlab: the release links made in this run — the list starts emp
 GITCODE_UPLOADED = []  # gitcode: assets this run put on a release
 
 
+def gitcode_signed_type(name):
+    """The Content-Type GitCode's upload_url names for a file, and signs the url with
+    (measured 2026-12-06: .zip application/zip, .txt text/plain, the rest octet-stream)."""
+    if name.endswith(".zip"):
+        return "application/zip"
+    if name.endswith(".txt"):
+        return "text/plain"
+    return "application/octet-stream"
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -351,6 +361,11 @@ class Handler(BaseHTTPRequestHandler):
         # --- the pre-signed upload hop and the CDN hop (no credential travels on these)
         elif method == "PUT" and path.startswith("/put/"):
             name = path[len("/put/"):]
+            if name and self.headers.get("Content-Type") != gitcode_signed_type(name):
+                # the url is signed with the type upload_url named; storage refuses another
+                # (measured 2026-12-06: openresty's 401 "Authorization Required", gitany#32)
+                self.reply(401, b"<html><center><h1>401 Authorization Required</h1></center></html>", "text/html")
+                return
             if name:
                 with LOCK:
                     GITCODE_UPLOADED.append({"id": 60 + len(GITCODE_UPLOADED), "name": name,
@@ -417,7 +432,7 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(200, b"PK\x03\x04an archive\x00with NUL bytes", "application/octet-stream", h)
         elif path.endswith("/upload_url"):
             name = re.search(r"file_name=([^&]+)", self.path).group(1)
-            headers = {"Content-Type": "application/octet-stream", "x-obs-acl": "public-read"}
+            headers = {"Content-Type": gitcode_signed_type(name), "x-obs-acl": "public-read"}
             if self.token().startswith("CRLF"):
                 # POISON: an innocent header whose value holds a line break —
                 # the next header would be the answer's choosing on the credential-free hop
@@ -458,7 +473,11 @@ class Handler(BaseHTTPRequestHandler):
             j = self.json_body or {}
             self.json_reply(200, {"id": 77, "tag_name": j.get("tag_name", "v1"), "name": j.get("name", "v1"), "body": j.get("body", "")}, h)
         elif "/attach_files/" in path and method == "DELETE":
-            self.reply(200, b"")
+            # the attachment's id; a name in its place is refused (measured 2026-12-06, gitany#32)
+            if re.search(r"/attach_files/\d+$", path):
+                self.reply(200, b"")
+            else:
+                self.json_reply(400, {"error_code": 400, "error_message": "attach file id is invalid"})
         elif path.endswith("/pulls") and method == "GET":
             self.json_reply(200, [self.pull(12, "Add x", "open"), self.pull(11, "Old", "merged", "gone", "main")], h)
         elif path.endswith("/pulls") and method == "POST":

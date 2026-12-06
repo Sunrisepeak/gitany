@@ -374,6 +374,8 @@ UTest backend_suite{"platform", [] {
         expect(eq(gc_steps[0].url, std::string("https://api.gitcode.com/api/v5/repos/o/r/releases/v1/upload_url?file_name=a.tar.gz")));
         expect(eq(gc_steps[1].url, std::string("<prepare./url>")));
         expect(eq(gc_steps[1].headers.contains("<prepare./headers>"), true));
+        expect(eq(gc_steps[1].headers.at("Content-Type"), std::string("<prepare./headers names it, else application/octet-stream>")))
+            << "the url is signed with the type the answer names (gitany#32)";
         auto       gl = make("gitlab");
         const auto gl_steps = gitany::core::describe_steps(*gl, *gl->row(Op::asset_upload, {}), vars, 12);
         expect(fatal(eq(gl_steps.size(), std::size_t{2}))) << "the bytes, then the release link";
@@ -1008,8 +1010,9 @@ UTest backend_suite{"platform", [] {
         expect(plan(*gitee, Op::asset_delete, {{"owner", "o"}, {"repo", "r"}, {"release_id", "77"}, {"asset_id", "42"}})->url ==
                std::string("https://gitee.com/api/v5/repos/o/r/releases/77/attach_files/42"));
         auto gitcode = make("gitcode");
-        expect(plan(*gitcode, Op::asset_delete, {{"owner", "o"}, {"repo", "r"}, {"tag", "v1"}, {"file", "a.tar.gz"}})->url ==
-               std::string("https://api.gitcode.com/api/v5/repos/o/r/releases/v1/attach_files/a.tar.gz"));
+        // the attachment's id, not its name (gitany#32: a name is a 400)
+        expect(plan(*gitcode, Op::asset_delete, {{"owner", "o"}, {"repo", "r"}, {"tag", "v1"}, {"file", "a.tar.gz"}, {"asset_id", "404407"}})->url ==
+               std::string("https://api.gitcode.com/api/v5/repos/o/r/releases/v1/attach_files/404407"));
     };
 
     "gitee and gitcode second-tier rows render the documented paths, and gitcode has no archive and no release reopen"_test = [] {

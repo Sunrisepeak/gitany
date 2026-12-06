@@ -314,9 +314,10 @@ private:
             // The same release: its `assets` is the list.
             {.op = Op::assets_list, .method = "GET", .path = "repos/{owner}/{repo}/releases/tags/{tag}",
              .items = "/assets", .fields = rows::asset_fields, .headers = rows::accept},
-            // 删除仓库下指定 Release 的指定附件: DELETE /releases/{tag}/attach_files/{attach_file_id};
-            // the core passes the asset's id (or name) as `file`.
-            {.op = Op::asset_delete, .method = "DELETE", .path = "repos/{owner}/{repo}/releases/{tag}/attach_files/{file}",
+            // 删除仓库下指定 Release 的指定附件: DELETE /releases/{tag}/attach_files/{attach_file_id}:
+            // the attachment's id, which the release's asset list carries (measured 2026-12-06: a
+            // name in its place is a 400, gitany#32); the core reads it from the list.
+            {.op = Op::asset_delete, .method = "DELETE", .path = "repos/{owner}/{repo}/releases/{tag}/attach_files/{asset_id}",
              .headers = rows::accept},
             // the flow verbs as rows (design §4.4). 创建仓库: under the account
             // (POST /api/v5/user/repos) or an organization (POST /api/v5/orgs/{owner}/repos), by

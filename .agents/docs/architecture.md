@@ -303,7 +303,9 @@ alias 只展开为 gitany 的参数,不经过 shell。补全由命令树生成�
 
 - 四个内置平台的资产上传都是 `steps`:GitHub 取 `upload_url` 后向 `uploads.github.com` 带凭据 PUT;GitLab 以
   multipart 上传到 `uploads` 后建 asset link;Gitee 是 `attach_files` 的 multipart;GitCode 取预签名的 URL 后不带凭据 PUT。
-- `delete` 一律先取后删,不存在的对象被报告。`tag` 与 `branch` 的 `create` 先把 `--ref` 解析成 commit id。
+  前一步应答给出的头原样发送;其中的 `Content-Type` 胜过行的缺省:预签名的 URL 按它签名(GitCode 对 `.zip` 给
+  `application/zip`、`.txt` 给 `text/plain`),换成别的类型,存储以 401 拒收(#32)。计划(`--dry-run`)在原处说明这一点。
+- `delete` 一律先取后删,不存在的对象被报告;删除用平台在列表里给出的标识(GitCode 的附件是 `id`,名字会得到 400,#32)。`tag` 与 `branch` 的 `create` 先把 `--ref` 解析成 commit id。
 - `pr merge` 先读后写,读之后的门是 `core::merge_gate`(纯函数,表驱动测试):已合并、已关闭、草稿、冲突、`--expect-head`
   不符都以 8 退出,只留下一次读,什么都不合并。`blocked`、`behind` 是平台对普通调用者的预测(原则 8):`--admin` 让这两个结论通过,
   请求照发,由平台对这个账号裁决,越过记入 `meta.degradations`;草稿、冲突、已关闭或已合并、头已移动仍被拒——没有任何账号能合并它们。

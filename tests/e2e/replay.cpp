@@ -1022,6 +1022,24 @@ E2E replay{"replay", [] {
         expect(eq((*put)["body"].get<long long>(), 4096LL));
     };
 
+    "upload sends the type the signed url names: a .zip goes as application/zip, which the storage checks (gitany#32)"_test = [&] {
+        if (platform.base.empty()) skip(platform.why_not());
+        const auto dir = platform.dir("upload-zip");
+        {
+            std::ofstream f(dir / "c.zip", std::ios::binary);
+            f << std::string(1024, 'z');
+        }
+        auto r = platform.gitcode({"asset", "upload", "c.zip", "-R", "o/r", "--tag", "v1", "--json"}, dir);
+        expect(fatal(e2e::succeeded(r))) << show(r) << "the storage refuses the bytes under another type (401)";
+        const auto            reqs = platform.requests();
+        const nlohmann::json* put  = nullptr;
+        for (const auto& q : reqs)
+            if (q["method"] == "PUT" && q["path"].template get<std::string>().starts_with("/put/c.zip")) put = &q;
+        expect(fatal(put != nullptr)) << "no PUT reached the signed url";
+        expect(eq((*put)["content_type"], "application/zip")) << (*put).dump();
+        expect(eq((*put)["authorization"].is_null(), true));
+    };
+
     "upload (gitlab) sends the bytes as a one-field multipart with the credential, then links the file to the release; the link is the asset"_test = [&] {
         if (platform.base.empty()) skip(platform.why_not());
         const auto        dir = platform.dir("upload-gitlab");
@@ -1235,7 +1253,7 @@ E2E replay{"replay", [] {
         expect(eq(bytes.str(), payload)) << "the CDN hop delivered the asset";
         auto adel = platform.gitcode({"asset", "delete", "a.tar.gz", "-R", "o/r", "--tag", "v1", "--yes", "--json"}, dir);
         expect(fatal(e2e::succeeded(adel))) << show(adel);
-        expect(went(platform.requests(), "/api/v5/repos/o/r/releases/v1/attach_files/a.tar.gz")) << "gitcode deletes by the tag and the name it read";
+        expect(went(platform.requests(), "/api/v5/repos/o/r/releases/v1/attach_files/9")) << "gitcode deletes by the tag and the attachment's id the list states (gitany#32)";
         expect(went(platform.requests(), "/api/v5/repos/o/r/releases/tags/v1")) << "the release was read first";
         auto missing = platform.gitcode({"asset", "delete", "nope.bin", "-R", "o/r", "--tag", "v1", "--yes", "--json"}, dir);
         expect(fatal(e2e::exited(missing, 7))) << show(missing) << "found by name before anything is deleted";

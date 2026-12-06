@@ -1128,7 +1128,10 @@ std::vector<backend::Request> describe_steps(const backend::Backend& b, const ba
         auto r = plan_step(b, step, vars, {}, true);
         if (!r) continue;
         if (step.body == "@file") {
-            r->headers["Content-Type"] = step.content_type.empty() ? "<multipart/form-data; boundary=...>" : std::string(step.content_type);
+            // a type an earlier answer may name wins (the pre-signed url is signed with it)
+            r->headers["Content-Type"] = step.content_type.empty()      ? std::string("<multipart/form-data; boundary=...>")
+                                         : step.headers_from.empty() ? std::string(step.content_type)
+                                                                      : std::format("<{} names it, else {}>", step.headers_from, step.content_type);
             r->body                   = std::format("{} bytes", bytes);
         }
         if (step.authed) r->headers["<the account's credential header>"] = "";
@@ -1268,7 +1271,15 @@ Result<Upload> upload_bytes(net::Transport& t, const backend::Backend& b, const 
                 req->body                    = std::move(frame.head);
                 req->body_tail               = std::move(frame.tail);
             } else {
-                req->headers["Content-Type"] = std::string(step.content_type);
+                // A pre-signed url is signed with the type the platform's answer
+                // names (GitCode: application/zip for a .zip, text/plain for a
+                // .txt), and storage refuses the bytes under another (401): the
+                // named type is sent, the step's is the default.
+                const bool named = std::ranges::any_of(req->headers, [](const auto& h) {
+                    return std::ranges::equal(h.first, std::string_view("content-type"),
+                                              [](unsigned char a, unsigned char c) { return std::tolower(a) == c; });
+                });
+                if (!named) req->headers["Content-Type"] = std::string(step.content_type);
                 req->body.clear();
             }
             req->body_file = file.string();
@@ -2312,8 +2323,9 @@ Result<OpResult> asset_delete(net::Transport& t, const backend::Backend& b, cons
     Vars     list_vars{{"owner", std::string(org)}, {"repo", std::string(repo)}, {"tag", std::string(tag)}, {"limit", "100"}, {"page", "1"}};
     if (dry_run) {
         // The rehearsal states the steps as the platform takes them: the assets are read, the
-        // release is read where the delete path names its id, then the delete — with the asset
-        // named as the user did, for its id is the platform's answer (the reads went out)
+        // release is read where the delete path names its id, then the delete --- by the id the
+        // list will state for the asset, said in place: nothing was read (gitany#32: the name
+        // in the id's place is what GitCode refused)
         auto list = plan(b, backend::Op::assets_list, list_vars);
         if (!list) return std::unexpected(list.error());
         out.requests.push_back(*list);
@@ -2324,7 +2336,7 @@ Result<OpResult> asset_delete(net::Transport& t, const backend::Backend& b, cons
             out.requests.push_back(*release);
         }
         Vars v{{"owner", std::string(org)}, {"repo", std::string(repo)}, {"tag", std::string(tag)}, {"file", std::string(name)},
-               {"asset_id", std::string(name)}, {"release_id", "<the release's id>"}};
+               {"asset_id", std::format("<the id the list states for {}>", name)}, {"release_id", "<the release's id>"}};
         auto del = plan(b, backend::Op::asset_delete, v);
         if (!del) return std::unexpected(del.error());
         out.requests.push_back(*del);
