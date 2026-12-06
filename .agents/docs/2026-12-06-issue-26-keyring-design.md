@@ -169,8 +169,10 @@ result<void>   remove(const key&);
 
 ## 6. 兼容与无感升级
 
-- **旧配置**:没有 `token-keyring` 的行行为不变;`auto` 只影响新写入的 token。旧 gitany 读到 `token-keyring` 行:未知键,按
-  今天的规则报错并点名该键(不会把引用当 token 发出去)。
+- **旧配置**:没有 `token-keyring` 的行行为不变;`auto` 只影响新写入的 token。旧 gitany 读到 `token-keyring` 行,都不会把引用
+  当 token 发出去(2026-12-06 实测):2026.12.5.1 点名未知键(`config: account 'x': unknown key 'token-keyring'`)并答没有 token
+  (退出 3);2026.12.4.1 及更早只答没有 token。所以回到旧版本之前先 `auth migrate --to vault`;2026.12.4.1 写的家由 2026.12.6.1
+  照常读取,`auth migrate --to keyring` 把它移进密钥环。
 - **旧 okrun**:新 gitany 在 okrun 0.7.3 上照常运行(弱导入),密钥环不可用,`auto` 回落并说"运行器(okrun)早于 openkal
   0.26.2,`xlings install okrun@0.7.4`"。新 okrun 运行旧镜像不受影响(多绑定一个接口)。
 - **旧实现上的 os**:os 0.4.10 的原生构建要求 openkal ≥ 0.26.2 与对应的实现版本;下限随包写明。
@@ -278,7 +280,8 @@ GitCode(`xlings-res/okrun`、`xlings-res-1/gitany`)→ xim-pkgindex 一个 PR �
 | os | mcpplibs/os#31 | 0.4.10 | `mcpplibs.os.keyring`;同一个镜像在 okrun 0.5.3 上得到 `not_supported`、在 okrun 0.7.4 上往返(四个宿主);CI 的 mcpp 升到 2026.11.27.1(0.32.2 要求 ≥ 2026.11.17.1);unit lifecycle 检查换到提供 openkal.secret 的已发布版本 |
 | mcpp-index | mcpplibs/mcpp-index#995 | — | mcpplibs.os 0.4.10 |
 | gitany | Sunrisepeak/gitany#31 | 2026.12.6.1 | §5 全部;清单写明镜像的平台 `openkal-platform@0.32.3`(mcpp 2026.11.27.1 缺省用 0.32.1,其版本组的 openkal 0.26.0 与钉住的 0.26.2 冲突);有存储的 e2e 遇到不绑定密钥环的运行器即失败,而不是当作"没有存储"通过;`.github/workflows/verify-install.yml`(§8 的真实验证);另修 `mirror --plan` 摘要行缺 tag(`org/repo@:`)与 GitCode 的上传类型、附件删除(#32,见下 10);并入 `member` 名词(#33,见下 11) |
-| xim-pkgindex | 随后的索引 PR | — | okrun 0.7.4(资产修订 `platform-0.32.3`:以平台 0.32.3 重新构建)、gitany 2026.12.6.1 |
+| gitany | — | v2026.12.6.1 | 由 `release.yml` 在 f0dc90b 上起草后发布;GitCode `xlings-res-1/gitany` 以发布出的 gitany 自己的 `mirror --plan` 上传、`--verify` 读回,四个文件匿名 GET 的 sha256 与 GitHub 给出的摘要和 `SHA256SUMS` 相同 |
+| xim-pkgindex | openxlings/xim-pkgindex#2044 | — | okrun 0.7.4(资产修订 `platform-0.32.3`:以平台 0.32.3 重新构建)与 gitany 2026.12.6.1,二者成为 latest;索引 CI 在 Linux、macOS、Windows 上安装二者,`static` 检查 14880 项通过 |
 
 实施中查明并处理的问题:
 
@@ -290,7 +293,7 @@ GitCode(`xlings-res/okrun`、`xlings-res-1/gitany`)→ xim-pkgindex 一个 PR �
    mcpp-community/mcpp#1045。
 4. **GCC 16.1 的内部错误。** 单元测试里把返回 `std::expected<std::string, os::error>` 的函数赋给 `Keyring::get` 的 `std::function`
    时 ICE(`apply_identity_attributes`,cp/tree.cc:1665);缝的 `get` 改为返回 `os::keyring::secret`(只移动、析构时覆写),这本来
-   也更好。登记在 mcpp 的上游缺陷登记(mcpp-community/mcpp#1027 的 UP-15)。
+   也更好。登记在 mcpp 的上游缺陷登记(mcpp-community/mcpp#1027 的 UP-16;UP-15 已是另一条)。
 5. **e2e 的配置文件权限。** gitany 拒绝别人可读的配置,测试自己写的配置以 0600 写入;私有存储的守护进程在套件结束时由 `tidy()`
    停掉(`atexit` 在测试框架里不运行)。
 6. **openkal-musl 的参数与变量被截断(0.26 家族以来)。** os 的 hosted 检查一直钉在平台 0.24.4,那一代不做"启动只受系统限制"
@@ -311,3 +314,13 @@ GitCode(`xlings-res/okrun`、`xlings-res-1/gitany`)→ xim-pkgindex 一个 PR �
 9. **macOS 的默认钥匙串经用户的家找到。** gitany 的 e2e 在 macOS 上第一次运行时,借用 runner 存储的两个用例得到"没有默认钥匙串":用例为隔离把 `HOME` 换成了自己的目录,而会话的默认钥匙串由用户家里的偏好设置指明。程序的回答是对的(`not_found`,回落 vault 并说明);用例改为在 macOS 借用存储时保留 runner 的 `HOME`,gitany 自己的文件仍经 `GITANY_HOME` 与`GITANY_CONFIG` 在用例的目录里。Windows 的 Credential Manager 属于登录会话,与 `USERPROFILE` 无关。
 10. **GitCode 的上传类型与附件删除(#32,随本 PR 修)。** 把 okrun 0.7.4 的 zip 镜像到 GitCode 时 PUT 全部 401:`upload_url` 按文件类型签名(`.zip` 是 `application/zip`,`.txt` 是 `text/plain`),gitany 以行的缺省 `application/octet-stream` 覆盖了应答给出的类型;按应答的头原样 PUT 得到 200。改为应答给出的 `Content-Type` 胜过缺省,计划在原处说明;同一 issue 的 `asset delete` 改用列表给出的附件 `id`(名字是 400)。e2e 的假平台照实测:按类型签名、类型不符回 401、以名字删除回 400。
 11. **成员与角色(#33,随本 PR 实现)。** `gitany member` 的 list、get、add、remove、invitations、cancel-invitation,一套角色词按平台映射,写之前先读,`source` 说明角色从哪来;GitHub 的写入在临时仓库、组织与团队上实测(邀请、PATCH 改未答复的邀请、账号仓库只有 write、组织写入要 admin:org、团队邀请即组织邀请)。设计与实测见 [2026-12-06-issue-33-member-design.md](2026-12-06-issue-33-member-design.md),结论写回 architecture §3.1 与 §7.10。
+12. **真实验证(2026-12-06,发布与索引之后)。** gitany 的 `verify-install.yml`(run 47632724851):干净的 Linux、macOS、Windows runner 以
+    xlings 官方安装脚本安装,`xlings install gitany@2026.12.6.1` 从索引取到 okrun 0.7.4 与 gitany,token 经各自系统的存储(Secret Service
+    的私有总线、Keychain、Credential Manager)往返:存入且配置里没有它的字节、读回、`auth list` 与 `self doctor` 说出存储与条目、
+    `migrate` 双向、`remove` 带走条目、`GITANY_KEYRING=off` 留 vault 记录并说明 —— 三个系统都通过。本机 Linux:隔离的家里以官方安装
+    脚本装 xlings 2026.12.5.3(CN),`xlings install gitany@2026.12.6.1` 从 GitCode 取 okrun 0.7.4 与 gitany,经 shim 在私有会话总线的临时
+    gnome-keyring 上往返;`member list | get | invitations` 读 GitHub 与 GitCode 的真实仓库与组织(GitCode 的 `group:<name>` 来源、组织的
+    owner),GitCode 的写入以 planned 按名拒绝。旧 okrun 0.7.3 上回落 vault 并说明,`--storage keyring` 以 3 退出并指出 `xlings install
+    okrun`;2026.12.4.1 写的家照常读取并移进密钥环(见 §6)。**发现:** Windows runner 上 `gitany self doctor` 用了约 9 分钟(Linux 与 macOS
+    几秒);同一个 doctor 不出网时(e2e 的做法:代理指向关闭的端口、不重试)在 Windows 上几秒完成,所以时间在各平台的连通性探测上。镜像在
+    Windows 上的网络路径另行调查,不影响本次的功能。
